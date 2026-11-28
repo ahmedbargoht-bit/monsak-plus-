@@ -4193,13 +4193,13 @@ function rbRenderPending(rows){
         ${itemsHtml}
       </table>
       <div style="text-align:left;font-size:11.5px;margin-top:5px;color:var(--text2)">إجمالي الطلب: <b style="color:#333">${reqTotal.toLocaleString('en-US',{maximumFractionDigits:2})} ج.م</b>${hasUnpriced?' <span style="font-size:10px">(فيه أصناف بدون سعر)</span>':''}</div>
+      <div id="rbflag-${r.id}"></div>
       <div style="display:flex;gap:8px;margin-top:8px">
-        <button class="btn btn-sm" style="background:#276749;color:#fff" onclick="rbApprove(${r.id})"><i class="ti ti-check"></i> موافقة</button>
+        <button class="btn btn-sm" style="background:#276749;color:#fff" onclick="rbApprove(${r.id}, true)"><i class="ti ti-printer"></i> صرف وطباعة</button>
         <button class="btn btn-sm" style="background:#B91C1C;color:#fff" onclick="rbReject(${r.id})"><i class="ti ti-x"></i> رفض</button>
-        <button class="btn btn-sm" style="background:#C8A96E;color:#2C1F0A" onclick="rbPrintRequest(${r.id})"><i class="ti ti-file-type-pdf"></i> طباعة PDF</button>
       </div>
     </div>`;
-  }).join('');
+  }).join('');  rbFlagIssuedWithoutPermit(rows);
 }
 
 // ══ (21/11) الفروع اللي المندوب اختارها في طلب البضاعة (rep_stock_requests.branches) — متجمّعة بالعميل في الـ PDF ══
@@ -4230,7 +4230,10 @@ function rbBranchesSectionHTML(r){
 // وفي الآخر 3 خانات توقيع (المشرف، المدير، المندوب) يتوقعوا عليها بعد الطباعة يدويًا.
 // يبني محتوى مستند الطلبية (نفس التصميم القديم) كـ HTML خام يستخدم داخل الصفحة أو داخل نافذة منفصلة
 function rbBuildRequestDocHTML(r){
-  const items = r.items||[];
+  // 28/11: الطلب المعتمد بإذن صرف بيتطبع "إذن صرف" بالكميات المصروفة. الطلب المعلّق = مسودة غير صالحة للصرف.
+  const isIssue = Array.isArray(r.issued_items) && r.status==='approved';
+  const isDraft = r.status==='pending';
+  const items = isIssue ? r.issued_items : (r.items||[]);
   const dateStr = new Date(r.created_at).toLocaleDateString('ar-EG',{day:'numeric',month:'long',year:'numeric'});
   const groupLbl = GROUPS?.[r.grp]?.label || r.grp || '—';
   let reqTotal = 0, hasUnpriced = false;
@@ -4253,7 +4256,11 @@ function rbBuildRequestDocHTML(r){
       </div>
       <div style="width:56px"></div>
     </div>
-    <div style="background:#C8A96E;color:#2C1F0A;text-align:center;padding:9px;font-size:14px;font-weight:700">طلبية بضاعة من المخزن</div>
+    ${isIssue
+      ? `<div style="background:#276749;color:#fff;text-align:center;padding:10px;font-size:16px;font-weight:900">إذن صرف بضاعة رقم ${r.id}</div><div style="background:#E8F3EA;color:#1E5E22;text-align:center;padding:6px;font-size:12px;font-weight:700">صرفه ${r.issued_by||''} — ${r.issued_at?new Date(r.issued_at).toLocaleString('ar-EG',{day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit'}):''} · الكميات دي اللي اتصرفت فعلًا بالعبوة</div>`
+      : isDraft
+        ? `<div style="background:#9E1B1B;color:#fff;text-align:center;padding:10px;font-size:16px;font-weight:900">مسودة — غير صالح للصرف</div><div style="background:#FBEDED;color:#7A1414;text-align:center;padding:6px;font-size:12px;font-weight:700">الطلب ده لسه مااتعتمدش. المخزن مايصرفش غير بـ "إذن صرف" عليه رقم واسم المشرف.</div>`
+        : `<div style="background:#C8A96E;color:#2C1F0A;text-align:center;padding:9px;font-size:14px;font-weight:700">طلبية بضاعة من المخزن</div>`}
     <div style="background:#F5F0E8;padding:12px 18px;border-radius:0 0 8px 8px;margin-bottom:18px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px">
       <div>المندوب: <b style="color:#731E2E">${r.rep_name}</b></div>
       <div>المجموعة: <b style="color:#731E2E">${groupLbl}</b></div>
@@ -4401,7 +4408,9 @@ function rbBuildAllRequestsDocHTML(rows){
     </div>`;
   }).join('');
 
+  // 28/11: التقرير ده للمتابعة بس — مش إذن صرف
   return `
+    <div style="background:#9E1B1B;color:#fff;text-align:center;padding:7px;font-size:13px;font-weight:900;border-radius:8px;margin-bottom:8px">تقرير متابعة — غير صالح للصرف من المخزن</div>
     <div style="background:#2C1F0A;color:#EDE5D8;text-align:center;padding:14px;border-radius:10px 10px 0 0;display:flex;align-items:center;justify-content:space-between;gap:12px">
       <img src="${AT_LOGO_B64}" alt="Al Tahhan Logo" style="height:56px;width:56px;object-fit:contain;border-radius:6px;background:#fff;padding:4px"/>
       <div>
@@ -4515,8 +4524,8 @@ function rbPrintRequestFallback(r){
   w.document.write(html); w.document.close();
 }
 
-async function rbPrintRequest(id){
-  const r = _rbPending.find(x=>x.id===id);
+async function rbPrintRequest(id, rObj){
+  const r = rObj || _rbPending.find(x=>x.id===id);
   if(!r){ showToast?.('الطلب مش موجود') || alert('الطلب مش موجود'); return; }
   await rbEnsureBranchClientMap(); // عشان الفروع تتجمّع باسم العميل في الـ PDF
 
@@ -4552,7 +4561,7 @@ async function rbPrintRequest(id){
       heightLeft -= pageH;
     }
     const blob = pdf.output('blob');
-    const fileName = `طلبية_${r.rep_name}_${r.id}.pdf`.replace(/[\\/:*?"<>|]/g,'_');
+    const fileName = `${(Array.isArray(r.issued_items)&&r.status==='approved')?'إذن_صرف':'طلبية'}_${r.rep_name}_${r.id}.pdf`.replace(/[\\/:*?"<>|]/g,'_');
     const file = new File([blob], fileName, {type:'application/pdf'});
 
     if(navigator.canShare && navigator.canShare({files:[file]})){
@@ -4592,7 +4601,46 @@ async function rbPpcMap(){
 }
 function rbEsc(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function rbCtnTxt(q, ppc){ if(!ppc || !(q>0)) return ''; const c = Math.floor(q/ppc), r = Math.round((q - c*ppc)*100)/100; return c ? `${c} كرتونة${r?` + ${r}`:''}` : `${r} عبوة`; }
-async function rbApprove(id){
+// 28/11: طلب معلّق وفروعه اتفوترلها نفس الأصناف بعده (خلال 7 أيام) = غالبًا اتصرف من غير إذن صرف.
+// بيظهر على الكارت عشان المشرف يعمل إذن صرف بالكمية اللي اتصرفت فعلًا — وده بيصلّح رصيد المندوب.
+async function rbFlagIssuedWithoutPermit(rows){
+  const withBr = (rows||[]).filter(r=>Array.isArray(r.branches) && r.branches.length);
+  if(!withBr.length) return;
+  const brs = [...new Set(withBr.flatMap(r=>r.branches))];
+  const minT = withBr.reduce((m,r)=>r.created_at<m?r.created_at:m, withBr[0].created_at);
+  const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+  let dels = [];
+  try{
+    for(let k=0;k<brs.length;k+=40){
+      const part = brs.slice(k,k+40).map(b=>'"'+String(b).replace(/"/g,'\\"')+'"').map(encodeURIComponent).join(',');
+      const got = await sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_deliveries?branch_name=in.(${part})&deleted_at=is.null&created_at=gte.${encodeURIComponent(minT)}&select=rep_name,branch_name,items,created_at`, H);
+      dels = dels.concat(got||[]);
+    }
+  }catch(e){ return; }
+  let flagged = 0;
+  withBr.forEach(r=>{
+    const t0 = new Date(r.created_at).getTime(), t1 = t0 + 7*864e5, set = new Set(r.branches);
+    const req = {}; (r.items||[]).forEach(i=>{ req[i.name]=(req[i.name]||0)+(+i.qty||0); });
+    const got = {}, reps = new Set();
+    dels.forEach(d=>{ const t=new Date(d.created_at).getTime(); if(!set.has(d.branch_name) || t<=t0 || t>t1) return;
+      (d.items||[]).forEach(i=>{ if(req[i.name]!=null){ got[i.name]=(got[i.name]||0)+(+i.qty||0); reps.add(d.rep_name); } }); });
+    const names = Object.keys(got); if(!names.length) return;
+    flagged++;
+    const matched = names.reduce((s,n)=>s+Math.min(got[n],req[n]),0), total = Object.values(req).reduce((a,b)=>a+b,0);
+    const other = [...reps].filter(x=>x!==r.rep_name);
+    const el = document.getElementById('rbflag-'+r.id);
+    if(el) el.innerHTML = `<div style="margin-top:8px;background:#FBEDED;border:1px solid #E2A9A9;border-radius:8px;padding:7px 10px;font-size:11.5px;color:#7A1414;line-height:1.7">
+      ⚠️ <b>غالبًا اتصرف من غير إذن:</b> فروعه اتفوترلها ${names.length} صنف من أصنافه (${matched} من ${total} عبوة) بعد الطلب.${other.length?` الفواتير باسم: ${other.map(rbEsc).join('، ')}.`:''} اعمل له "صرف وطباعة" بالكمية اللي اتصرفت فعلًا عشان رصيد المندوب يتظبط.</div>`;
+  });
+  if(flagged){
+    const wrap = document.getElementById('rb-pending');
+    if(wrap && !document.getElementById('rbflag-sum')) wrap.insertAdjacentHTML('afterbegin', `<div id="rbflag-sum" style="background:#9E1B1B;color:#fff;border-radius:10px;padding:10px 12px;margin-bottom:10px;font-size:12.5px;font-weight:700">⚠️ ${flagged} طلب معلّق فروعهم اتفوترلها بعد الطلب — غالبًا البضاعة اتصرفت من غير إذن. اعمل لهم إذن صرف.</div>`);
+  }
+}
+
+let _rbApprovePrint = false;
+async function rbApprove(id, andPrint){
+  _rbApprovePrint = !!andPrint;
   let r = (_rbPending||[]).find(x=>x.id===id) || (_rbRawPending||[]).find(x=>x.id===id);
   if(!r){ alert('مش لاقي الطلب — حدّث الصفحة'); return; }
   const ppc = await rbPpcMap();
@@ -4619,7 +4667,7 @@ async function rbApprove(id){
       </table>
     </div>
     <div style="display:flex;gap:8px;padding:12px 14px;border-top:1px solid #EFE6D6">
-      <button onclick="rbApproveSave(${Number(r.id)})" style="flex:1;min-height:46px;background:#276749;color:#fff;border:none;border-radius:10px;font-family:Cairo,sans-serif;font-size:14px;font-weight:800;cursor:pointer">✅ اعتماد الصرف</button>
+      <button onclick="rbApproveSave(${Number(r.id)})" style="flex:1;min-height:46px;background:#276749;color:#fff;border:none;border-radius:10px;font-family:Cairo,sans-serif;font-size:14px;font-weight:800;cursor:pointer">${_rbApprovePrint?'✅ اعتماد وطباعة إذن الصرف':'✅ اعتماد الصرف'}</button>
       <button onclick="document.getElementById('rb-issue-ov').remove()" style="flex:0 0 100px;min-height:46px;background:#fff;color:#2C1F0A;border:1.5px solid #D4C4A8;border-radius:10px;font-family:Cairo,sans-serif;font-size:13px;font-weight:700;cursor:pointer">إلغاء</button>
     </div></div>`;
   document.body.appendChild(ov);
@@ -4647,6 +4695,7 @@ async function rbApproveSave(id){
     const out = await res.json().catch(()=>[]);
     if(!out.length){ alert('الطلب ده اتعمل عليه قرار قبل كده — حدّث الصفحة'); }
     document.getElementById('rb-issue-ov')?.remove();
+    if(out.length && _rbApprovePrint){ await rbPrintRequest(id, {...r, ...out[0]}); }
     rbLoad();
   }catch(e){ alert('حصل خطأ، حاول تاني'); }
 }
