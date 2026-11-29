@@ -8067,6 +8067,17 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
             </div>
             <div id="rbadm-all-requests" class="card" style="padding:0;overflow-x:auto"></div>
           </div>
+          <div class="card" id="rqarch-card">
+            <div class="card-title" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+              <span><i class="ti ti-archive" style="color:#8A6D2F"></i> أرشيف طلبات البضاعة <span style="font-size:11px;color:var(--text2);font-weight:400">(أي طلب عدّى 10 أيام بيتأرشف لوحده كل يوم)</span></span>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+              <label style="font-size:12px;color:var(--text2);display:flex;align-items:center;gap:6px">📅 اليوم <input type="date" id="rqarch-day" onchange="rqArchLoad()" style="padding:6px 8px;border:1px solid var(--border);border-radius:6px;font-family:Cairo,sans-serif"/></label>
+              <input type="text" id="rqarch-q" oninput="rqArchRender()" placeholder="🔍 مندوب / فرع / صنف / رقم طلب" style="flex:1;min-width:180px;padding:7px 10px;border:1px solid var(--border);border-radius:6px;font-family:Cairo,sans-serif;font-size:12px"/>
+              <button onclick="document.getElementById('rqarch-day').value='';rqArchLoad()" class="btn btn-ghost btn-sm">آخر 10 أيام مؤرشفة</button>
+            </div>
+            <div id="rqarch-body"><div style="text-align:center;padding:14px;color:var(--text2);font-size:12px">اختار يوم أو دوس "آخر 10 أيام مؤرشفة"</div></div>
+          </div>
         </div>
 
         <!-- ══ PANEL: تحليل عقود العملاء ══════════════════════════ -->
@@ -44904,6 +44915,7 @@ async function repbalLoad(){
   _repbalReps = repsAll;
   const repNames = repsAll.map(r=>r.name);
   lkadmLoad(repNames); // قفل تطبيق المندوب (28/11)
+  rqArchLoad(); // أرشيف طلبات البضاعة (29/11)
 
   if(!repNames.length){
     ['rbadm-pending','rbadm-all-requests','rbadm-balances'].forEach(id=>{
@@ -44922,9 +44934,9 @@ async function repbalLoad(){
   // اتحول كل استعلام هنا لـ fetchAllJ اللي بيعمل صفحات (pagination) لحد ما يجيب كل الصفوف فعليًا.
   const fetchAllJ = async (url)=>{ try{ return await fetchAllRows(url,H); }catch(e){ return []; } };
   const [pending, diffs, allReqs, dels, rets, reqsApproved, adjs, invRows, fullInv, reqDateRows, resets, handovers] = await Promise.all([
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.pending&select=*&order=created_at.asc`),
+    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.pending&archived_at=is.null&select=*&order=created_at.asc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&resolved=eq.false&diff=neq.0&order=created_at.desc`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&select=*&order=created_at.desc`),
+    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&archived_at=is.null&select=*&order=created_at.desc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${encList})&deleted_at=is.null&select=id,rep_name,items,delivery_date,created_at,branch_name,invoice_number`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encList})&select=rep_name,items,return_date,receipt_status,created_at`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.approved&select=id,rep_name,items,decided_at,created_at,issued_items,received_items,receipt_status,received_at`),
@@ -45270,6 +45282,85 @@ function repbalRenderPending(rows, keepSel){
     }).join('');
     return `<div style="margin-bottom:8px">${head}<div style="border:1px solid #E8DCC4;border-top:none;border-radius:0 0 10px 10px;padding:4px 10px 8px;background:#FDFBF7">${days}</div></div>`;
   }).join('');
+}
+
+// ══ أرشيف طلبات البضاعة (29/11) — الأرشفة بتخفي الطلب من القوايم بس، مابتغيّرش حالته ولا رصيد المندوب ══
+let _rqArch = [];
+function rqArchStatus(r){
+  if(r.status==='approved') return Array.isArray(r.issued_items) ? ['✅ اتصرف','#1E5E22','#E8F3EA'] : ['✅ اتوافق','#1E5E22','#E8F3EA'];
+  if(r.status==='rejected') return ['❌ اترفض','#9E1B1B','#FBEDED'];
+  return ['⏸ من غير قرار','#7A4F00','#FBF0D9'];
+}
+async function rqArchLoad(){
+  const body = document.getElementById('rqarch-body'); if(!body) return;
+  const reps = (_repbalReps||[]).map(r=>r.name);
+  if(!reps.length){ body.innerHTML = '<div style="text-align:center;padding:14px;color:var(--text2);font-size:12px">حمّل المناديب الأول</div>'; return; }
+  body.innerHTML = '<div style="text-align:center;padding:14px;color:var(--text2);font-size:12px">جارٍ التحميل...</div>';
+  const day = document.getElementById('rqarch-day')?.value || '';
+  const enc = reps.map(n=>encodeURIComponent(n)).join(',');
+  let range;
+  if(day){ const a = new Date(day+'T00:00:00+02:00'); range = `&created_at=gte.${encodeURIComponent(a.toISOString())}&created_at=lt.${encodeURIComponent(new Date(a.getTime()+864e5).toISOString())}`; }
+  else { range = `&created_at=gte.${encodeURIComponent(new Date(Date.now()-20*864e5).toISOString())}`; }
+  try{
+    _rqArch = await fetchAllRows(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${enc})&archived_at=not.is.null${range}&select=*&order=created_at.desc`, lkadmH(), 1000, true);
+  }catch(e){ body.innerHTML = `<div style="color:#B91C1C;font-size:12px;padding:8px">مقدرتش أحمّل الأرشيف: ${lkadmEsc(e.message||e)}</div>`; return; }
+  rqArchRender();
+}
+function rqArchRender(){
+  const body = document.getElementById('rqarch-body'); if(!body) return;
+  const E = lkadmEsc, q = (document.getElementById('rqarch-q')?.value||'').trim();
+  let rows = _rqArch||[];
+  if(q) rows = rows.filter(r=>r.rep_name.includes(q) || String(r.id)===q.replace('#','') || (r.branches||[]).some(b=>String(b).includes(q)) || (r.items||[]).some(i=>String(i.name).includes(q)));
+  const day = document.getElementById('rqarch-day')?.value || '';
+  if(!rows.length){ body.innerHTML = `<div style="text-align:center;padding:14px;color:var(--text2);font-size:12px">${day?'مفيش طلبات مؤرشفة في اليوم ده':'مفيش طلبات مؤرشفة في آخر الأيام'}</div>`; return; }
+  const days = {}; rows.forEach(r=>{ (days[repbalDayKey(r.created_at)] = days[repbalDayKey(r.created_at)] || []).push(r); });
+  const keys = Object.keys(days).sort().reverse().slice(0, day?1:10);
+  body.innerHTML = keys.map(k=>{
+    const rs = days[k].slice().sort((a,b)=>a.created_at<b.created_at?-1:1);
+    const cards = rs.map(r=>{
+      const [lbl,fg,bg] = rqArchStatus(r);
+      const items = Array.isArray(r.issued_items)&&r.status==='approved' ? r.issued_items : (r.items||[]);
+      const tot = items.reduce((s,i)=>s+(+i.qty||0),0);
+      const brs = Array.isArray(r.branches)?r.branches:[];
+      return `<div style="border:1px solid #E8DCC4;border-radius:10px;margin:8px 0;overflow:hidden;background:#fff">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 10px;background:#FBF6EC">
+          <b style="font-size:13.5px">${E(r.rep_name)}</b>
+          <span style="font-size:11.5px;color:#6B5B45">طلب #${Number(r.id)} · ${repbalTime(r.created_at)}</span>
+          <span style="font-size:11px;font-weight:800;border-radius:999px;padding:2px 9px;color:${fg};background:${bg}">${lbl}</span>
+          <span style="font-size:11px;color:#6B5B45">${items.length} صنف · ${tot.toLocaleString('en-US')} عبوة</span>
+          <span style="margin-right:auto;display:flex;gap:6px">
+            <button onclick="rqArchPDF(${Number(r.id)})" style="background:#C8A96E;color:#2C1F0A;border:none;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:800;font-family:Cairo,sans-serif;cursor:pointer">📤 PDF</button>
+            <button onclick="rqArchRestore(${Number(r.id)})" style="background:#fff;color:#731E2E;border:1px solid #C8A96E;border-radius:6px;padding:5px 10px;font-size:11px;font-weight:700;font-family:Cairo,sans-serif;cursor:pointer">↩️ رجّعه للقايمة</button>
+          </span>
+        </div>
+        ${brs.length?`<div style="padding:4px 10px;font-size:11px;color:#276749">📍 ${brs.map(E).join(' · ')}</div>`:''}
+        ${r.archive_note?`<div style="padding:2px 10px;font-size:10.5px;color:#8A6D2F">${E(r.archive_note)}</div>`:''}
+        <table style="width:100%;border-collapse:collapse;font-size:11.5px">${items.map((i,x)=>`<tr style="background:${x%2?'#FCFAF6':'#fff'}"><td style="padding:5px 10px;border-top:1px solid #F1E9DA">${E(i.name)}</td><td style="padding:5px 10px;border-top:1px solid #F1E9DA;text-align:center;font-weight:800;width:80px">${+i.qty||0}</td></tr>`).join('')}</table>
+      </div>`;
+    }).join('');
+    return `<div style="margin-bottom:12px"><div style="display:flex;justify-content:space-between;align-items:center;background:#731E2E;color:#fff;padding:7px 12px;border-radius:8px;border-bottom:3px solid #C8A96E"><b style="font-size:13px">${repbalDayLabel(k)}</b><span style="font-size:11.5px;color:#E8D3A2">${rs.length} طلب</span></div>${cards}</div>`;
+  }).join('');
+}
+async function rqArchRestore(id){
+  if(!confirm(`ترجّع طلب #${id} لقايمة الطلبات؟ (مش هيتأرشف تاني أوتوماتيك)`)) return;
+  try{ await lkadmRpc('rep_stock_request_unarchive',{p_id:id, p_by:(typeof CU!=='undefined'&&CU&&CU.name)||'admin'}); showToast('✅ رجع للقايمة'); }
+  catch(e){ alert('حصل خطأ: '+(e.message||e)); return; }
+  repbalLoad();
+}
+function rqArchPDF(id){
+  const r = (_rqArch||[]).find(x=>x.id===id); if(!r) return;
+  const E = lkadmEsc, [lbl] = rqArchStatus(r);
+  const items = Array.isArray(r.issued_items)&&r.status==='approved' ? r.issued_items : (r.items||[]);
+  const tot = items.reduce((s,i)=>s+(+i.qty||0),0), brs = Array.isArray(r.branches)?r.branches:[];
+  const brHtml = brs.length ? `<div style="font-size:15px;font-weight:900;color:#731E2E;border-bottom:2px solid #C8A96E;padding-bottom:5px;margin-bottom:10px">الفروع <span style="font-size:12px;color:#6B5B45;font-weight:600">(${brs.length})</span></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:7px;margin-bottom:16px">${brs.map((b,k)=>{ const p=REPBAL_BR_PAL[k%REPBAL_BR_PAL.length]; return `<div style="display:flex;align-items:center;gap:9px;border-radius:9px;padding:8px 11px;background:${p[1]};border-right:6px solid ${p[0]};color:${p[0]}"><span style="width:24px;height:24px;border-radius:50%;background:${p[0]};color:#fff;display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:900">${k+1}</span><span style="font-size:13.5px;font-weight:800">${E(b)}</span></div>`; }).join('')}</div>` : '';
+  const tb = `<div style="font-size:15px;font-weight:900;color:#731E2E;border-bottom:2px solid #C8A96E;padding-bottom:5px;margin-bottom:8px">الأصناف ${Array.isArray(r.issued_items)&&r.status==='approved'?'(المصروف)':''}</div>
+    <table style="width:100%;border-collapse:collapse;font-size:12.5px"><tr style="background:#2C1F0A;color:#fff"><th style="padding:8px;text-align:right;width:34px">#</th><th style="padding:8px;text-align:right">الصنف</th><th style="padding:8px;text-align:center;width:100px">الكمية (عبوة)</th></tr>
+    ${items.map((i,k)=>`<tr style="background:${k%2?'#FCFAF6':'#fff'}"><td style="padding:7px 8px;border-bottom:1px solid #EFE6D6;color:#6B5B45">${k+1}</td><td style="padding:7px 8px;border-bottom:1px solid #EFE6D6">${E(i.name)}</td><td style="padding:7px 8px;border-bottom:1px solid #EFE6D6;text-align:center;font-weight:800">${+i.qty||0}</td></tr>`).join('')}
+    <tr style="background:#F3EBDD;border-top:2px solid #C8A96E"><td></td><td style="padding:9px 8px;font-weight:900">الإجمالي</td><td style="padding:9px 8px;text-align:center;font-weight:900;color:#731E2E">${tot.toLocaleString('en-US')}</td></tr></table>`;
+  const body = repbalMetaGrid([['المندوب',E(r.rep_name)],['اليوم',repbalDayLabel(repbalDayKey(r.created_at))],['الطلب','#'+Number(r.id)],['الحالة',lbl]])
+    + `<div style="background:#F7F2EA;border-radius:8px;padding:7px 12px;font-size:11.5px;color:#6B5B45;margin-bottom:12px">من الأرشيف${r.archive_note?' — '+E(r.archive_note):''}</div>` + brHtml + tb;
+  repbalHtmlToPdf(repbalBrandDoc('طلب بضاعة — أرشيف', '#'+Number(r.id), body), `أرشيف_طلب_${r.rep_name}_${r.id}.pdf`, `طلب بضاعة #${r.id} — ${r.rep_name}`, `طلب بضاعة #${r.id} — ${r.rep_name} — الطحان جولدن داتس`);
 }
 
 // تحويل HTML لـ PDF بنفس طريقة باقي تصديرات اللوحة، وفتح المعاينة (فيها إرسال/مشاركة)
