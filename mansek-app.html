@@ -1849,13 +1849,29 @@ async function _apiFetch(url, opts={}){
           const name=eq('name'), branch=eq('branch');
           const dt=dateRange()||eq('date');
           const sel=search.get('select')||'*';
-          result = await mtApi.visits.visitProducts(name, branch, dt, sel!=='*'?sel:undefined);
+          // 29/11: فلترة الصنف/التواريخ/الكميات — الـ API بيرجّع كل أصناف الفرع، فلازم نفلتر هنا
+          // (فحص تكرار طابور الأوفلاين كان بيعتبر أي صنف "مكرر" لو في صنف تاني اتسجل في نفس الفرع)
+          const _pf=['snf','date_shelf','date_stock','shelf_qty','stock_qty'].filter(k=>search.has(k));
+          if(_pf.length){
+            const _all = await mtApi.visits.visitProducts(name, branch, dt, 'id,'+_pf.join(','));
+            result = (Array.isArray(_all)?_all:[]).filter(r=>_pf.every(k=>String(r[k]??'')===eq(k)));
+            const _lim=parseInt(search.get('limit')); if(_lim) result=result.slice(0,_lim);
+          } else {
+            result = await mtApi.visits.visitProducts(name, branch, dt, sel!=='*'?sel:undefined);
+          }
           break;
         }
         case 'missing': {
           const name=eq('name'), branch=eq('branch');
           const dt=dateRange()||eq('date');
           result = await mtApi.visits.visitMissing(name, branch, dt);
+          // 29/11: الـ API بيرجّع كل نواقص الفرع النهارده — لو الطلب فيه snf لازم نفلتر بيه،
+          // وإلا تاني ناقص في نفس الفرع كان بيتحسب "مكرر" ومابيتبعتش (باج من 21/11)
+          if(search.has('snf')){
+            const _snf=eq('snf');
+            result=(Array.isArray(result)?result:[]).filter(r=>r && r.snf===_snf);
+          }
+          const _lim=parseInt(search.get('limit')); if(_lim && Array.isArray(result)) result=result.slice(0,_lim);
           break;
         }
         case 'returns': {
@@ -6357,7 +6373,8 @@ async function submitMissing(){
     }catch(e){}
     if(isDup){ dup++; continue; } // مسجل بالفعل على السيرفر — مفيش داعي نحتفظ بيه محلياً
     const res=await apiPost({action:'saveMissing',name:cu.name,route:cu.route,fea:m.fea,grp:m.grp,snf:m.snf,reasonText:m.reason,note:m.note||'',branch});
-    if(res){ success++; missingSentCount++; } else { failed++; stillPending.push(m); }
+    if(res && res.duplicate){ dup++; } // السيرفر لقاه متسجل — مايتحسبش "اتبعت"
+    else if(res){ success++; missingSentCount++; } else { failed++; stillPending.push(m); }
   }
 
   // امسح بس العناصر اللي خلصت (نجحت أو كانت مكررة) — سيب الفاشلة فعلياً عشان متضيعش
