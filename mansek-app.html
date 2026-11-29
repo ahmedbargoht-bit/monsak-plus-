@@ -616,7 +616,7 @@ input[type=number] { -moz-appearance:textfield; }
           <label class="form-lbl">الفرع / العميل <span id="f-branch-locked-hint" style="display:none;color:#888;font-size:10px;font-weight:400">🔒 ثابت حتى الخروج من التطبيق</span></label>
           <select id="f-branch" onchange="onBranchChange()"><option value="">اختر الفرع</option></select>
         </div>
-        <div class="form-fld">
+        <div class="form-fld" style="display:none"><!-- (29/11) تصنيف العميل اتلغى — الخانة مخفية للتوافق بس -->
           <label class="form-lbl">تصنيف العميل</label>
           <select id="f-ctype" onchange="onCtypeChange()">
             <option value="">اختر التصنيف</option>
@@ -629,7 +629,7 @@ input[type=number] { -moz-appearance:textfield; }
 
       <!-- ── الخطوة 2: تسجيل الحضور ── -->
       <div class="card" id="step2-card" style="display:none">
-        <div class="card-title"><i class="ti ti-clock"></i> الخطوة 2 — تسجيل الحضور واللوكيشن</div>
+        <div class="card-title"><i class="ti ti-clock"></i> الحضور — بيتسجل لوحده مع أول فرع</div>
         <div class="att-row">
           <div class="att-btn" id="btn-in" onclick="recordAtt('in')" style="flex:1">
             <i class="ti ti-login"></i><span>تسجيل حضور</span>
@@ -4481,6 +4481,46 @@ function tbOpenDetail(name){
 }
 
 // ── التحكم في خطوات الإدخال ────────────────────────────────────
+// (29/11/2026) اختيار الفرع = دخول الفرع: فحص الموقع أوتوماتيك، ولو تمام ← حضور اليوم (لو لسه) + وقت دخول الفرع + تفتح خطوات الزيارة
+window._geoOkBranch = null;   // الفرع اللي الموقع اتأكد فيه
+window._visitStart  = null;   // {branch, time} وقت دخول الفرع
+let _geoGateTok = 0;
+async function geoBranchGate(branch){
+  const tok = ++_geoGateTok;
+  if(!branch){ window._geoOkBranch = null; checkStep1Done(); return; }
+  if(window._geoOkBranch === branch){ checkStep1Done(); return; }
+  window._geoOkBranch = null;
+  checkStep1Done();
+  const ok = document.getElementById('entry-ok');
+  if(ok){ ok.textContent='📍 بنتأكد إنك في الفرع...'; ok.style.background='#EFF6FF'; ok.style.color='#1D4ED8'; ok.style.display='block'; }
+  const fb = document.getElementById('f-branch'); if(fb) fb.disabled = true;
+  let g = null;
+  try{ g = await geoGuard('visit', branch); }catch(e){ g = {ok:true, loc:{lat:'',lng:''}}; }
+  if(fb) fb.disabled = false;
+  if(tok !== _geoGateTok) return; // اختار فرع تاني في النص
+  if(ok){ ok.style.display='none'; ok.style.background=''; ok.style.color=''; }
+  if(!g || !g.ok){
+    if(fb){ fb.value=''; }
+    onBranchChange();
+    return;
+  }
+  window._geoOkBranch = branch;
+  const n = new Date();
+  window._visitStart = {branch, time: n.getHours().toString().padStart(2,'0')+':'+n.getMinutes().toString().padStart(2,'0')};
+  lockBranchSelect();
+  saveVisitStateToSession();
+  if(!attIn){
+    // حضور اليوم أوتوماتيك بنفس قراءة الموقع — ومنفتحش الخطوات غير لما الحضور يتسجل فعلاً على السيرفر
+    if(ok){ ok.textContent='⏳ بنسجّل حضورك...'; ok.style.background='#EFF6FF'; ok.style.color='#1D4ED8'; ok.style.display='block'; }
+    window._geoAttLoc = (g.loc && g.loc.lat) ? g.loc : null;
+    _geoAttPassed = true; try{ recordAtt('in'); } finally { _geoAttPassed = false; }
+    for(let i=0;i<60 && _recordingAtt;i++) await new Promise(r=>setTimeout(r,250));
+    window._geoAttLoc = null;
+    if(ok){ ok.style.display='none'; ok.style.background=''; ok.style.color=''; }
+  }
+  checkStep1Done();
+}
+
 function onBranchChange(){
   const branch = document.getElementById('f-branch').value;
   const ctype  = document.getElementById('f-ctype').value;
@@ -4509,7 +4549,7 @@ function onBranchChange(){
   saveVisitStateToSession();
   // حدّث تاب الزيارة تلقائياً
   loadVisitTab();
-  checkStep1Done();
+  geoBranchGate(branch);
 }
 
 // يتحدّث كل مرة يتغيّر فيها الفرع — يحمّل أصناف عميل الفرع الجديد ويحدّث كل الشاشات المعتمدة عليها
@@ -4578,9 +4618,8 @@ function needsDisplayStep(coordType){
 
 function checkStep1Done(){
   const branch = document.getElementById('f-branch').value;
-  const ctype  = document.getElementById('f-ctype').value;
   const step2  = document.getElementById('step2-card');
-  if(branch && ctype){
+  if(branch && window._geoOkBranch === branch){
     step2.style.display = 'block';
     step2.scrollIntoView({behavior:'smooth', block:'nearest'});
   } else {
@@ -4595,14 +4634,15 @@ function checkStep1Done(){
 
 function checkEntryReady(){
   const branch  = document.getElementById('f-branch').value;
-  const ctype   = document.getElementById('f-ctype').value;
+  const geoOk   = !!branch && window._geoOkBranch === branch; // (29/11) الخطوات مابتتفتحش غير بعد ما الموقع يتأكد
+  const ctype   = geoOk ? 'x' : ''; // (29/11) تصنيف العميل اتلغى — الشرط بقى "الموقع اتأكد"
   const hasAtt  = document.getElementById('att-in-time').textContent !== '--:--';
   const isFixed = isFixedRep(cu?.coordType);
 
   if(isFixed && !needsDisplayStep(cu?.coordType)){
     // منسق "ثابت كبار عملاء" فقط — يحتاج فرع + حضور بدون خطوات العرض
     const btn = document.getElementById('save-visit-btn');
-    btn.style.display = (branch && hasAtt) ? 'flex' : 'none';
+    btn.style.display = (branch && hasAtt && geoOk) ? 'flex' : 'none';
     document.getElementById('entry-ok').style.display='none';
     return;
   }
@@ -4624,7 +4664,7 @@ function checkEntryReady(){
   const ok = document.getElementById('entry-ok');
   if(branch && hasAtt && !ready){
     const missing = [];
-    if(!ctype) missing.push('نوع العميل');
+    if(!ctype) missing.push('التأكد من موقعك في الفرع (اختار الفرع تاني)');
     if(!hasDisplay) missing.push('نوع عرض واحد على الأقل (استاند/بوديوم/تلاجة/رف/مساحة الفرع)');
     if(missing.length){
       ok.textContent = '⚠️ لسه ناقص عشان تقدر تحفظ الزيارة: ' + missing.join(' و ');
@@ -4817,7 +4857,8 @@ async function _geoAskException(action, branch, why){
 }
 // action: 'visit' | 'attendance_in' — branch: اسم الفرع (أو فاضي ← أقرب فرع من فروعك)
 // بيرجع {ok, loc:{lat,lng}}
-async function geoGuard(action, branch){
+async function geoGuard(action, branch, opts){
+  const logOnly = !!(opts && opts.logOnly);
   const geo = await _geoLoad();
   const rule = geo ? geo.rule : {mode:'warn', threshold:150};
   const mode = rule.mode || 'warn';
@@ -4827,7 +4868,8 @@ async function geoGuard(action, branch){
     const loc = pos ? {lat:pos.lat.toFixed(5), lng:pos.lng.toFixed(5)} : {lat:'', lng:''};
     if(mode==='off' || !geo) return {ok:true, loc};
     if(!pos){
-      _geoLog({action, branch_name:branch||null, result:'no_gps', mode, blocked:mode==='lock'});
+      _geoLog({action, branch_name:branch||null, result:'no_gps', mode, blocked:(mode==='lock' && !logOnly)});
+      if(logOnly) return {ok:true, loc};
       if(mode!=='lock'){ showToastPWA('⚠️ مش قادرين نحدد موقعك — شغّل الـ GPS'); return {ok:true, loc}; }
       const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 الموقع مش شغال</div><div style="font-size:14px;line-height:1.7">لازم الـ GPS يكون شغال عشان '+(action==='visit'?'تحفظ الزيارة':'تسجل الحضور')+'.<br>افتح الموقع (Location) من الموبايل وحاول تاني.</div>',
         [{label:'🔄 حاول تاني',v:'retry'},{label:'📨 اطلب استثناء من المشرف',v:'exc',cls:'btn-outline'},{label:'إلغاء',v:'cancel',cls:'btn-outline'}]);
@@ -4848,7 +4890,7 @@ async function geoGuard(action, branch){
     const tla=target?parseFloat(target.lat):NaN, tlo=target?parseFloat(target.lng):NaN;
     if(!target || !isFinite(tla) || !isFinite(tlo)){
       _geoLog({action, branch_name:target?target.branch_name:null, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, limit_m:limit, result:'no_branch_loc', mode});
-      if(target && target.branch_name){
+      if(target && target.branch_name && !logOnly){
         try{ mtApi.data.branchLocRequest({branch:target.branch_name, by:cu.name, lat:pos.lat, lng:pos.lng, acc:pos.acc}).catch(()=>{}); }catch(e){}
         showToastPWA('📍 الفرع ده مالوش موقع متسجل — اتبعت موقعك للإدارة تعتمده');
       }
@@ -4857,8 +4899,8 @@ async function geoGuard(action, branch){
     const dist = Math.round(_geoDist(pos.lat,pos.lng,tla,tlo));
     const inside = dist <= limit;
     _geoLog({action, branch_name:target.branch_name, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, dist_m:dist, limit_m:limit,
-             result:inside?'inside':'outside', mode, blocked:(!inside && mode==='lock')});
-    if(inside) return {ok:true, loc};
+             result:inside?'inside':'outside', mode, blocked:(!inside && mode==='lock' && !logOnly)});
+    if(inside || logOnly) return {ok:true, loc};
     const far = dist>=1000 ? (dist/1000).toFixed(1)+' كم' : dist+' متر';
     if(mode!=='lock'){
       showToastPWA('⚠️ إنت بعيد عن '+target.branch_name+' بـ '+far+' — المفروض تكون جوه الفرع (اتسجل عندنا)');
@@ -4944,6 +4986,13 @@ function recordAtt(type){
     _recordingAtt = false;
     if(btnEl) btnEl.style.pointerEvents = '';
   };
+
+  // (29/11) الحضور الأوتوماتيك من اختيار الفرع — استخدم نفس قراءة الموقع اللي اتفحصت (من غير ما نطلب GPS تاني)
+  if(window._geoAttLoc && window._geoAttLoc.lat){
+    const L = window._geoAttLoc; window._geoAttLoc = null;
+    done(L.lat, L.lng, L.lat+', '+L.lng);
+    return;
+  }
 
   // المنسق الثابت — استخدم اللوكيشن المحفوظ لو موجود
   if(isFixedRep(cu?.coordType)){
@@ -5108,14 +5157,12 @@ async function saveVisit(){
 
   // موقع GPS لحظي لنفس الزيارة دي بالتحديد — بدل موقع تسجيل الحضور الصباحي
   // (29/11) + فحص إن المنسق جوه الفرع ده (geoGuard) — في وضع القفل لو بعيد الزيارة مش بتتحفظ
-  const _geo = await geoGuard('visit', branch);
-  if(!_geo || !_geo.ok){
-    _savingVisit = false;
-    if(btn){ btn.disabled=false; btn.innerHTML='<i class="ti ti-device-floppy"></i> حفظ الزيارة'; }
-    return;
-  }
+  // (29/11) الفحص الأساسي اتعمل وقت اختيار الفرع — هنا بنسجّل موقع الخروج بس من غير ما نمنع
+  const _geo = await geoGuard('visit_save', branch, {logOnly:true});
   const freshLoc = _geo.loc;
   const nowTime = new Date().toTimeString().slice(0,5);
+  // وقت الدخول = لحظة اختيار الفرع ونجاح الفحص، ووقت الخروج = لحظة الحفظ
+  const _vIn = (window._visitStart && window._visitStart.branch===branch && window._visitStart.time) ? window._visitStart.time : nowTime;
 
   if(btn){ btn.innerHTML='<i class="ti ti-loader"></i> جاري الحفظ...'; }
 
@@ -5127,7 +5174,7 @@ async function saveVisit(){
     // وقت الانصراف = لحظة حفظ الزيارة نفسها (ده فعليًا وقت خروج المنسق من الفرع ده) — قبل كده كان
     // بيتاخد من وقت انصراف الشيفت الكامل (attOut) اللي عادة لسه مش موجود وقت حفظ زيارة في نص اليوم،
     // فكانت الزيارة تفضل "مفتوحة" (بدون وقت انصراف) طول الوقت تقريبًا وتوهم معيار "اكتمال الزيارة"
-    timeIn:nowTime,timeOut:nowTime,
+    timeIn:_vIn,timeOut:nowTime,
     lat:freshLoc.lat,lng:freshLoc.lng,
     clientType:document.getElementById('f-ctype').value,
     skuOn:skuOn||0,skuStock:products.reduce((s,p)=>s+(parseInt(p.stock)||0),0)||0,
@@ -5198,11 +5245,17 @@ async function saveVisit(){
   if(isFixedRep(cu?.coordType)){
     const notesEl=document.getElementById('fx-notes'); if(notesEl) notesEl.value='';
     const svb=document.getElementById('save-visit-btn');if(svb)svb.style.display='none';
+    // (29/11) لو عنده فرعين يقدر يختار التاني (وهيتفحص موقعه)
+    unlockBranchSelect();
+    window._visitStart = null; saveVisitStateToSession();
     checkEntryReady();
     return;
   }
-  // المنسق المتحرك — reset عادي
+  // المنسق المتحرك — reset عادي + يختار الفرع اللي بعده (وهيتفحص موقعه من جديد)
   resetVisitData();
+  window._geoOkBranch = null; window._visitStart = null;
+  const _fbN = document.getElementById('f-branch');
+  if(_fbN){ _fbN.value=''; onBranchChange(); }
 }
 
 function resetVisitData(){
@@ -6927,6 +6980,7 @@ function saveVisitStateToSession(){
     localStorage.setItem('visit_state', JSON.stringify({
       branch: document.getElementById('f-branch')?.value || '',
       ctype:  document.getElementById('f-ctype')?.value  || '',
+      geoOk:  window._geoOkBranch || null, visitStart: window._visitStart || null,
       attIn, attOut
     }));
     sessionStorage.removeItem('visit_state'); // تنظيف أي نسخة قديمة من قبل الإصلاح
@@ -8868,6 +8922,8 @@ window.addEventListener('DOMContentLoaded', () => {
       const fCtype  = document.getElementById('f-ctype');
       if(fBranch && vs.branch){ fBranch.value = vs.branch; }
       if(fCtype  && vs.ctype){  fCtype.value  = vs.ctype;  }
+      // (29/11) الفرع اللي الموقع اتأكد فيه قبل الـ refresh مايتفحصش تاني
+      if(vs.geoOk && vs.geoOk === vs.branch){ window._geoOkBranch = vs.geoOk; window._visitStart = vs.visitStart || null; }
       // لو الفرع المحفوظ من قبل مبقاش موجود في قائمة الفروع الحالية (مثلاً الأدمن غيّر
       // تخصيص الفروع أثناء اليوم)، fBranch.value = vs.branch بتفشل بصمت والحقل يفضل فاضي
       // من غير أي تفسير — المنسق يفضل شايف شاشة فاضية ومش فاهم ليه. بدل الصمت، نوضحله.
@@ -8889,7 +8945,7 @@ window.addEventListener('DOMContentLoaded', () => {
         const elTime = document.getElementById('att-in-time');
         if(elTime) elTime.textContent = attIn.time||'';
         document.getElementById('btn-in')?.classList.add('in');
-        if(typeof lockBranchSelect==='function') lockBranchSelect();
+        if(typeof lockBranchSelect==='function' && window._geoOkBranch) lockBranchSelect();
       }
       if(attOut){
         const elTime = document.getElementById('att-out-time');
