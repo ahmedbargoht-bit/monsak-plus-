@@ -45088,6 +45088,7 @@ async function lkadmLoad(repNames){
       ${warns.length? warns.map(r=>row(r,false)).join('') : '<div style="font-size:11.5px;color:var(--text2);padding:4px 0">مفيش تحذيرات</div>'}`;
     body.insertAdjacentHTML('beforeend', await lkadmRcHtml());
     body.insertAdjacentHTML('beforeend', await lkadmCountHtml());
+    body.insertAdjacentHTML('beforeend', await lkadmGeoHtml((rules||[]).find(r=>r.code==='coord_geofence')));
   }catch(e){
     body.innerHTML = `<div style="color:#B91C1C;font-size:12px;padding:8px">مقدرتش أحمّل القفل: ${lkadmEsc(e.message||e)}</div>`;
   }
@@ -45190,8 +45191,69 @@ async function lkadmManualLock(){
   try{ await lkadmPostLock(rep.trim(), reason.trim(), null); }catch(e){ alert(e.message||e); }
   lkadmLoad();
 }
+// 29/11: تطبيق المنسق — الزيارة والحضور من جوه الفرع بس (coord_geo_checks + قاعدة coord_geofence)
+let _lkadmGeo = [];
+async function lkadmGeoHtml(rule){
+  if(!rule) return '';
+  const since = new Date(Date.now()-7*86400000).toISOString();
+  let rows=[]; try{ rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/coord_geo_checks?select=*&created_at=gte.${since}&order=created_at.desc`, lkadmH(), 1000, true) || []; }catch(e){ rows=[]; }
+  _lkadmGeo = rows;
+  const by = {};
+  rows.forEach(r=>{ const k=r.coord_name; const o=by[k]||(by[k]={n:0,out:0,nogps:0,noloc:0,blocked:0,max:0}); o.n++;
+    if(r.result==='outside'){ o.out++; o.max=Math.max(o.max, Number(r.dist_m)||0); }
+    if(r.result==='no_gps') o.nogps++; if(r.result==='no_branch_loc') o.noloc++; if(r.blocked) o.blocked++; });
+  const list = Object.entries(by).sort((a,b)=>b[1].out-a[1].out || b[1].n-a[1].n);
+  const fmt = m => m>=1000 ? (m/1000).toFixed(1)+' كم' : Math.round(m)+' م';
+  const tot = rows.length, outN = rows.filter(r=>r.result==='outside').length;
+  const sel = `<select onchange="lkadmSetRule('coord_geofence', this.value, ${+rule.threshold||150})" style="font-family:Cairo,sans-serif;font-size:12px;padding:4px 8px;border-radius:6px">
+        <option value="off" ${rule.mode==='off'?'selected':''}>مش شغال</option>
+        <option value="warn" ${rule.mode==='warn'?'selected':''}>تحذير وتسجيل بس (تجربة)</option>
+        <option value="lock" ${rule.mode==='lock'?'selected':''}>يمنع الزيارة والحضور من بره الفرع</option></select>`;
+  return `<div style="margin-top:14px;border-top:2px solid #EAD9A8;padding-top:10px">
+    <div style="font-size:13px;font-weight:800;color:#731E2E;margin-bottom:6px">📍 تطبيق المنسق — موقع الفرع</div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12px;flex-wrap:wrap">الوضع: ${sel}
+      <span style="color:var(--text2)">النطاق ${+rule.threshold||150} متر + دقة الـ GPS (أقصى 300)</span></label>
+    <div style="font-size:12px;margin:8px 0 6px">آخر 7 أيام: <b>${tot}</b> فحص — بره الفرع <b style="color:#9E1B1B">${outN}</b>${tot?` (${Math.round(outN*100/tot)}%)`:''}
+      ${tot?`<button onclick="lkadmGeoPDF()" style="margin-right:8px;background:#731E2E;color:#fff;border:none;border-radius:6px;padding:4px 10px;font-size:11px;font-family:Cairo,sans-serif;cursor:pointer">تصدير PDF</button>`:''}</div>
+    ${list.length? `<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:11.5px">
+      <tr style="background:#F5EFE0"><th style="padding:5px;text-align:right">المنسق</th><th>فحوصات</th><th>بره الفرع</th><th>أبعد مسافة</th><th>من غير GPS</th><th>فرع مالوش موقع</th><th>اتمنع</th></tr>
+      ${list.map(([k,o])=>`<tr style="border-bottom:1px solid #eee;cursor:pointer" onclick="lkadmGeoOpen(this,'${lkadmEsc(k).replace(/'/g,'&#39;')}')"><td style="padding:5px;color:#731E2E;text-decoration:underline">${lkadmEsc(k)} ▾</td><td style="text-align:center">${o.n}</td><td style="text-align:center;color:${o.out?'#9E1B1B':'inherit'};font-weight:${o.out?700:400}">${o.out}</td><td style="text-align:center;direction:ltr">${o.out?fmt(o.max):'—'}</td><td style="text-align:center">${o.nogps}</td><td style="text-align:center">${o.noloc}</td><td style="text-align:center">${o.blocked}</td></tr>`).join('')}
+    </table></div>` : '<div style="font-size:11.5px;color:var(--text2)">لسه مفيش فحوصات متسجلة</div>'}
+  </div>`;
+}
+function lkadmGeoOpen(tr, name){
+  const nx = tr.nextElementSibling;
+  if(nx && nx.classList.contains('lkadm-geo-det')){ nx.remove(); return; }
+  const lab = {inside:'جوه الفرع', outside:'بره الفرع', no_gps:'مفيش GPS', no_branch_loc:'فرع مالوش موقع'};
+  const act = {visit:'زيارة', attendance_in:'حضور'};
+  const rs = _lkadmGeo.filter(r=>r.coord_name===name);
+  const html = rs.map(r=>`<div style="display:flex;gap:8px;flex-wrap:wrap;font-size:11px;padding:3px 0;border-bottom:1px dashed #eee">
+    <span style="direction:ltr">${new Date(r.created_at).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</span>
+    <span>${act[r.action]||lkadmEsc(r.action)}</span><b>${lkadmEsc(r.branch_name||'—')}</b>
+    <span style="color:${r.result==='outside'?'#9E1B1B':(r.result==='inside'?'#276749':'#92400E')}">${lab[r.result]||lkadmEsc(r.result)}${r.dist_m!=null?` — ${Math.round(r.dist_m)} م (النطاق ${Math.round(r.limit_m||0)}، الدقة ${Math.round(r.acc_m||0)})`:''}</span>
+    ${r.lat&&r.lng?`<a href="https://maps.google.com/?q=${r.lat},${r.lng}" target="_blank" style="color:#1D4ED8">الخريطة</a>`:''}${r.blocked?'<b style="color:#9E1B1B">اتمنع</b>':''}</div>`).join('');
+  tr.insertAdjacentHTML('afterend', `<tr class="lkadm-geo-det"><td colspan="7" style="padding:6px 8px;background:#FFFCF5">${html||'—'}</td></tr>`);
+}
+function lkadmGeoPDF(){
+  const rows=_lkadmGeo; if(!rows.length) return;
+  const E=lkadmEsc;
+  const lab = {inside:'جوه الفرع', outside:'بره الفرع', no_gps:'مفيش GPS', no_branch_loc:'فرع مالوش موقع'};
+  const col = {outside:'#9E1B1B', no_gps:'#92400E', no_branch_loc:'#92400E'};
+  const act = {visit:'زيارة', attendance_in:'حضور'};
+  const bad = rows.filter(r=>r.result!=='inside');
+  const td='padding:5px 6px;border-bottom:1px solid #EAD9A8;text-align:center;font-size:11.5px';
+  const tbl = `<table style="width:100%;border-collapse:collapse"><tr style="background:#731E2E;color:#fff">${['الوقت','المنسق','العملية','الفرع','النتيجة','المسافة','دقة GPS'].map(h=>`<th style="padding:6px;font-size:12px">${h}</th>`).join('')}</tr>`
+    + bad.map((r,i)=>`<tr style="background:${i%2?'#FBF6E8':'#fff'}"><td style="${td};direction:ltr">${new Date(r.created_at).toLocaleString('en-GB',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})}</td><td style="${td}">${E(r.coord_name)}</td><td style="${td}">${act[r.action]||E(r.action)}</td><td style="${td}">${E(r.branch_name||'—')}</td><td style="${td};color:${col[r.result]||'inherit'};font-weight:700">${lab[r.result]||E(r.result)}</td><td style="${td}">${r.dist_m!=null?Math.round(r.dist_m)+' م':'—'}</td><td style="${td}">${r.acc_m!=null?Math.round(r.acc_m)+' م':'—'}</td></tr>`).join('')
+    + (bad.length?'':`<tr><td colspan="7" style="${td}">مفيش</td></tr>`) + '</table>';
+  const outN = rows.filter(r=>r.result==='outside').length;
+  const body = repbalMetaGrid([['الفترة','آخر 7 أيام'],['عدد الفحوصات',String(rows.length)],['بره الفرع',String(outN)],['من غير GPS / فرع مالوش موقع', rows.filter(r=>r.result==='no_gps').length+' / '+rows.filter(r=>r.result==='no_branch_loc').length]])
+    + `<div style="font-size:15px;font-weight:900;color:#731E2E;border-bottom:2px solid #C8A96E;padding-bottom:5px;margin-bottom:8px">المحاولات اللي محتاجة مراجعة</div>` + tbl
+    + `<div style="font-size:11px;color:#6B5B45;margin-top:8px;line-height:1.8">النطاق المسموح = 150 متر + دقة الـ GPS وقت الفحص (أقصى 300 متر). "فرع مالوش موقع" = الزيارة اتسمحت واتبعت موقع المنسق للإدارة تعتمده.</div>`;
+  repbalHtmlToPdf(repbalBrandDoc('موقع الفرع — تطبيق المنسق', 'آخر 7 أيام', body), `موقع_الفرع_المنسقين_${localISO()}.pdf`, 'موقع الفرع — المنسقين', 'محاولات الزيارة والحضور من بره الفرع — الطحان جولدن داتس');
+}
 async function lkadmSetRule(code, mode, threshold){
-  if(mode==='lock' && !confirm('كده أي مندوب رصيده بالسالب هيتقفل تطبيقه أول ما يدخل. متأكد؟')){ lkadmLoad(); return; }
+  if(code==='coord_geofence' && mode==='lock' && !confirm('كده أي منسق بعيد عن الفرع مش هيقدر يحفظ زيارة أو يسجل حضور (إلا باستثناء من المشرف). متأكد؟')){ lkadmLoad(); return; }
+  if(code!=='coord_geofence' && mode==='lock' && !confirm('كده أي مندوب رصيده بالسالب هيتقفل تطبيقه أول ما يدخل. متأكد؟')){ lkadmLoad(); return; }
   try{ await lkadmRpc('rep_app_lock_rule_set',{p_code:code, p_mode:mode, p_threshold:threshold, p_by:(typeof CU!=='undefined'&&CU&&CU.name)||'admin'}); }
   catch(e){ alert('حصل خطأ: '+(e.message||e)); }
   lkadmLoad();
