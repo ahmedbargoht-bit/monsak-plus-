@@ -1694,6 +1694,22 @@ const mtApi = (() => {
     repBranches(name, route) {
       return call('api-data', 'rep-branches', { name, route });
     },
+    /** (29/11) فروع المنسق بإحداثياتها + قاعدة قفل الموقع */
+    geoBranches(name, route) {
+      return call('api-data', 'geo-branches', { name, route });
+    },
+    /** (29/11) تسجيل محاولة فحص الموقع — POST */
+    geoLog(d) {
+      return call('api-data', 'geo-log', null, { method: 'POST', body: d, retries: 0 });
+    },
+    /** (29/11) فرع مالوش موقع ← طلب حفظ موقعه (يعتمده الأدمن) — POST */
+    branchLocRequest(d) {
+      return call('api-data', 'branch-loc-request', null, { method: 'POST', body: d, retries: 0 });
+    },
+    /** استثناء واحد بالـ id */
+    checkoutException(id) {
+      return call('api-data', 'checkout-exception', { id });
+    },
   };
 
   // ─── Migration Helper ───────────────────────────────────
@@ -4737,14 +4753,147 @@ function startLocTracking(){
   window._notifInterval=setInterval(()=>{fetchMessages();fetchAssignments();},30*1000);
 }
 
+// ── (29/11/2026) قفل الموقع: الزيارة والحضور من جوه الفرع بس ───────────────
+// القاعدة في rep_app_lock_rules (code=coord_geofence): mode warn = تحذير وتسجيل بس | lock = يمنع | off = مفيش فحص
+// النطاق = threshold (150م) + دقة الـ GPS، وأقصى حاجة 300م. فرع مالوش موقع ← مسموح + يتبعت موقعه للأدمن يعتمده.
+const GEO_MAX_LIMIT = 300;
+let _geoCache = null; // {t, rule, branches}
+function _geoNorm(x){ return String(x||'').replace(/[()\s]/g,''); }
+function _geoDist(a1,o1,a2,o2){
+  const R=6371000, r=Math.PI/180, dA=(a2-a1)*r, dO=(o2-o1)*r;
+  const h=Math.sin(dA/2)**2+Math.cos(a1*r)*Math.cos(a2*r)*Math.sin(dO/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h));
+}
+async function _geoLoad(){
+  if(_geoCache && Date.now()-_geoCache.t < 10*60*1000) return _geoCache;
+  try{
+    const r = await mtApi.data.geoBranches(cu.name, cu.route||'');
+    if(r && r.branches){ _geoCache = {t:Date.now(), rule:r.rule||{mode:'warn',threshold:150}, branches:r.branches}; try{localStorage.setItem('geo_cache_'+cu.name, JSON.stringify(_geoCache));}catch(e){} return _geoCache; }
+  }catch(e){ console.warn('geo load', e); }
+  try{ const c = JSON.parse(localStorage.getItem('geo_cache_'+cu.name)||'null'); if(c && c.branches) return c; }catch(e){}
+  return null; // مفيش نت ومفيش كاش ← منقفلش حد بسبب مشكلة عندنا
+}
+function _geoGetPos(){
+  return new Promise(res=>{
+    if(!navigator.geolocation){ res(null); return; }
+    navigator.geolocation.getCurrentPosition(
+      p=>res({lat:p.coords.latitude, lng:p.coords.longitude, acc:Math.round(p.coords.accuracy||0)}),
+      ()=>res(null), {enableHighAccuracy:true, timeout:10000, maximumAge:0});
+  });
+}
+function _geoLog(d){ try{ mtApi.data.geoLog(Object.assign({coord_name:cu.name}, d)).catch(()=>{}); }catch(e){} }
+function _geoModal(html, buttons){
+  return new Promise(res=>{
+    let ov=document.getElementById('geo-modal'); if(ov) ov.remove();
+    ov=document.createElement('div'); ov.id='geo-modal';
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:99999;display:flex;align-items:center;justify-content:center;padding:18px;direction:rtl';
+    ov.innerHTML='<div style="background:#fff;border-radius:16px;max-width:380px;width:100%;padding:18px;font-family:inherit;box-shadow:0 10px 30px rgba(0,0,0,.3)">'+html+'<div id="geo-modal-btns" style="display:flex;flex-direction:column;gap:8px;margin-top:14px"></div></div>';
+    document.body.appendChild(ov);
+    const box=ov.querySelector('#geo-modal-btns');
+    buttons.forEach(b=>{ const el=document.createElement('button'); el.className='btn '+(b.cls||'btn-blue'); el.style.margin='0'; el.innerHTML=b.label; el.onclick=()=>{ ov.remove(); res(b.v); }; box.appendChild(el); });
+  });
+}
+// طلب استثناء من المشرف (بيظهر في طلبات الاستثناء عنده) — بيرجع true لو اتوافق عليه خلال 5 دقايق
+async function _geoAskException(action, branch, why){
+  const now=new Date(), t=now.getHours().toString().padStart(2,'0')+':'+now.getMinutes().toString().padStart(2,'0');
+  let id=null;
+  try{
+    const res = await _apiFetch(`${SUPABASE_URL}/rest/v1/checkout_exceptions`, {method:'POST',
+      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=representation'},
+      body: JSON.stringify({rep_name:cu.name, rep_route:cu.route, rep_group:cu.group,
+        reason:'📍 استثناء موقع — '+(action==='visit'?'حفظ زيارة':'تسجيل حضور')+(branch?' — '+branch:'')+' — '+why,
+        status:'pending', lat:'', lng:'', checkout_time:t})});
+    const j = await res.json(); id = Array.isArray(j)&&j[0] ? j[0].id : null;
+  }catch(e){}
+  if(!id){ alert('تعذر إرسال الطلب — تأكد من النت وحاول تاني'); return false; }
+  showToastPWA('📨 اتبعت للمشرف — مستني موافقته...');
+  for(let i=0;i<30;i++){
+    await new Promise(r=>setTimeout(r,10000));
+    try{ const r=await mtApi.data.checkoutException(id); const st=Array.isArray(r)&&r[0]?r[0].status:''; 
+      if(st==='approved'){ showToastPWA('✅ المشرف وافق'); return true; }
+      if(st==='rejected'){ alert('❌ المشرف رفض الاستثناء'); return false; } }catch(e){}
+  }
+  alert('المشرف لسه ماردش — حاول تاني بعد شوية'); return false;
+}
+// action: 'visit' | 'attendance_in' — branch: اسم الفرع (أو فاضي ← أقرب فرع من فروعك)
+// بيرجع {ok, loc:{lat,lng}}
+async function geoGuard(action, branch){
+  const geo = await _geoLoad();
+  const rule = geo ? geo.rule : {mode:'warn', threshold:150};
+  const mode = rule.mode || 'warn';
+  const base = Number(rule.threshold)||150;
+  while(true){
+    const pos = await _geoGetPos();
+    const loc = pos ? {lat:pos.lat.toFixed(5), lng:pos.lng.toFixed(5)} : {lat:'', lng:''};
+    if(mode==='off' || !geo) return {ok:true, loc};
+    if(!pos){
+      _geoLog({action, branch_name:branch||null, result:'no_gps', mode, blocked:mode==='lock'});
+      if(mode!=='lock'){ showToastPWA('⚠️ مش قادرين نحدد موقعك — شغّل الـ GPS'); return {ok:true, loc}; }
+      const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 الموقع مش شغال</div><div style="font-size:14px;line-height:1.7">لازم الـ GPS يكون شغال عشان '+(action==='visit'?'تحفظ الزيارة':'تسجل الحضور')+'.<br>افتح الموقع (Location) من الموبايل وحاول تاني.</div>',
+        [{label:'🔄 حاول تاني',v:'retry'},{label:'📨 اطلب استثناء من المشرف',v:'exc',cls:'btn-outline'},{label:'إلغاء',v:'cancel',cls:'btn-outline'}]);
+      if(v==='retry') continue;
+      if(v==='exc'){ const okx = await _geoAskException(action, branch, 'مفيش إشارة GPS'); if(okx) return {ok:true, loc}; }
+      return {ok:false, loc};
+    }
+    const limit = Math.min(base + (pos.acc||0), GEO_MAX_LIMIT);
+    let target=null;
+    if(branch){
+      target = geo.branches.find(b=>_geoNorm(b.branch_name)===_geoNorm(branch)) || {branch_name:branch, lat:null, lng:null};
+    }else{
+      let best=null;
+      geo.branches.forEach(b=>{ const la=parseFloat(b.lat), lo=parseFloat(b.lng); if(!isFinite(la)||!isFinite(lo)) return;
+        const d=_geoDist(pos.lat,pos.lng,la,lo); if(!best||d<best.d) best={b,d}; });
+      target = best ? best.b : null;
+    }
+    const tla=target?parseFloat(target.lat):NaN, tlo=target?parseFloat(target.lng):NaN;
+    if(!target || !isFinite(tla) || !isFinite(tlo)){
+      _geoLog({action, branch_name:target?target.branch_name:null, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, limit_m:limit, result:'no_branch_loc', mode});
+      if(target && target.branch_name){
+        try{ mtApi.data.branchLocRequest({branch:target.branch_name, by:cu.name, lat:pos.lat, lng:pos.lng, acc:pos.acc}).catch(()=>{}); }catch(e){}
+        showToastPWA('📍 الفرع ده مالوش موقع متسجل — اتبعت موقعك للإدارة تعتمده');
+      }
+      return {ok:true, loc};
+    }
+    const dist = Math.round(_geoDist(pos.lat,pos.lng,tla,tlo));
+    const inside = dist <= limit;
+    _geoLog({action, branch_name:target.branch_name, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, dist_m:dist, limit_m:limit,
+             result:inside?'inside':'outside', mode, blocked:(!inside && mode==='lock')});
+    if(inside) return {ok:true, loc};
+    const far = dist>=1000 ? (dist/1000).toFixed(1)+' كم' : dist+' متر';
+    if(mode!=='lock'){
+      showToastPWA('⚠️ إنت بعيد عن '+target.branch_name+' بـ '+far+' — المفروض تكون جوه الفرع (اتسجل عندنا)');
+      return {ok:true, loc};
+    }
+    const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 إنت مش في الفرع</div><div style="font-size:14px;line-height:1.8">إنت بعيد عن <b>'+target.branch_name+'</b> بحوالي <b>'+far+'</b>.<br>'+(action==='visit'?'حفظ الزيارة':'تسجيل الحضور')+' بيتعمل من جوه الفرع بس (لحد '+Math.round(limit)+' متر).<br><span style="color:#6B7280;font-size:12px">دقة الـ GPS دلوقتي: '+pos.acc+' متر — لو إنت جوه الفرع فعلاً اطلع قرب الباب وحاول تاني.</span></div>',
+      [{label:'🔄 حاول تاني',v:'retry'},{label:'📨 اطلب استثناء من المشرف',v:'exc',cls:'btn-outline'},{label:'إلغاء',v:'cancel',cls:'btn-outline'}]);
+    if(v==='retry') continue;
+    if(v==='exc'){ const okx = await _geoAskException(action, target.branch_name, 'بعيد '+far); if(okx) return {ok:true, loc}; }
+    return {ok:false, loc};
+  }
+}
+
 // ── Attendance ─────────────────────────────────────────────────
 let _recordingAtt = false;
+let _geoAttPassed = false;
 function recordAtt(type){
   if(_recordingAtt) return; // منع الضغط المتكرر اللي بيسبب سجلات مكررة
   const aw=document.getElementById('att-warn');
   if(type==='out'&&!attIn){aw.textContent='سجل الحضور أولاً';aw.style.display='block';setTimeout(()=>aw.style.display='none',3000);return;}
   // لو الحضور متسجل بالفعل، منعمش insert تاني
   if(type==='in'&&attIn){return;}
+
+  // (29/11) فحص الموقع قبل الحضور — لازم يكون جوه فرع من فروعه
+  if(type==='in' && !_geoAttPassed){
+    _recordingAtt = true;
+    const _b0 = document.getElementById('btn-in'); if(_b0) _b0.style.pointerEvents='none';
+    showToastPWA('📍 بنتأكد من موقعك...');
+    const _fb = (document.getElementById('f-branch')||{}).value || (isFixedRep(cu?.coordType) ? (cu?.fixedBranch||'') : '');
+    geoGuard('attendance_in', _fb).then(g=>{
+      _recordingAtt = false; if(_b0) _b0.style.pointerEvents='';
+      if(g && g.ok){ _geoAttPassed = true; recordAtt('in'); _geoAttPassed = false; }
+    }).catch(()=>{ _recordingAtt = false; if(_b0) _b0.style.pointerEvents=''; });
+    return;
+  }
 
   _recordingAtt = true;
   const btnEl = document.getElementById('btn-'+type);
@@ -4958,7 +5107,14 @@ async function saveVisit(){
   }
 
   // موقع GPS لحظي لنفس الزيارة دي بالتحديد — بدل موقع تسجيل الحضور الصباحي
-  const freshLoc = await getFreshGPSLocation();
+  // (29/11) + فحص إن المنسق جوه الفرع ده (geoGuard) — في وضع القفل لو بعيد الزيارة مش بتتحفظ
+  const _geo = await geoGuard('visit', branch);
+  if(!_geo || !_geo.ok){
+    _savingVisit = false;
+    if(btn){ btn.disabled=false; btn.innerHTML='<i class="ti ti-device-floppy"></i> حفظ الزيارة'; }
+    return;
+  }
+  const freshLoc = _geo.loc;
   const nowTime = new Date().toTimeString().slice(0,5);
 
   if(btn){ btn.innerHTML='<i class="ti ti-loader"></i> جاري الحفظ...'; }
