@@ -4859,13 +4859,23 @@ async function _geoLoad(){
   try{ const c = JSON.parse(localStorage.getItem('geo_cache_'+cu.name)||'null'); if(c && c.branches) return c; }catch(e){}
   return null; // مفيش نت ومفيش كاش ← منقفلش حد بسبب مشكلة عندنا
 }
-function _geoGetPos(){
+// (1/12) جوه المولات والهايبرات الـ GPS الدقيق بيفشل كتير (كارفور مول مصر: 15 محاولة "مفيش GPS").
+// لو القراءة الدقيقة فشلت بسبب وقت أو إشارة (مش رفض الإذن) ← نجرب قراءة الشبكة/الواي فاي الأقل دقة.
+function _geoGetPosOnce(high, timeout, maxAge){
   return new Promise(res=>{
-    if(!navigator.geolocation){ res(null); return; }
     navigator.geolocation.getCurrentPosition(
       p=>res({lat:p.coords.latitude, lng:p.coords.longitude, acc:Math.round(p.coords.accuracy||0)}),
-      ()=>res(null), {enableHighAccuracy:true, timeout:10000, maximumAge:0});
+      e=>res({err:(e&&e.code)||0}), {enableHighAccuracy:high, timeout, maximumAge:maxAge});
   });
+}
+async function _geoGetPos(){
+  if(!navigator.geolocation) return null;
+  const a = await _geoGetPosOnce(true, 10000, 0);
+  if(a && !a.err) return a;
+  if(a && a.err===1) return null; // المنسق رافض إذن الموقع — لازم يفعّله
+  const b = await _geoGetPosOnce(false, 15000, 120000);
+  if(b && !b.err) return b;
+  return null;
 }
 function _geoLog(d){ try{ mtApi.data.geoLog(Object.assign({coord_name:cu.name}, d)).catch(()=>{}); }catch(e){} }
 function _geoModal(html, buttons){
@@ -4942,8 +4952,18 @@ async function geoGuard(action, branch, opts){
       }
       return {ok:true, loc};
     }
-    const dist = Math.round(_geoDist(pos.lat,pos.lng,tla,tlo));
-    const inside = dist <= limit;
+    let dist = Math.round(_geoDist(pos.lat,pos.lng,tla,tlo));
+    // (1/12) لو بره بفرق بسيط ← قراءة تانية بعد ثانيتين وناخد الأقرب (الـ GPS بيتهز جوه المباني)
+    if(dist > Math.min(base + (pos.acc||0), GEO_MAX_LIMIT) && dist <= GEO_MAX_LIMIT + 400){
+      await new Promise(r=>setTimeout(r,2000));
+      const p2 = await _geoGetPos();
+      if(p2){
+        const d2 = Math.round(_geoDist(p2.lat,p2.lng,tla,tlo));
+        if(d2 < dist){ dist = d2; pos.lat=p2.lat; pos.lng=p2.lng; pos.acc=p2.acc; }
+      }
+    }
+    const limit2 = Math.min(base + (pos.acc||0), GEO_MAX_LIMIT);
+    const inside = dist <= Math.max(limit, limit2);
     _geoLog({action, branch_name:target.branch_name, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, dist_m:dist, limit_m:limit,
              result:inside?'inside':'outside', mode, blocked:(!inside && mode==='lock' && !logOnly)});
     if(inside || logOnly) return {ok:true, loc};
