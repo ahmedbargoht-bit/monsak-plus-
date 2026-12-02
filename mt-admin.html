@@ -16191,22 +16191,61 @@ function deleteProdFromPDB(itemKeyStr){
   showToast('🗑️ تم حذف الصنف: '+snf);
 }
 
-function addProductToPDB(){
+// ══ إضافة صنف جديد (2/12/2026): التصنيف إجباري + منع تكرار الاسم + الباركود إجباري (كاميرا الموبايل) + "➕ جديد" للفئة/التصنيف/المجموعة ══
+const NP_NEW='__np_new__';
+function npNorm(s){ return String(s||'').replace(/[ً-ْ]/g,'').replace(/[ىي]/g,'ي').replace(/[أإآ]/g,'ا').replace(/ة/g,'ه').replace(/ /g,' ').replace(/\s+/g,' ').trim(); }
+function npMsg(html,col){ const m=document.getElementById('np-msg'); if(m) m.innerHTML = html ? `<span style="color:${col||'#C0392B'};font-weight:700">${html}</span>` : ''; }
+// بيدوّر على اسم الصنف في كل القايمة (PDB) — بيرجع مكانه لو موجود
+function npFindProduct(snf){
+  const k=npNorm(snf);
+  for(const f of Object.keys(PDB||{})) for(const c of Object.keys(PDB[f]||{})) for(const g of Object.keys(PDB[f][c]||{})){
+    const arr=PDB[f][c][g]; if(Array.isArray(arr) && arr.some(x=>npNorm(x)===k)) return [f,c,g].filter(Boolean).join(' ← ');
+  }
+  return null;
+}
+async function npBarcodeOwner(code){
+  const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+  const r=await fetch(`${SUPABASE_URL}/rest/v1/tamr_sales_item_catalog?item_code=eq.${encodeURIComponent(code)}&select=item_name&limit=1`,{headers:H});
+  if(!r.ok) throw new Error('مقدرتش أتأكد من الباركود — اتأكد من النت');
+  const rows=await r.json(); return (rows&&rows[0]&&rows[0].item_name)||null;
+}
+async function addProductToPDB(){
   const fea=document.getElementById('np-fea')?.value.trim();
   const cat=document.getElementById('np-cat')?.value.trim();
   const grp=document.getElementById('np-grp')?.value.trim()||'';
   const snf=document.getElementById('np-snf')?.value.trim();
-  if(!fea||!snf){ alert('الفئة واسم الصنف مطلوبان'); return; }
+  const code=(document.getElementById('np-barcode')?.value||'').replace(/\s+/g,'').trim();
+  if(!fea||fea===NP_NEW){ npMsg('اختار الفئة'); return; }
+  if(!cat||cat===NP_NEW){ npMsg('اختار التصنيف'); return; }
+  if(grp===NP_NEW){ npMsg('اختار المجموعة أو سيبها فاضية'); return; }
+  if(!snf){ npMsg('اكتب اسم الصنف'); return; }
+  if(!code){ npMsg('الباركود إجباري — صوّره أو اكتبه'); return; }
+  if(!/^[0-9A-Za-z\-]{4,40}$/.test(code)){ npMsg('الباركود شكله غلط — اتأكد منه'); return; }
+  const where=npFindProduct(snf);
+  if(where){ npMsg(`الصنف ده موجود قبل كده: ${srrEsc(where)}`); return; }
+  const btn=document.getElementById('np-add-btn'); if(btn){ if(btn.disabled) return; btn.disabled=true; }
+  npMsg('جارٍ الحفظ...','#6B5B45');
+  try{
+    const owner=await npBarcodeOwner(code);
+    if(owner && npNorm(owner)!==npNorm(snf)){ npMsg(`الباركود ده متسجل لصنف تاني: ${srrEsc(owner)}`); return; }
+    try{ await sciBuildBarcodeIndex(); }catch(e){}
+    const old=_sciBarcodeIdx ? _sciBarcodeIdx[snf] : null;
+    if(old && old!==code){ npMsg(`الصنف ده ليه باركود تاني في الكتالوج (${srrEsc(old)}) — عدّله من "أصناف العملاء"`); return; }
+    await sciSaveBarcodeToMT(snf, code);   // الباركود الأول — لو فشل الصنف مايتضافش
+    if(_sciBarcodeIdx) _sciBarcodeIdx[snf]=code;
+  }catch(e){ npMsg('❌ الباركود ماتحفظش: '+srrEsc(e.message||'حاول تاني')+' — الصنف مااتضافش'); return; }
+  finally{ if(btn) btn.disabled=false; }
   if(!PDB[fea]) PDB[fea]={};
   if(!PDB[fea][cat]) PDB[fea][cat]={};
   if(!PDB[fea][cat][grp]) PDB[fea][cat][grp]=[];
   PDB[fea][cat][grp].push(snf);
   try{ localStorage.setItem('pdb_cache',JSON.stringify(PDB)); }catch(e){}
   saveProductsToSupabase(PDB);
+  npMsg('');
   closeModal('modal-add-product');
   renderProdDB();
   splSyncProductsFromPDB();
-  showToast('✅ تم إضافة الصنف: '+snf);
+  showToast('✅ تم إضافة الصنف: '+snf+' — باركود '+code);
   if(window._nicAdding){ const it=window._nicAdding; window._nicAdding=null;
     // الصنف اللي اتضاف من قائمة "مش في الكتالوج" ينزل لوحده لأصناف العملاء اللي اشتروه (زي الصنف الجديد في الرفع)
     const ent=(Array.isArray(_nicData)?_nicData:[]).find(x=>x.item===it);
@@ -16216,44 +16255,132 @@ function addProductToPDB(){
       try{ nicLoad(); }catch(e){} })(); }
 }
 
+function npFillSel(sel, list, ph){
+  sel.innerHTML=`<option value="">${ph}</option>`;
+  list.forEach(v=>{ const o=document.createElement('option');o.value=v;o.textContent=v;sel.appendChild(o); });
+  const o=document.createElement('option'); o.value=NP_NEW; o.textContent='➕ جديد...'; sel.appendChild(o);
+}
+// "➕ جديد": بيطلب الاسم، ولو موجود بنفس الاسم (بعد التوحيد) بيختار الموجود بدل ما يعمل تكرار
+function npPickNew(sel, label){
+  if(sel.value!==NP_NEW) return true;
+  const v=(prompt(`اسم ${label} الجديد:`)||'').replace(/\s+/g,' ').trim();
+  if(!v){ sel.value=''; return false; }
+  const ex=[...sel.options].find(o=>o.value!==NP_NEW && o.value && npNorm(o.value)===npNorm(v));
+  if(ex){ sel.value=ex.value; return true; }
+  const o=document.createElement('option'); o.value=v; o.textContent=v+' (جديد)';
+  sel.insertBefore(o, sel.querySelector(`option[value="${NP_NEW}"]`)); sel.value=v; return true;
+}
+
 function openAddProductModal(){
   // ملأ قائمة الفئات من PDB
   const feaSel=document.getElementById('np-fea');
   const catSel=document.getElementById('np-cat');
   const grpSel=document.getElementById('np-grp');
-  if(feaSel){
-    const feas=Object.keys(PDB||{}).sort();
-    feaSel.innerHTML='<option value="">— اختر فئة —</option>';
-    feas.forEach(f=>{ const o=document.createElement('option');o.value=f;o.textContent=f;feaSel.appendChild(o); });
-  }
+  if(feaSel) npFillSel(feaSel, Object.keys(PDB||{}).sort(), '— اختر فئة —');
   if(catSel) catSel.innerHTML='<option value="">— اختر تصنيفاً —</option>';
   if(grpSel) grpSel.innerHTML='<option value="">— اختر مجموعة —</option>';
   if(document.getElementById('np-snf')) document.getElementById('np-snf').value='';
+  if(document.getElementById('np-barcode')) document.getElementById('np-barcode').value='';
+  npMsg('');
   openModal('modal-add-product');
 }
 
 function onNpFeaChange(){
-  const fea=document.getElementById('np-fea')?.value;
+  const feaSel=document.getElementById('np-fea');
   const catSel=document.getElementById('np-cat');
   const grpSel=document.getElementById('np-grp');
-  catSel.innerHTML='<option value="">— اختر تصنيفاً —</option>';
+  npPickNew(feaSel,'الفئة');
+  const fea=feaSel?.value;
   grpSel.innerHTML='<option value="">— اختر مجموعة —</option>';
-  if(!fea||!PDB[fea]) return;
-  Object.keys(PDB[fea]).sort().forEach(c=>{
-    const o=document.createElement('option');o.value=c;o.textContent=c;catSel.appendChild(o);
-  });
+  if(!fea){ catSel.innerHTML='<option value="">— اختر تصنيفاً —</option>'; return; }
+  npFillSel(catSel, Object.keys(PDB[fea]||{}).filter(Boolean).sort(), '— اختر تصنيفاً —');
 }
 
 function onNpCatChange(){
   const fea=document.getElementById('np-fea')?.value;
-  const cat=document.getElementById('np-cat')?.value;
+  const catSel=document.getElementById('np-cat');
   const grpSel=document.getElementById('np-grp');
-  grpSel.innerHTML='<option value="">— اختر مجموعة —</option>';
-  if(!fea||!cat||!PDB[fea]?.[cat]) return;
-  Object.keys(PDB[fea][cat]).sort().forEach(g=>{
-    if(!g) return;
-    const o=document.createElement('option');o.value=g;o.textContent=g;grpSel.appendChild(o);
-  });
+  npPickNew(catSel,'التصنيف');
+  const cat=catSel?.value;
+  if(!fea||!cat){ grpSel.innerHTML='<option value="">— اختر مجموعة —</option>'; return; }
+  npFillSel(grpSel, Object.keys(PDB[fea]?.[cat]||{}).filter(Boolean).sort(), '— اختر مجموعة —');
+}
+function onNpGrpChange(){ npPickNew(document.getElementById('np-grp'),'المجموعة'); }
+
+// ══ قارئ الباركود بالكاميرا (2/12/2026) — BarcodeDetector لو المتصفح بيدعمه (كروم أندرويد)، وإلا مكتبة ZXing بتتحمّل وقت الحاجة بس ══
+let _npScan=null;
+function npScanClose(){
+  const s=_npScan; _npScan=null; if(!s) return;
+  s.stopped=true;
+  try{ s.stream && s.stream.getTracks().forEach(t=>t.stop()); }catch(e){}
+  document.getElementById('np-scan-ov')?.remove();
+}
+function npScanDone(code){
+  code=String(code||'').replace(/\s+/g,'').trim(); if(!code) return;
+  const inp=document.getElementById('np-barcode'); if(inp) inp.value=code;
+  try{ navigator.vibrate && navigator.vibrate(120); }catch(e){}
+  npScanClose(); npMsg('✅ اتقرا الباركود: '+srrEsc(code),'#2E7D32');
+}
+function npLoadZXing(){
+  if(window.ZXing) return Promise.resolve();
+  return new Promise((ok,bad)=>{ const sc=document.createElement('script'); sc.src='https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+    sc.onload=()=>ok(); sc.onerror=()=>bad(new Error('مكتبة قراءة الباركود ماتحمّلتش — اتأكد من النت')); document.head.appendChild(sc); });
+}
+async function npScanOpen(){
+  if(_npScan) return;
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){ npMsg('المتصفح ده مش بيدعم الكاميرا — اكتب الباركود بإيدك'); return; }
+  const ov=document.createElement('div'); ov.id='np-scan-ov';
+  ov.style.cssText='position:fixed;inset:0;z-index:100000;background:rgba(0,0,0,.92);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:14px;direction:rtl;font-family:Cairo,sans-serif';
+  ov.innerHTML=`<div style="color:#fff;font-size:15px;font-weight:800;margin-bottom:8px">📷 وجّه الكاميرا على الباركود</div>
+    <div style="position:relative;width:100%;max-width:480px">
+      <video id="np-scan-video" playsinline muted style="width:100%;border-radius:12px;background:#000"></video>
+      <div style="position:absolute;left:8%;right:8%;top:38%;height:24%;border:3px solid #E8C88A;border-radius:8px;background:transparent;pointer-events:none"></div>
+    </div>
+    <div id="np-scan-st" style="color:#ddd;font-size:12px;margin-top:8px">جارٍ فتح الكاميرا...</div>
+    <button type="button" onclick="npScanClose()" style="margin-top:12px;min-width:140px;min-height:44px;background:#fff;color:#731E2E;border:none;border-radius:10px;font-family:Cairo,sans-serif;font-size:14px;font-weight:800;cursor:pointer">إلغاء</button>`;
+  document.body.appendChild(ov);
+  const st=t=>{ const e=document.getElementById('np-scan-st'); if(e) e.textContent=t; };
+  const video=document.getElementById('np-scan-video');
+  const s=_npScan={stopped:false};
+  const cons={video:{facingMode:{ideal:'environment'},width:{ideal:1280},height:{ideal:720}},audio:false};
+  try{
+    let det=null;
+    if('BarcodeDetector' in window){
+      try{
+        const want=['ean_13','ean_8','upc_a','upc_e','code_128','code_39','code_93','itf','codabar','qr_code'];
+        const sup=await BarcodeDetector.getSupportedFormats();
+        const f=want.filter(x=>sup.includes(x)); if(f.length) det=new BarcodeDetector({formats:f});
+      }catch(e){ det=null; }
+    }
+    if(!det){
+      st('جارٍ تحميل قارئ الباركود...');
+      await npLoadZXing();
+      if(s.stopped) return;
+      const hints=new Map();
+      hints.set(ZXing.DecodeHintType.POSSIBLE_FORMATS,[ZXing.BarcodeFormat.EAN_13,ZXing.BarcodeFormat.EAN_8,ZXing.BarcodeFormat.UPC_A,ZXing.BarcodeFormat.UPC_E,ZXing.BarcodeFormat.CODE_128,ZXing.BarcodeFormat.CODE_39,ZXing.BarcodeFormat.ITF,ZXing.BarcodeFormat.QR_CODE]);
+      hints.set(ZXing.DecodeHintType.TRY_HARDER,true);
+      const rd=new ZXing.MultiFormatReader(); rd.setHints(hints);
+      const cv=document.createElement('canvas'), cx=cv.getContext('2d',{willReadFrequently:true});
+      // ZXing بيقرا صورة من الفيديو كل شوية (من غير decodeFromConstraints عشان مايعلّقش لو الفيديو شغال قبله)
+      det={ detect: async(v)=>{ cv.width=v.videoWidth; cv.height=v.videoHeight; cx.drawImage(v,0,0);
+        try{ const r=rd.decode(new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(new ZXing.HTMLCanvasElementLuminanceSource(cv)))); return [{rawValue:r.getText()}]; }
+        catch(e){ return []; } } };
+    }
+    s.stream=await navigator.mediaDevices.getUserMedia(cons);
+    if(s.stopped){ s.stream.getTracks().forEach(t=>t.stop()); return; }
+    video.srcObject=s.stream; await video.play().catch(()=>{});
+    st('قرّب الباركود لحد ما يتقري لوحده');
+    const loop=async()=>{
+      if(s.stopped||_npScan!==s) return;
+      try{ if(video.readyState>=2 && video.videoWidth){ const r=await det.detect(video); if(r&&r.length&&r[0].rawValue){ npScanDone(r[0].rawValue); return; } } }catch(e){}
+      setTimeout(loop,200);
+    };
+    loop();
+  }catch(e){
+    const m = (e && (e.name==='NotAllowedError'||e.name==='SecurityError')) ? 'الكاميرا مقفولة — اسمح للمتصفح يستخدم الكاميرا وجرّب تاني'
+            : (e && e.name==='NotFoundError') ? 'مفيش كاميرا على الجهاز ده' : (e&&e.message)||'الكاميرا ماشتغلتش';
+    npScanClose(); npMsg('❌ '+srrEsc(m)+' — أو اكتب الباركود بإيدك');
+  }
 }
 
 async function pullPDBToApp(){
@@ -46875,7 +47002,7 @@ async function repbalShareRepInventory(){
     <div class="form-grid">
       <div class="form-fld">
         <label class="form-lbl">المجموعة الفرعية</label>
-        <select id="np-grp">
+        <select id="np-grp" onchange="onNpGrpChange()">
           <option value="">— اختر مجموعة —</option>
         </select>
       </div>
@@ -46884,9 +47011,18 @@ async function repbalShareRepInventory(){
         <input type="text" id="np-snf" placeholder="علبة فينيل رطب"/>
       </div>
     </div>
+    <!-- 2/12/2026: الباركود إجباري — بيتقري بكاميرا الموبايل أو يتكتب بالإيد، وبيتحفظ في tamr_sales_item_catalog -->
+    <div class="form-fld" style="margin-top:4px">
+      <label class="form-lbl">الباركود *</label>
+      <div style="display:flex;gap:8px">
+        <input type="text" id="np-barcode" inputmode="numeric" dir="ltr" placeholder="صوّر الباركود أو اكتبه" style="flex:1;font-family:monospace"/>
+        <button type="button" class="btn btn-green" onclick="npScanOpen()" style="flex-shrink:0;white-space:nowrap">📷 صوّر</button>
+      </div>
+    </div>
+    <div id="np-msg" style="font-size:12px;margin-top:6px;min-height:16px"></div>
     <div class="modal-footer">
       <button class="btn btn-ghost" onclick="closeModal('modal-add-product')">إلغاء</button>
-      <button class="btn btn-blue" onclick="addProductToPDB()"><i class="ti ti-plus"></i> إضافة</button>
+      <button class="btn btn-blue" id="np-add-btn" onclick="addProductToPDB()"><i class="ti ti-plus"></i> إضافة</button>
     </div>
   </div>
 </div>
