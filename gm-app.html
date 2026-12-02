@@ -37229,10 +37229,13 @@ async function sciLoadNewPx(){
   }catch(e){ console.error('[sci newpx]', e); }
 }
 // سعر الصنف للعميل المختار: السعر الجديد المؤكد لو موجود، وإلا سعر الكتالوج
+// 2/12/2026: أصناف القايمة الاستثنائية للعميل الحالي {اسم الصنف: {price, list}} — بتظهر في أصناف العميل حتى لو ماتباعتش، وبسعر القايمة
+let _sciListMap = {};
 function sciPriceFor(key){
   const pr = (typeof _splPrices!=='undefined' ? _splPrices : []).find(x=>x.snf_name===key);
   const nw = (_sciCurrentClientRaw && _sciCurrentClientRaw!=='__ALL__') ? (_sciNewPx[sciClKey(_sciCurrentClientRaw)]||{})[key] : null;
-  return { price: nw ? nw.np : (pr?.price||0), tax_pct: pr?.tax_pct||0, nw };
+  const sl = (!nw && _sciListMap && _sciListMap[key] && _sciListMap[key].price>0) ? _sciListMap[key] : null;
+  return { price: nw ? nw.np : (sl ? sl.price : (pr?.price||0)), tax_pct: pr?.tax_pct||0, nw, spl: sl ? {list:sl.list, general:(pr?.price||0)} : null };
 }
 async function sciOnClientChange(){
   const client = document.getElementById('sci-client')?.value || '';
@@ -37352,6 +37355,25 @@ async function sciOnClientChange(){
     }catch(e){ console.error('[sciOnClientChange manual]', e); }
   }
 
+  // 2/12/2026: أصناف القوايم الاستثنائية النشطة للعميل ده (products_db.client_pricelists) — بتظهر هنا بسعر القايمة
+  // حتى لو ماتباعتش. مش بتتضاف لـ client_items_manual، فمابتنزلش للمنسق غير لما تتورد للفرع (من الفواتير).
+  _sciListMap = {};
+  if(!isAll){
+    try{
+      const lres = await fetch(`${SUPABASE_URL}/rest/v1/products_db?key=eq.client_pricelists&select=value`, {headers:H, cache:'no-store'});
+      const ld = lres.ok ? await lres.json().catch(()=>[]) : [];
+      const lists = (Array.isArray(ld) && ld.length) ? JSON.parse(ld[0].value||'[]') : [];
+      (Array.isArray(lists)?lists:[]).filter(pl=>pl && pl.active && (pl.clients||[]).includes(client)).forEach(pl=>{
+        (pl.products||[]).forEach(pr=>{
+          if(!pr || !pr.name) return;
+          const cn = sciCanonicalItemName(String(pr.name).trim());
+          _sciListMap[cn] = {price: parseFloat(pr.price)||0, list: pl.name||''};
+          seen[cn] = true;
+        });
+      });
+    }catch(e){ console.error('[sciOnClientChange pricelist]', e); }
+  }
+
   // الأصناف اللي الأدمن أخفاها يدويًا — إما لعميل بعينه، أو عامةً من كل العملاء (client_name = '__GLOBAL__')
   _sciShowActions = true;
   _sciHiddenSet = new Set();
@@ -37454,8 +37476,8 @@ function sciRenderTable(){
           ? `<span>${r.barcode}</span>${!_sciEditMode?'':` <button title="تعديل الباركود" onclick="mebcOpen('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:var(--caramel);font-size:12px;vertical-align:middle" ><i class="ti ti-pencil"></i></button>`}`
           : !_sciEditMode ? `<span style="color:#ccc;font-family:Cairo,sans-serif">—</span>` : `<span style="color:#ccc;font-family:Cairo,sans-serif">—</span> <button onclick="mebcOpen('${r.name.replace(/'/g,"\\'")}')" style="border:1px solid var(--border);background:#F9F6F1;border-radius:6px;padding:1px 8px;cursor:pointer;color:var(--caramel);font-family:Cairo,sans-serif;font-size:11px;font-weight:600">+ إضافة</button>`}
       </td>
-      <td style="padding:7px 12px;font-weight:600">${r.name}${_sciManualSet.has(r.name)?` <span title="مضاف يدويًا" style="background:#E1F5EE;color:#0F6E56;padding:1px 7px;border-radius:8px;font-size:10px;font-weight:700">يدوي</span>${!_sciEditMode?'':` <button title="إزالة من أصناف العميل" onclick="sciManualRemove('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:#C0392B;font-size:13px;vertical-align:middle"><i class="ti ti-x"></i></button>`}`:''}${!_sciEditMode?'':` <button title="دمج الصنف ده مع صنف مسجّل في النظام (نفس الصنف باسم تاني)" onclick="sciOpenMerge('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:#0F6E56;font-size:13px;vertical-align:middle"><i class="ti ti-git-merge"></i></button>`}${!_sciEditMode?'':` <button title="تعديل اسم الصنف في كل النظام" onclick="sciRenameItem('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:var(--caramel);font-size:12px;vertical-align:middle"><i class="ti ti-edit"></i></button>`}</td>
-      <td style="padding:7px 12px;text-align:center;font-weight:700;color:${price>0?'var(--navy)':'#ccc'}">${price>0?price.toFixed(2):'—'}${pr.nw?`<div style="font-size:9.5px;color:#15803D;font-weight:700">🆕 سعر جديد مؤكد (كان ${pr.nw.op.toFixed(2)})</div>`:''}</td>
+      <td style="padding:7px 12px;font-weight:600">${r.name}${_sciListMap[r.name]?` <span title="من قايمة الأسعار الاستثنائية: ${String(_sciListMap[r.name].list).replace(/"/g,'&quot;')}" style="background:#FFF6DB;color:#8A6D1F;padding:1px 7px;border-radius:8px;font-size:10px;font-weight:700">⭐ قايمة</span>`:''}${_sciManualSet.has(r.name)?` <span title="مضاف يدويًا" style="background:#E1F5EE;color:#0F6E56;padding:1px 7px;border-radius:8px;font-size:10px;font-weight:700">يدوي</span>${!_sciEditMode?'':` <button title="إزالة من أصناف العميل" onclick="sciManualRemove('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:#C0392B;font-size:13px;vertical-align:middle"><i class="ti ti-x"></i></button>`}`:''}${!_sciEditMode?'':` <button title="دمج الصنف ده مع صنف مسجّل في النظام (نفس الصنف باسم تاني)" onclick="sciOpenMerge('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:#0F6E56;font-size:13px;vertical-align:middle"><i class="ti ti-git-merge"></i></button>`}${!_sciEditMode?'':` <button title="تعديل اسم الصنف في كل النظام" onclick="sciRenameItem('${r.name.replace(/'/g,"\\'")}')" style="border:none;background:none;cursor:pointer;color:var(--caramel);font-size:12px;vertical-align:middle"><i class="ti ti-edit"></i></button>`}</td>
+      <td style="padding:7px 12px;text-align:center;font-weight:700;color:${price>0?'var(--navy)':'#ccc'}">${price>0?price.toFixed(2):'—'}${pr.nw?`<div style="font-size:9.5px;color:#15803D;font-weight:700">🆕 سعر جديد مؤكد (كان ${pr.nw.op.toFixed(2)})</div>`:''}${pr.spl?`<div style="font-size:9.5px;color:#8A6D1F;font-weight:700">⭐ سعر القايمة${pr.spl.general>0&&Math.abs(pr.spl.general-price)>0.004?` · العام ${(+pr.spl.general).toFixed(2)}`:''}</div>`:''}</td>
       <td style="padding:7px 12px;text-align:center;font-size:11px">${taxPct>0?`<span style="background:#FFF3E0;color:#E65100;padding:2px 6px;border-radius:8px;font-size:10px;font-weight:700">${taxPct}%</span>`:'<span style="color:#ccc">—</span>'}</td>
       <td style="padding:7px 12px;text-align:center;font-weight:700;color:${price>0?'#1A7A4A':'#ccc'}">${price>0?priceWithTax.toFixed(2):'—'}</td>
       <td style="padding:7px 12px;text-align:center">${r.fea?`<span class="badge b-blue">${r.fea}</span>`:'<span style="color:#ccc">—</span>'}</td>
