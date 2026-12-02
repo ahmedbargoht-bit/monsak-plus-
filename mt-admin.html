@@ -16149,6 +16149,7 @@ function saveEditProd(itemKeyStr){
   const arr=PDB[k.fea][k.cat][k.grp];
   const item=arr[k.idx];
   const isObj=typeof item==='object'&&item!==null;
+  const oldSnf = isObj ? String(item.name||'') : String(item||'');
 
   const newShelf=document.getElementById('edit-shelf-input')?.value.trim();
   const newStock=document.getElementById('edit-stock-input')?.value.trim();
@@ -16170,11 +16171,33 @@ function saveEditProd(itemKeyStr){
   }
 
   try{ localStorage.setItem('pdb_cache',JSON.stringify(PDB)); }catch(e){}
-  saveProductsToSupabase(PDB);
   document.getElementById('pdb-edit-overlay')?.remove();
   renderProdDB();
   splSyncProductsFromPDB();
-  showToast('✅ تم تعديل الصنف بنجاح');
+  // 2/12/2026: تغيير الاسم من هنا بيتطبق في كل النظام (الباركود، الأسعار، القوايم الاستثنائية...) عن طريق apply_mt_name
+  (async()=>{
+    await saveProductsToSupabase(PDB);
+    if(!oldSnf || oldSnf===newSnf){ showToast('✅ تم تعديل الصنف بنجاح'); return; }
+    const r = await pdbApplyRename(oldSnf, newSnf);
+    showToast(r ? `✅ الاسم اتغير في: ${r}` : '⚠️ الاسم اتغير في قايمة الأصناف بس — الباقي ماتحدّثش، جرّب تاني');
+  })();
+}
+// بيغيّر الاسم في كل الأماكن (apply_mt_name) ويعيد تحميل الأسعار والقوايم — بيرجع نص بالأماكن أو null لو فشل
+async function pdbApplyRename(oldName, newName){
+  try{
+    const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'};
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/apply_mt_name`,{method:'POST',headers:H,body:JSON.stringify({p_old:oldName,p_mt:newName})});
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    const j = await res.json();
+    try{ await loadPDBFromSupabase(); }catch(_){}
+    try{ _splPrices=[]; await ensureSplPrices(); }catch(_){}
+    try{ if(typeof _pmSpl!=='undefined') _pmSpl=null; if(typeof splSpecialInit==='function') await splSpecialInit(); }catch(_){}
+    try{ _sciBarcodeIdx=null; _sciItemAliasMap=null; }catch(_){}
+    try{ splSyncProductsFromPDB(); }catch(_){}
+    const pl=['قايمة الأصناف','كتالوج الباركود'];
+    if(j.price_renamed) pl.push('الأسعار'); if(j.pricelists) pl.push('القوايم الاستثنائية'); if(j.promos) pl.push('العروض');
+    return pl.join(' · ') + (j.sold ? ' (الصنف ليه حركة: الأسعار والقوايم فضلت بالاسم القديم ومربوطة بالجديد)' : '');
+  }catch(e){ console.error('[pdbApplyRename]', e); return null; }
 }
 
 function deleteProdFromPDB(itemKeyStr){
@@ -16185,10 +16208,30 @@ function deleteProdFromPDB(itemKeyStr){
   const snf=typeof item==='object'?(item.name||JSON.stringify(item)):String(item);
   arr.splice(k.idx,1);
   try{ localStorage.setItem('pdb_cache',JSON.stringify(PDB)); }catch(e){}
-  saveProductsToSupabase(PDB);
   renderProdDB();
   splSyncProductsFromPDB();
-  showToast('🗑️ تم حذف الصنف: '+snf);
+  // 2/12/2026: الحذف بيتطبق في كل النظام (product_delete_cascade): السعر، القوايم الاستثنائية، أصناف العملاء اليدوي،
+  // ولو الصنف مالوش حركة: كتالوج الباركود كمان (الباركود يتحرر). كل حاجة بتتسجل في zz_archive.product_change_log.
+  (async()=>{
+    await saveProductsToSupabase(PDB);
+    try{
+      const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'};
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/product_delete_cascade`,{method:'POST',headers:H,body:JSON.stringify({p_name:snf})});
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      const j = await res.json();
+      try{ await loadPDBFromSupabase(); }catch(_){}
+      try{ _splPrices=[]; await ensureSplPrices(); }catch(_){}
+      try{ if(typeof _pmSpl!=='undefined') _pmSpl=null; if(typeof splSpecialInit==='function') await splSpecialInit(); }catch(_){}
+      try{ _sciBarcodeIdx=null; }catch(_){}
+      try{ renderProdDB(); splSyncProductsFromPDB(); }catch(_){}
+      const pl=['قايمة الأصناف'];
+      if(j.price) pl.push('الأسعار'); if(j.pricelists) pl.push('القوايم الاستثنائية'); if(j.manual) pl.push(`أصناف العملاء (${j.manual})`); if(j.catalog) pl.push('كتالوج الباركود');
+      showToast(`🗑️ اتحذف "${snf}" من: ${pl.join(' · ')}${j.moved?' — الصنف ليه حركة فالباركود والتاريخ فضلوا':''}`);
+    }catch(e){
+      console.error('[deleteProdFromPDB cascade]', e);
+      alert(`⚠️ "${snf}" اتشال من قايمة الأصناف بس — الحذف من الأسعار والقوايم والباركود ماتمّش. جرّب تاني أو ابعت لـ Claude.`);
+    }
+  })();
 }
 
 // ══ إضافة صنف جديد (2/12/2026): التصنيف إجباري + منع تكرار الاسم + الباركود إجباري (كاميرا الموبايل) + "➕ جديد" للفئة/التصنيف/المجموعة ══
