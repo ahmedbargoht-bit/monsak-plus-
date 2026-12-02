@@ -4928,7 +4928,7 @@ async function geoGuard(action, branch, opts){
       if(logOnly) return {ok:true, loc};
       if(mode!=='lock'){ showToastPWA('⚠️ مش قادرين نحدد موقعك — شغّل الـ GPS'); return {ok:true, loc}; }
       // (30/11) وضع المنع: مفيش استثناء — لازم يفعّل الموقع
-      const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 فعّل خدمة الموقع</div><div style="font-size:14px;line-height:1.7">لازم خدمة الموقع (GPS) تكون شغالة عشان '+(action==='attendance_in'?'تسجل الحضور':'تفتح الزيارة')+'.<br>افتح الموقع (Location) من إعدادات الموبايل، واسمح للتطبيق يستخدمه، وبعدين اضغط "حاول تاني".</div>',
+      const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 فعّل خدمة الموقع</div><div style="font-size:14px;line-height:1.7">لازم خدمة الموقع (GPS) تكون شغالة عشان '+(action==='attendance_in'?'تسجل الحضور':action==='attendance_out'?'تسجل الانصراف':'تفتح الزيارة')+'.<br>افتح الموقع (Location) من إعدادات الموبايل، واسمح للتطبيق يستخدمه، وبعدين اضغط "حاول تاني".</div>',
         [{label:'🔄 حاول تاني',v:'retry'},{label:'إلغاء',v:'cancel',cls:'btn-outline'}]);
       if(v==='retry') continue;
       return {ok:false, loc};
@@ -4972,7 +4972,7 @@ async function geoGuard(action, branch, opts){
       showToastPWA('⚠️ إنت بعيد عن '+target.branch_name+' بـ '+far+' — المفروض تكون جوه الفرع (اتسجل عندنا)');
       return {ok:true, loc};
     }
-    const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 إنت مش في الفرع</div><div style="font-size:14px;line-height:1.8">إنت بعيد عن <b>'+target.branch_name+'</b> بحوالي <b>'+far+'</b>.<br>'+(action==='attendance_in'?'تسجيل الحضور':'خطوات الزيارة')+' بتتفتح من جوه الفرع بس (لحد '+Math.round(limit)+' متر).<br><span style="color:#6B7280;font-size:12px">دقة الـ GPS دلوقتي: '+pos.acc+' متر — لو إنت جوه الفرع فعلاً اطلع قرب الباب وحاول تاني.</span></div>',
+    const v = await _geoModal('<div style="font-size:17px;font-weight:800;color:#B91C1C;margin-bottom:6px">📍 إنت مش في الفرع</div><div style="font-size:14px;line-height:1.8">إنت بعيد عن <b>'+target.branch_name+'</b> بحوالي <b>'+far+'</b>.<br>'+(action==='attendance_in'?'تسجيل الحضور':action==='attendance_out'?'تسجيل الانصراف':'خطوات الزيارة')+' بيتعمل من جوه الفرع بس (لحد '+Math.round(limit)+' متر).<br><span style="color:#6B7280;font-size:12px">دقة الـ GPS دلوقتي: '+pos.acc+' متر — لو إنت جوه الفرع فعلاً اطلع قرب الباب وحاول تاني.</span></div>',
       [{label:'🔄 حاول تاني',v:'retry'},{label:'إلغاء',v:'cancel',cls:'btn-outline'}]);
     if(v==='retry') continue;
     // (30/11) بقرار أحمد: بره حدود الفرع مايتفتحش أي حاجة خالص — اتشال زرار الاستثناء من المشرف
@@ -4983,12 +4983,32 @@ async function geoGuard(action, branch, opts){
 // ── Attendance ─────────────────────────────────────────────────
 let _recordingAtt = false;
 let _geoAttPassed = false;
+// (2/12) بقرار أحمد: منسق "ثابت كبار عملاء" الانصراف بتاعه بيتفحص بالموقع (لازم يكون جوه فرع من فروعه)
+let _geoOutPassed = false, _geoOutBusy = false;
+async function _geoCheckoutGate(){
+  if(cu?.coordType !== 'ثابت كبار عملاء') return true;
+  if(_geoOutBusy) return false;
+  _geoOutBusy = true;
+  try{
+    showToastPWA('📍 بنتأكد من موقعك قبل الانصراف...');
+    let g; try{ g = await geoGuard('attendance_out', ''); }catch(e){ g = {ok:true}; }
+    return !!(g && g.ok);
+  } finally { _geoOutBusy = false; }
+}
 function recordAtt(type){
   if(_recordingAtt) return; // منع الضغط المتكرر اللي بيسبب سجلات مكررة
   const aw=document.getElementById('att-warn');
   if(type==='out'&&!attIn){aw.textContent='سجل الحضور أولاً';aw.style.display='block';setTimeout(()=>aw.style.display='none',3000);return;}
   // لو الحضور متسجل بالفعل، منعمش insert تاني
   if(type==='in'&&attIn){return;}
+  if(type==='out' && !_geoOutPassed && cu?.coordType==='ثابت كبار عملاء'){
+    const _bo = document.getElementById('btn-out'); if(_bo) _bo.style.pointerEvents='none';
+    _geoCheckoutGate().then(ok=>{
+      if(_bo) _bo.style.pointerEvents='';
+      if(ok){ _geoOutPassed = true; try{ recordAtt('out'); } finally { _geoOutPassed = false; } }
+    });
+    return;
+  }
 
   // (29/11) فحص الموقع قبل الحضور — لازم يكون جوه فرع من فروعه
   if(type==='in' && !_geoAttPassed){
@@ -7258,7 +7278,7 @@ function recordAttFromDash(){
   if(attOut){alert('سبق وسجّلت الانصراف الساعة '+attOut.time);return;}
   // المنسق الثابت — يسجّل على مدار اليوم، لا داعي لـ checklist
   if(isFixedRep(cu?.coordType)){
-    _doRecordAttFromDash();
+    _geoCheckoutGate().then(ok=>{ if(ok) _doRecordAttFromDash(); }); // (2/12) كبار العملاء: فحص الموقع قبل الانصراف
     return;
   }
   // افتح checklist أولاً (للمنسق المتحرك فقط)
