@@ -7281,7 +7281,8 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
           </div>
           <div style="background:#FFF8EC;border:1px solid #E8C98A;border-radius:8px;padding:8px 12px;font-size:11px;color:#5B4630;margin-bottom:10px;line-height:1.9">
             • ارفع تقرير الشركة <b>لكل شهر كامل</b> (من أول الشهر لآخره). الرفع هنا <b>مش بيغيّر محقق المناديب</b> — بيتحفظ لحساب الخصومات بس.<br>
-            • <b>لحد سبتمبر 2026</b>: الإشعارات كلها كانت على صف <b>مخزن_مبيعات_القاهرة الكبري</b> ← بتتقسم أوتوماتيك على الفروع حسب مبيعاتها. <b>من أكتوبر</b>: كل فرع بصفه (إسكندرية = عمود "خصم إشعارات العملاء" لصفوف سلاسل اسكندرية، من غير صفوف العجز).<br>
+            • <b>لحد سبتمبر 2026</b>: الإشعارات كلها كانت على صف <b>مخزن_مبيعات_القاهرة الكبري</b> ← بتتقسم أوتوماتيك على الفروع حسب مبيعاتها. <b>من أكتوبر</b>: كل فرع بصفه (الإشعارات = عمود "خصم إشعارات العملاء" لكل صفوف الفرع، ومعاها صفوف العجز — زي إجمالي شيت الفروع).<br>
+            • ينفع ترفع <b>شيت المناديب</b> أو <b>شيت الفروع</b> (صف لكل فرع) — التاب بيعرف نوعه لوحده والنتيجة واحدة. شيت الفروع للخصومات بس، مش لمحقق المناديب.<br>
             • ✏️ في شهور التقسيم = إشعارات من ملف الفرع نفسه (بتتضاف على نصيبه). ✏️ من أكتوبر = تعديل يدوي بيحل محل رقم التقرير.<br>
           </div>
           <div id="idc-upload-box" style="display:none;margin-bottom:10px"></div>
@@ -12009,21 +12010,26 @@ async function idcCancel(uploadId, month){
 }
 function idcPick(){ const f=document.getElementById('idc-file'); if(f){ f.value=''; f.click(); } }
 // نفس قراءة تقرير المناديب بالظبط (srrOnFile) — نفس الأعمدة ونفس فحص الشكل
+// 2/12/2026: بيقبل كمان "شيت الفروع" (صف لكل فرع): نفس الأعمدة بس عمود 14 = اسم الفرع ومفيش عمود 21.
+// في الحالة دي row_name = branch_name = اسم الفرع، والإشعارات بتتجمع بالفرع زي شيت المناديب بالظبط.
 function idcParse(all){
   const num = v => (typeof v==='number') ? v : (v==null||v==='' ? 0 : Number(String(v).replace(/,/g,'')));
+  const isData = r => r && typeof r[14]==='string' && r[14].trim() && r[0]!=null && !isNaN(num(r[0]));
+  const dataRows = all.filter(isData);
+  const branchSheet = dataRows.length>0 && dataRows.every(r=> r[21]==null || r[21]==='');
   const rows=[], broken=[];
   all.forEach((r,idx)=>{
-    if(!r || typeof r[14]!=='string' || !r[14].trim()) return;
-    if(r[0]==null || isNaN(num(r[0]))) return;
-    const row = { row_no:idx+1, row_name:r[14], branch_name:r[21]||null,
+    if(!isData(r)) return;
+    const row = { row_no:idx+1, row_name:r[14], branch_name: branchSheet ? r[14] : (r[21]||null),
       net:num(r[0]), ret_good:num(r[1]), ret_net:num(r[2]), ret_disc:num(r[3]), ret_total:num(r[4]), ret_cash:num(r[5]),
       disc_total:num(r[6]), notif_disc:num(r[7]), disc:num(r[8]), shipping:num(r[9]), cheques:num(r[10]), cash_collect:num(r[11]),
       sales:num(r[12]), sales_cash:num(r[13]), ret_damaged:num(r[15]), ret_credit:num(r[17]), sales_credit:num(r[20]) };
     if(Math.abs(row.sales - row.disc_total - row.ret_net - row.net) > 0.05) broken.push(row.row_name);
     rows.push(row);
   });
-  if(rows.length < 3) throw new Error('الملف مش بشكل تقرير "مبيعات ومرتجعات اليومية لمندوبي الأفرع"');
+  if(rows.length < (branchSheet?1:3)) throw new Error('الملف مش بشكل تقرير "مبيعات ومرتجعات اليومية" (مناديب أو فروع)');
   if(broken.length) throw new Error(`شكل الأعمدة مختلف عن المتوقع (${broken.length} صف). اتأكد إنه نفس التقرير ومن غير تعديل.`);
+  rows.kind = branchSheet ? 'branches' : 'reps';
   return rows;
 }
 async function idcOnFile(input){
@@ -12034,18 +12040,18 @@ async function idcOnFile(input){
     const all = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]],{header:1,raw:true,defval:null});
     const rows = idcParse(all);
     const norm = s => String(s||'').replace(/ /g,' ').replace(/\s+/g,' ').trim();
-    const cairo = rows.filter(r=>norm(r.row_name)==='مخزن_مبيعات_القاهرة الكبري');
-    const disc = cairo.reduce((s,r)=>s+r.notif_disc,0);
-    const alexR = rows.filter(r=>norm(r.branch_name)===norm('سلاسل اسكندرية الطحان') && !/عجز/.test(norm(r.row_name)));
-    const discA = alexR.reduce((s,r)=>s+r.notif_disc,0);
+    // 2/12: الإشعارات = مجموع كل صفوف الفرع (زي إجمالي شيت الفروع) — من غير استثناء صفوف العجز
+    const byBr = {}; rows.forEach(r=>{ const b=norm(r.branch_name)||'—'; byBr[b]=(byBr[b]||0)+r.notif_disc; });
+    const brList = Object.entries(byBr).filter(([,v])=>v!==0);
+    const brTot = brList.reduce((s,[,v])=>s+v,0);
     IDC.parsed = { rows, fileName:file.name, total:rows.reduce((s,r)=>s+r.net,0) };
     const now = new Date(Date.now()+3*3600e3);
     const pm = new Date(now.getFullYear(), now.getMonth()-1, 1);
     const defM = `${pm.getFullYear()}-${String(pm.getMonth()+1).padStart(2,'0')}`;
     box.style.display='';
     box.innerHTML = `<div style="background:#fff;border:1px solid #B9CF95;border-radius:8px;padding:10px">
-      <div style="font-size:12px;font-weight:800;margin-bottom:4px">الملف: ${srrEsc(file.name)} — ${rows.length} صف</div>
-      <div style="font-size:12px;margin-bottom:8px">${cairo.length?`صف مخزن_مبيعات_القاهرة الكبري: خصم إشعارات العملاء <b style="color:#731E2E">${idcMoney(disc)} ج</b>`:'<span style="color:#A32D2D;font-weight:700">⚠️ صف مخزن_مبيعات_القاهرة الكبري مش موجود في الملف</span>'}<br>إسكندرية (سلاسل اسكندرية الطحان): خصم إشعارات العملاء <b style="color:#731E2E">${idcMoney(discA)} ج</b></div>
+      <div style="font-size:12px;font-weight:800;margin-bottom:4px">الملف: ${srrEsc(file.name)} — ${rows.kind==='branches'?`شيت الفروع (${rows.length} فرع)`:`شيت المناديب (${rows.length} صف)`}</div>
+      <div style="font-size:12px;margin-bottom:8px">خصم إشعارات العملاء (كل صفوف الفرع):<br>${brList.length?brList.map(([b,v])=>`${srrEsc(b)}: <b style="color:#731E2E">${idcMoney(v)} ج</b>`).join('<br>'):'<span style="color:#A32D2D;font-weight:700">⚠️ مفيش إشعارات في الملف</span>'}${brList.length>1?`<br>الإجمالي: <b>${idcMoney(brTot)} ج</b>`:''}</div>
       <div style="font-size:11px;color:#854F0B;margin-bottom:8px">الملف مفيهوش تاريخ — اختار الشهر اللي طلعت بيه التقرير (لازم من أول الشهر لآخره)</div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
         <label style="font-size:11px">الشهر<br><input type="month" id="idc-month" value="${defM}" style="padding:5px 8px;font-family:Cairo,sans-serif"></label>
@@ -12203,6 +12209,8 @@ async function srrOnFile(input){
       rows.push(row);
     });
     if(rows.length < 3){ throw new Error('الملف مش بشكل تقرير "مبيعات ومرتجعات اليومية لمندوبي الأفرع" — مفيش صفوف مناديب'); }
+    // 2/12: شيت الفروع (صف لكل فرع، من غير عمود الفرع 21) ينفع للخصومات بس — مايترفعش هنا كأنه مناديب
+    if(rows.every(r=>!r.branch_name)){ throw new Error('ده شيت الفروع — ارفعه من تاب "خصومات العملاء الغير مباشره". محقق المناديب محتاج شيت المناديب.'); }
     if(broken.length){ throw new Error(`شكل الأعمدة مختلف عن المتوقع (${broken.length} صف الصافي فيهم مش = المبيعات − الخصومات − المرتجع). اتأكد إنه نفس التقرير ومن غير تعديل.`); }
     const total = rows.reduce((s,r)=>s+r.net,0);
     SRR.parsed = { rows, total, fileName:file.name };
