@@ -15805,6 +15805,8 @@ function renderProdDB(){
     <td style="text-align:center;font-weight:700;color:#1A7A4A">${price>0?priceWithTax+' ج':'—'}</td>
     <td style="text-align:center">${priceBadge}</td>
     <td style="display:flex;gap:4px">
+      <button class="btn btn-xs" style="background:#F5EEDC;color:#6B4E16" title="ملف الصنف: الباركود والسعر ومين ياخده"
+        onclick="npOpenFromRow('${safeName}')">📋</button>
       <button class="btn btn-xs" style="background:#E3F2FD;color:#1565C0" title="تعديل الصنف"
         onclick="editProdFromPDB(decodeURIComponent('${itemKey}'))">
         <i class="ti ti-pencil"></i>
@@ -16252,51 +16254,144 @@ async function npBarcodeOwner(code){
   if(!r.ok) throw new Error('مقدرتش أتأكد من الباركود — اتأكد من النت');
   const rows=await r.json(); return (rows&&rows[0]&&rows[0].item_name)||null;
 }
+// 2/12/2026 "ملف الصنف": الحفظ بيمشي بالترتيب ده عشان مايبقاش فيه نص حفظ:
+// 1) pm_save على السيرفر (بيتأكد من الباركود والسعر الأول، وبعدين يكتب الباركود والسعر والقوايم الاستثنائية، وتغيير الاسم بقواعد apply_mt_name)
+// 2) قايمة الأصناف (pdb) هنا في لوحة التحكم (عشان ترتيب الفئات اللي المندوب بيعرضه يفضل زي ما هو)  3) pm_refresh للجدول الموحد
+function npPdbRemove(name){
+  let kept=null;
+  Object.keys(PDB||{}).forEach(f=>Object.keys(PDB[f]||{}).forEach(c=>Object.keys(PDB[f][c]||{}).forEach(g=>{
+    const arr=PDB[f][c][g]; if(!Array.isArray(arr)) return;
+    for(let i=arr.length-1;i>=0;i--){ const it=arr[i]; const nm=typeof it==='object'&&it?it.name:it; if(nm===name){ kept=it; arr.splice(i,1); } }
+  })));
+  return kept;
+}
+function npPdbWhere(name){
+  for(const f of Object.keys(PDB||{})) for(const c of Object.keys(PDB[f]||{})) for(const g of Object.keys(PDB[f][c]||{})){
+    const arr=PDB[f][c][g]; if(Array.isArray(arr) && arr.some(it=>(typeof it==='object'&&it?it.name:it)===name)) return {fea:f,cat:c,grp:g};
+  }
+  return null;
+}
 async function addProductToPDB(){
   const fea=document.getElementById('np-fea')?.value.trim();
   const cat=document.getElementById('np-cat')?.value.trim();
   const grp=document.getElementById('np-grp')?.value.trim()||'';
-  const snf=document.getElementById('np-snf')?.value.trim();
+  const snf=(document.getElementById('np-snf')?.value||'').replace(/\s+/g,' ').trim();
   const code=(document.getElementById('np-barcode')?.value||'').replace(/\s+/g,'').trim();
-  if(!fea||fea===NP_NEW){ npMsg('اختار الفئة'); return; }
-  if(!cat||cat===NP_NEW){ npMsg('اختار التصنيف'); return; }
+  const price=parseFloat(document.getElementById('np-price')?.value||'');
+  const tax=+(document.getElementById('np-tax')?.value||0);
+  const oldName=(document.getElementById('np-old')?.value||'').trim();
+  const toAll=!!document.getElementById('np-all')?.checked;
+  const lists=[...document.querySelectorAll('#np-lists [data-pl]')].filter(x=>x.querySelector('input[type=checkbox]').checked)
+     .map(x=>({id:x.dataset.pl, price:parseFloat(x.querySelector('input[type=number]').value||'')}));
+  if(toAll && (!fea||fea===NP_NEW)){ npMsg('اختار الفئة'); return; }
+  if(toAll && (!cat||cat===NP_NEW)){ npMsg('اختار التصنيف'); return; }
   if(grp===NP_NEW){ npMsg('اختار المجموعة أو سيبها فاضية'); return; }
   if(!snf){ npMsg('اكتب اسم الصنف'); return; }
   if(!code){ npMsg('الباركود إجباري — صوّره أو اكتبه'); return; }
   if(!/^[0-9A-Za-z\-]{4,40}$/.test(code)){ npMsg('الباركود شكله غلط — اتأكد منه'); return; }
-  const where=npFindProduct(snf);
-  if(where){ npMsg(`الصنف ده موجود قبل كده: ${srrEsc(where)}`); return; }
+  if(!(price>0)){ npMsg('اكتب السعر'); return; }
+  if(lists.some(l=>!(l.price>0))){ npMsg('اكتب سعر الصنف في كل قايمة استثنائية مختارة'); return; }
+  if(!toAll && !lists.length && !confirm('الصنف مش متعلّم لأي عملاء — محدش هيشوفه. تحفظ كده؟')) return;
+  if(!oldName || npNorm(oldName)!==npNorm(snf)){
+    const where=npFindProduct(snf);
+    if(where){ npMsg(`الصنف ده موجود قبل كده: ${srrEsc(where)}`); return; }
+  }
   const btn=document.getElementById('np-add-btn'); if(btn){ if(btn.disabled) return; btn.disabled=true; }
   npMsg('جارٍ الحفظ...','#6B5B45');
   try{
-    const owner=await npBarcodeOwner(code);
-    if(owner && npNorm(owner)!==npNorm(snf)){ npMsg(`الباركود ده متسجل لصنف تاني: ${srrEsc(owner)}`); return; }
-    try{ await sciBuildBarcodeIndex(); }catch(e){}
-    const old=_sciBarcodeIdx ? _sciBarcodeIdx[snf] : null;
-    if(old && old!==code){ npMsg(`الصنف ده ليه باركود تاني في الكتالوج (${srrEsc(old)}) — عدّله من "أصناف العملاء"`); return; }
-    await sciSaveBarcodeToMT(snf, code);   // الباركود الأول — لو فشل الصنف مايتضافش
-    if(_sciBarcodeIdx) _sciBarcodeIdx[snf]=code;
-  }catch(e){ npMsg('❌ الباركود ماتحفظش: '+srrEsc(e.message||'حاول تاني')+' — الصنف مااتضافش'); return; }
+    const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'};
+    const res=await fetch(`${SUPABASE_URL}/rest/v1/rpc/pm_save`,{method:'POST',headers:H,body:JSON.stringify({p:{
+      old_name:oldName||null, is_new:!oldName, name:snf, barcode:code, price, tax_pct:tax, lists }})});
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    const j=await res.json();
+    if(!j.ok){ npMsg('❌ '+srrEsc(j.error||'ماتحفظش')); return; }
+    const finalName=j.name||snf;
+    // قايمة الأصناف: الصنف يتشال من مكانه القديم ويتحط في مكانه الجديد (لو "كل العملاء")
+    const kept = npPdbRemove(oldName||finalName) || (oldName && oldName!==finalName ? npPdbRemove(finalName) : null);
+    if(toAll){
+      if(!PDB[fea]) PDB[fea]={};
+      if(!PDB[fea][cat]) PDB[fea][cat]={};
+      if(!PDB[fea][cat][grp]) PDB[fea][cat][grp]=[];
+      PDB[fea][cat][grp].push(kept && typeof kept==='object' ? {...kept, name:finalName} : finalName);
+    }
+    try{ localStorage.setItem('pdb_cache',JSON.stringify(PDB)); }catch(e){}
+    await saveProductsToSupabase(PDB);
+    try{ await fetch(`${SUPABASE_URL}/rest/v1/rpc/pm_refresh`,{method:'POST',headers:H,body:JSON.stringify({p_name:finalName})}); }catch(_){}
+    if(_sciBarcodeIdx) _sciBarcodeIdx[finalName]=code;
+    try{ _splPrices=[]; await ensureSplPrices(); }catch(_){}
+    try{ if(typeof _pmSpl!=='undefined') _pmSpl=null; if(typeof splSpecialInit==='function') await splSpecialInit(); }catch(_){}
+    npMsg('');
+    closeModal('modal-add-product');
+    renderProdDB();
+    splSyncProductsFromPDB();
+    const note = (j.renamed && j.renamed.sold) ? ' — الصنف ليه حركة فالاسم القديم فضل في البيع ومربوط بالجديد' : '';
+    showToast(`✅ اتحفظ: ${finalName}${note}`);
+    if(window._nicAdding){ const it=window._nicAdding; window._nicAdding=null;
+      const ent=(Array.isArray(_nicData)?_nicData:[]).find(x=>x.item===it);
+      (async()=>{ try{ await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_new_items_autoadd`,{method:'POST',headers:H,
+          body:JSON.stringify({p_items:[{item:finalName,customers:(ent&&ent.custs)||[]}]})}); }catch(e){}
+        try{ nicLoad(); }catch(e){} })(); }
+  }catch(e){ console.error('[addProductToPDB]', e); npMsg('❌ ماتحفظش: '+srrEsc(e.message||'حاول تاني')); }
   finally{ if(btn) btn.disabled=false; }
-  if(!PDB[fea]) PDB[fea]={};
-  if(!PDB[fea][cat]) PDB[fea][cat]={};
-  if(!PDB[fea][cat][grp]) PDB[fea][cat][grp]=[];
-  PDB[fea][cat][grp].push(snf);
-  try{ localStorage.setItem('pdb_cache',JSON.stringify(PDB)); }catch(e){}
-  saveProductsToSupabase(PDB);
-  npMsg('');
-  closeModal('modal-add-product');
-  renderProdDB();
-  splSyncProductsFromPDB();
-  showToast('✅ تم إضافة الصنف: '+snf+' — باركود '+code);
-  if(window._nicAdding){ const it=window._nicAdding; window._nicAdding=null;
-    // الصنف اللي اتضاف من قائمة "مش في الكتالوج" ينزل لوحده لأصناف العملاء اللي اشتروه (زي الصنف الجديد في الرفع)
-    const ent=(Array.isArray(_nicData)?_nicData:[]).find(x=>x.item===it);
-    (async()=>{ try{ await saveProductsToSupabase(PDB); }catch(e){}
-      try{ await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_new_items_autoadd`,{method:'POST',headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
-        body:JSON.stringify({p_items:[{item:snf,customers:(ent&&ent.custs)||[]}]})}); }catch(e){}
-      try{ nicLoad(); }catch(e){} })(); }
 }
+
+// قوايم الأسعار الاستثنائية النشطة (للاختيار في ملف الصنف)
+let _npLists=[];
+async function npLoadLists(){
+  try{
+    const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+    const r=await fetch(`${SUPABASE_URL}/rest/v1/products_db?key=eq.client_pricelists&select=value`,{headers:H,cache:'no-store'});
+    const d=r.ok?await r.json():[]; const all=d.length?JSON.parse(d[0].value||'[]'):[];
+    _npLists=(Array.isArray(all)?all:[]).filter(l=>l&&l.active);
+  }catch(e){ _npLists=[]; }
+}
+function npRenderLists(name){
+  const box=document.getElementById('np-lists'); if(!box) return;
+  if(!_npLists.length){ box.innerHTML='<div style="font-size:11px;color:#aaa">مفيش قوايم استثنائية نشطة</div>'; return; }
+  box.innerHTML=_npLists.map(l=>{
+    const pr=(l.products||[]).find(x=>x&&x.name===name);
+    const cl=(l.clients||[]).join('، ');
+    return `<div data-pl="${srrEsc(l.id)}" style="display:flex;gap:8px;align-items:center;padding:4px 0;border-bottom:1px dashed #EFE6D6">
+      <label style="flex:1;display:flex;gap:6px;align-items:center;font-size:12px;cursor:pointer" title="${srrEsc(cl)}"><input type="checkbox" ${pr?'checked':''}/> ${srrEsc(l.name||'')} <span style="color:#8B7B60;font-size:10.5px">(${(l.clients||[]).length} عميل)</span></label>
+      <input type="number" min="0" step="0.01" dir="ltr" placeholder="سعرها" value="${pr?srrEsc(pr.price):''}" style="width:90px;padding:4px 6px;font-size:12px"/>
+    </div>`;
+  }).join('');
+}
+async function npLoadFindList(){
+  try{
+    const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+    const r=await fetch(`${SUPABASE_URL}/rest/v1/products_master?select=name&order=name.asc&limit=2000`,{headers:H,cache:'no-store'});
+    const rows=r.ok?await r.json():[];
+    const dl=document.getElementById('np-find-list');
+    if(dl) dl.innerHTML=(rows||[]).map(x=>`<option value="${srrEsc(x.name)}"></option>`).join('');
+  }catch(e){}
+}
+// فتح صنف موجود في نفس الشاشة للتعديل
+async function npOpenExisting(name){
+  name=(name||'').trim(); if(!name) return;
+  try{
+    const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+    const r=await fetch(`${SUPABASE_URL}/rest/v1/products_master?name=eq.${encodeURIComponent(name)}&select=*`,{headers:H,cache:'no-store'});
+    const m=(r.ok?await r.json():[])[0];
+    if(!m){ npMsg('الصنف ده مش موجود — اكتب الاسم زي ما هو في القايمة'); return; }
+    if(!_npLists.length) await npLoadLists();
+    const where=npPdbWhere(m.name)||{fea:m.fea||'',cat:m.cat||'',grp:m.grp||''};
+    const fs=document.getElementById('np-fea'), cs=document.getElementById('np-cat'), gs=document.getElementById('np-grp');
+    const ensure=(sel,v)=>{ if(v && ![...sel.options].some(o=>o.value===v)){ const o=document.createElement('option'); o.value=v; o.textContent=v; sel.insertBefore(o, sel.querySelector(`option[value="${NP_NEW}"]`)); } sel.value=v||''; };
+    ensure(fs, where.fea); onNpFeaChange(); ensure(cs, where.cat); onNpCatChange(); ensure(gs, where.grp);
+    document.getElementById('np-old').value=m.name;
+    document.getElementById('np-snf').value=m.name;
+    document.getElementById('np-barcode').value=m.barcode||'';
+    document.getElementById('np-price').value=m.price!=null?m.price:'';
+    document.getElementById('np-tax').value=String(m.tax_pct!=null?+m.tax_pct:0);
+    document.getElementById('np-all').checked=(m.audience==='all');
+    npRenderLists(m.name);
+    document.getElementById('np-title').textContent='ملف الصنف';
+    document.getElementById('np-add-lbl').textContent='حفظ التعديل';
+    npMsg((m.issues&&m.issues.length)?'⚠️ ناقص: '+srrEsc(m.issues.join(' + ')):'', '#B45309');
+  }catch(e){ npMsg('❌ مقدرتش أفتح الصنف'); }
+}
+async function npOpenFromRow(name){ await openAddProductModal(); await npOpenExisting(name); }
 
 function npFillSel(sel, list, ph){
   sel.innerHTML=`<option value="">${ph}</option>`;
@@ -16314,7 +16409,7 @@ function npPickNew(sel, label){
   sel.insertBefore(o, sel.querySelector(`option[value="${NP_NEW}"]`)); sel.value=v; return true;
 }
 
-function openAddProductModal(){
+async function openAddProductModal(){
   // ملأ قائمة الفئات من PDB
   const feaSel=document.getElementById('np-fea');
   const catSel=document.getElementById('np-cat');
@@ -16324,8 +16419,14 @@ function openAddProductModal(){
   if(grpSel) grpSel.innerHTML='<option value="">— اختر مجموعة —</option>';
   if(document.getElementById('np-snf')) document.getElementById('np-snf').value='';
   if(document.getElementById('np-barcode')) document.getElementById('np-barcode').value='';
+  ['np-old','np-find','np-price'].forEach(id=>{ const e=document.getElementById(id); if(e) e.value=''; });
+  if(document.getElementById('np-tax')) document.getElementById('np-tax').value='0';
+  if(document.getElementById('np-all')) document.getElementById('np-all').checked=true;
+  if(document.getElementById('np-title')) document.getElementById('np-title').textContent='إضافة صنف جديد';
+  if(document.getElementById('np-add-lbl')) document.getElementById('np-add-lbl').textContent='إضافة';
   npMsg('');
   openModal('modal-add-product');
+  await npLoadLists(); npRenderLists('__none__'); npLoadFindList();
 }
 
 function onNpFeaChange(){
@@ -47059,8 +47160,18 @@ async function repbalShareRepInventory(){
 
 <!-- ══ modal-add-product ══ -->
 <div class="modal-overlay" id="modal-add-product">
-  <div class="modal" style="max-width:440px">
-    <div class="modal-title">إضافة صنف جديد <button class="modal-close" onclick="closeModal('modal-add-product')">✕</button></div>
+  <!-- 2/12/2026: "ملف الصنف" — مكان واحد لإضافة وتعديل الصنف: البيانات + الباركود + السعر + مين ياخده (pm_save + pdb) -->
+  <div class="modal" style="max-width:520px">
+    <div class="modal-title"><span id="np-title">إضافة صنف جديد</span> <button class="modal-close" onclick="closeModal('modal-add-product')">✕</button></div>
+    <div class="form-fld" style="margin-bottom:6px">
+      <label class="form-lbl">🔎 افتح صنف موجود (اختياري)</label>
+      <div style="display:flex;gap:8px">
+        <input type="text" id="np-find" list="np-find-list" placeholder="اكتب جزء من اسم الصنف..." style="flex:1"/>
+        <button type="button" class="btn btn-ghost" onclick="npOpenExisting(document.getElementById('np-find').value)" style="flex-shrink:0">فتح</button>
+      </div>
+      <datalist id="np-find-list"></datalist>
+    </div>
+    <input type="hidden" id="np-old"/>
     <div class="form-grid">
       <div class="form-fld">
         <label class="form-lbl">الفئة *</label>
@@ -47087,7 +47198,6 @@ async function repbalShareRepInventory(){
         <input type="text" id="np-snf" placeholder="علبة فينيل رطب"/>
       </div>
     </div>
-    <!-- 2/12/2026: الباركود إجباري — بيتقري بكاميرا الموبايل أو يتكتب بالإيد، وبيتحفظ في tamr_sales_item_catalog -->
     <div class="form-fld" style="margin-top:4px">
       <label class="form-lbl">الباركود *</label>
       <div style="display:flex;gap:8px">
@@ -47095,10 +47205,27 @@ async function repbalShareRepInventory(){
         <button type="button" class="btn btn-green" onclick="npScanOpen()" style="flex-shrink:0;white-space:nowrap">📷 صوّر</button>
       </div>
     </div>
+    <div class="form-grid" style="margin-top:4px">
+      <div class="form-fld">
+        <label class="form-lbl">السعر قبل الضريبة (ج) *</label>
+        <input type="number" id="np-price" min="0" step="0.01" dir="ltr" placeholder="0.00"/>
+      </div>
+      <div class="form-fld">
+        <label class="form-lbl">الضريبة *</label>
+        <select id="np-tax"><option value="0">0%</option><option value="5">5%</option><option value="14">14%</option></select>
+      </div>
+    </div>
+    <div style="margin-top:8px;border:1px solid #E8D9C0;border-radius:10px;padding:10px;background:#FFFDF8">
+      <div style="font-size:12.5px;font-weight:800;color:#4B3C1A;margin-bottom:6px">👥 مين ياخد الصنف ده</div>
+      <label style="display:flex;gap:6px;align-items:center;font-size:12.5px;font-weight:700;margin-bottom:6px"><input type="checkbox" id="np-all" checked/> كل العملاء (بالسعر العام وخصوماتهم)</label>
+      <div style="font-size:11px;color:#8B7B60;margin-bottom:4px">أو/وكمان عملاء قايمة استثنائية بسعر خاص:</div>
+      <div id="np-lists" style="max-height:170px;overflow:auto"></div>
+      <div style="font-size:10.5px;color:#8B7B60;margin-top:6px;line-height:1.7">المندوب بيشوف الصنف عند العملاء دول. المنسق بيشوفه في الفرع بعد ما يتورد له بس.</div>
+    </div>
     <div id="np-msg" style="font-size:12px;margin-top:6px;min-height:16px"></div>
     <div class="modal-footer">
       <button class="btn btn-ghost" onclick="closeModal('modal-add-product')">إلغاء</button>
-      <button class="btn btn-blue" id="np-add-btn" onclick="addProductToPDB()"><i class="ti ti-plus"></i> إضافة</button>
+      <button class="btn btn-blue" id="np-add-btn" onclick="addProductToPDB()"><i class="ti ti-device-floppy"></i> <span id="np-add-lbl">إضافة</span></button>
     </div>
   </div>
 </div>
