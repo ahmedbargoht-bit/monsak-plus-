@@ -1032,6 +1032,12 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
         <div class="rd-stat"><div class="rd-stat-n" id="rd-s-holidays">—</div><div class="rd-stat-l">عدد الإجازات</div></div>
         <div class="rd-stat"><div class="rd-stat-n small" id="rd-s-first-in">—</div><div class="rd-stat-l">أول حضور</div></div>
         <div class="rd-stat"><div class="rd-stat-n small" id="rd-s-last-out">—</div><div class="rd-stat-l">آخر انصراف</div></div>
+        <!-- (3/12/2026) تقرير أصناف اتبعت لفرع ومفيش زيارة محفوظة لنفس الفرع ونفس اليوم -->
+        <div class="rd-stat" id="rd-s-novisit-card" style="grid-column:1/-1">
+          <div class="rd-stat-n" id="rd-s-novisit">—</div>
+          <div class="rd-stat-l">تقارير أصناف من غير زيارة محفوظة</div>
+          <div id="rd-s-novisit-sub" style="font-size:10px;margin-top:4px;color:#B45309;display:none"></div>
+        </div>
       </div>
 
       <div id="rd-loading" class="loading" style="display:none"><div class="spinner"></div><br>جاري التحميل...</div>
@@ -4463,6 +4469,30 @@ async function loadRepDetail(){
     const visitsArr = Array.isArray(visits) ? visits : [];
     const attArr    = Array.isArray(attendance) ? attendance : [];
 
+    // (3/12/2026) تقارير أصناف من غير زيارة: المنسق بعت أصناف لفرع في يوم ومفيش زيارة محفوظة لنفس الفرع ونفس اليوم.
+    // الأصناف بتتجاب هنا لوحدها (مش مربوطة بوجود زيارات)، والتاريخ بيتحسب بتوقيت القاهرة.
+    let noVisitList = [];
+    try{
+      const pAllRes = await fetch(
+        `${SUPABASE_URL}/rest/v1/products?name=eq.${encodeURIComponent(name)}&created_at=gte.${from}T00:00:00%2B02:00&created_at=lte.${to}T23:59:59%2B02:00&select=branch,created_at&limit=10000`,
+        {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}
+      );
+      const pAll = pAllRes.ok ? await pAllRes.json().catch(()=>[]) : [];
+      const visitKeys = new Set(visitsArr.map(v=>`${v.branch}|${v.date}`));
+      const nvMap = {};
+      (Array.isArray(pAll)?pAll:[]).forEach(p=>{
+        if(!p.created_at || !p.branch) return;
+        const d = new Date(p.created_at).toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'});
+        const k = `${p.branch}|${d}`;
+        if(visitKeys.has(k)) return;
+        if(!nvMap[k]) nvMap[k] = {branch:p.branch, date:d, items:0};
+        nvMap[k].items++;
+      });
+      noVisitList = Object.values(nvMap).sort((a,b)=>b.date.localeCompare(a.date)||a.branch.localeCompare(b.branch,'ar'));
+    }catch(e){ console.warn('no-visit products check failed:', e); }
+    const noVisitByDate = {};
+    noVisitList.forEach(x=>{ (noVisitByDate[x.date]=noVisitByDate[x.date]||[]).push(x); });
+
     // ── إحصائيات ──
     const uniqueBranches = [...new Set(visitsArr.map(v=>v.branch).filter(Boolean))];
     const totalPts = visitsArr.reduce((s,v)=>s+(+v.points||0),0);
@@ -4493,6 +4523,18 @@ async function loadRepDetail(){
     document.getElementById('rd-s-holidays').textContent  = holidaysCount;
     document.getElementById('rd-s-first-in').textContent  = firstIn  ? `${firstIn.time_in} (${firstIn.date.slice(5)})`  : '—';
     document.getElementById('rd-s-last-out').textContent  = lastOut  ? `${lastOut.time_out} (${lastOut.date.slice(5)})` : '—';
+    {
+      const nvN = noVisitList.length;
+      const nvCard = document.getElementById('rd-s-novisit-card');
+      const nvSub  = document.getElementById('rd-s-novisit-sub');
+      document.getElementById('rd-s-novisit').textContent = nvN;
+      document.getElementById('rd-s-novisit').style.color = nvN ? '#C2410C' : '';
+      nvCard.style.background = nvN ? '#FFF7ED' : '';
+      nvCard.style.border     = nvN ? '1.5px solid #FDBA74' : '';
+      const nvDays = Object.keys(noVisitByDate).length;
+      nvSub.textContent = nvN ? `⚠️ في ${nvDays} يوم — المنسق بعت أصناف ومحفظش الزيارة، فمااتحسبتلوش زيارة ولا نقط` : '';
+      nvSub.style.display = nvN ? 'block' : 'none';
+    }
 
     // سجل الحضور والانصراف — لكل يوم من attendance مباشرة
     const attEl = document.getElementById('rd-att-list');
@@ -4503,7 +4545,10 @@ async function loadRepDetail(){
           <span><span style="color:var(--green)">دخول: ${a.time_in||'—'}</span></span>
           <span><span style="color:var(--red)">خروج: ${a.time_out||'—'}</span></span>
           <span style="font-size:11px;color:var(--text2)">${a.hours?a.hours+' س':'—'}</span>
-        </div>`).join('');
+        </div>${(noVisitByDate[a.date]||[]).map(x=>`
+        <div style="font-size:11px;color:#C2410C;background:#FFF7ED;border-radius:8px;padding:5px 8px;margin:4px 0 2px">
+          ⚠️ بعت أصناف ومحفظش الزيارة: ${x.branch} (${x.items} صنف)
+        </div>`).join('')}`).join('');
     } else {
       attEl.innerHTML = '<div class="empty">لا توجد سجلات حضور في هذه الفترة</div>';
     }
@@ -4536,8 +4581,14 @@ async function loadRepDetail(){
 
     // الزيارات — عرض كل زيارة مع تفاصيلها
     const visEl = document.getElementById('rd-visits-list');
+    const noVisitHTML = noVisitList.map(x=>`
+      <div style="background:#FFF7ED;border:1.5px solid #FDBA74;border-radius:10px;padding:10px 12px;margin-bottom:8px">
+        <div style="font-size:12px;font-weight:800;color:#2C1F0A">🏪 ${x.branch}</div>
+        <div style="font-size:10px;color:#888">${x.date}</div>
+        <div style="font-size:11px;color:#C2410C;font-weight:700;margin-top:4px">⚠️ تقرير أصناف (${x.items} صنف) من غير زيارة محفوظة — مااتحسبش زيارة ولا نقط</div>
+      </div>`).join('');
     if(visitsArr.length){
-      visEl.innerHTML = [...visitsArr]
+      visEl.innerHTML = noVisitHTML + [...visitsArr]
         .sort((a,b)=>b.date.localeCompare(a.date)||(b.time_in||'').localeCompare(a.time_in||''))
         .map(v=>{
           const pk = v.id||v.branch;
@@ -4578,7 +4629,7 @@ async function loadRepDetail(){
           </div>`;
         }).join('');
     } else {
-      visEl.innerHTML = '<div class="empty">لا توجد زيارات في هذه الفترة</div>';
+      visEl.innerHTML = noVisitHTML || '<div class="empty">لا توجد زيارات في هذه الفترة</div>';
     }
 
   } catch(e){
