@@ -65824,6 +65824,11 @@ async function vaHandle(alts){
       const m=vaMemFind(a);
       if(m){ m.uses=(m.uses||0)+1; vaBubble('▶️ '+m.phrase+': '+m.commands.join(' ← '),'sys'); for(const c of m.commands){ await (typeof vaRunOne==='function'?vaRunOne(c):vaRun(c,{fromMem:true})); await vaSleep(250); } vaSay(vaActivePanel()==='returns'?vaReturnsSummary('summary'):'خلصت '+m.phrase); return; }
     }
+    // 2-أ) المساعد الشخصي: مهام ومواعيد وتذكير (3/12/2026)
+    if(typeof VT!=='undefined' && VT.wants(said)){
+      const handled = await vaTasksHandle(said);
+      if(handled) return;
+    }
     // 2) الذكاء الصناعي بيفهم الجملة (والنظام بينفّذ ويحسب)
     if(VA.aiOn && !document.getElementById('va-noai')?.checked){
       vaBubble('🧠 بفكّر...','sys');
@@ -66025,7 +66030,8 @@ function vaHelp(){
     'مرتجعات مجموعة الجيزة', 'خط سير شرق', 'فرع اكسبشن زهراء المعادي',
     'اللي لسه ما اترفعش', 'اللي عليه مشكلة', 'الشهر اللي فات', 'من أول الشهر',
     'صنف عرض سيوي', 'أكتر الأصناف', 'الإجمالي كام', 'صدّر PDF', 'طلّع إكسل', 'امسح الفلاتر',
-    'لما أقول تقرير الصبح افتح المرتجعات ثم مجموعة الجيزة ثم صدر pdf', 'اتعلمت إيه', 'انسى تقرير الصبح'
+    'لما أقول تقرير الصبح افتح المرتجعات ثم مجموعة الجيزة ثم صدر pdf', 'اتعلمت إيه', 'انسى تقرير الصبح',
+    'فكرني أكلم هيثم بكره الساعة 2', 'عندي اجتماع السبت من 11 لـ 12 مع تيم المبيعات', 'عندي إيه النهارده؟', 'خلصت مكالمة هيثم', 'أجّل مكالمة هيثم ساعة'
   ];
   vaSay('دي أمثلة للأوامر اللي بفهمها. وتقدر تقول أكتر من حاجة في جملة واحدة.',{html:
     `💡 <b>أمثلة</b> (تقدر تجمع أكتر من حاجة في جملة واحدة):<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:6px">${ex.map(e=>`<button class="va-chip" onclick="vaHandle([decodeURIComponent('${encodeURIComponent(e)}')])">${vaEscH(e)}</button>`).join('')}</div>`});
@@ -66046,6 +66052,7 @@ function vaInit(){
       <div style="display:flex;align-items:center;gap:8px">
         <label title="اقفل الذكاء الصناعي واشتغل بالكلمات بس" style="display:flex;align-items:center;gap:3px;font-size:11px;cursor:pointer"><input type="checkbox" id="va-noai" style="width:13px;height:13px">بدون AI</label>
         <label title="كتم الرد الصوتي" style="display:flex;align-items:center;gap:3px;font-size:11px;cursor:pointer"><input type="checkbox" id="va-mute" style="width:13px;height:13px">كتم</label>
+        <button class="va-x" onclick="vaTasksShow()" title="مهامي ومواعيدي">📋</button>
         <button class="va-x" onclick="vaToggleSettings()" title="إعدادات الصوت">⚙️</button>
         <button class="va-x" onclick="vaHandle(['مساعدة'])" title="أمثلة">؟</button>
         <button class="va-x" onclick="vaTogglePanel(false)" title="إخفاء">✕</button>
@@ -66067,6 +66074,273 @@ function vaInit(){
   vaMemLoad();
 }
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', vaInit); else vaInit();
+
+// ════════════════════════════════════════════════════════════════════════════
+// 📋 المساعد الشخصي (3/12/2026 — لأحمد بس): مهام ومواعيد وتذكير، بالصوت أو بالكتابة
+// • الذكاء بيفهم الكلام ويطلّع JSON بس (إضافة / خلصت / إلغاء / تعديل ميعاد / عرض) — مابيألفش أرقام ولا تواريخ من عنده
+// • التواريخ بتتحسب هنا بتوقيت القاهرة، والتأكيد اللي بيتقري ليك بيتكتب من الكود (مش من الذكاء)
+// • البيانات في va_tasks (مقفولة) والوصول بدوال بمفتاح سري محفوظ على الجهاز
+// • نفس الكود ده موجود في لوحة التحكم وفي صفحة الموبايل va.html
+// ════════════════════════════════════════════════════════════════════════════
+const VT = {
+  key:null, tasks:[], hist:[], pending:null, lastFired:null, spoken:new Set(), loaded:false,
+  LS_KEY:'va_key_v1', LS_SPOKEN:'va_spoken_v1', TZ:'Africa/Cairo'
+};
+VT.getKey = function(){ try{ return localStorage.getItem(VT.LS_KEY)||''; }catch(e){ return ''; } };
+VT.setKey = function(k){ try{ localStorage.setItem(VT.LS_KEY, String(k||'').trim()); }catch(e){} VT.key=String(k||'').trim(); };
+VT.rpc = async function(fn, args){
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`,{method:'POST',
+    headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
+    body:JSON.stringify(Object.assign({p_key:VT.key}, args||{}))});
+  if(!r.ok){ const t=await r.text(); throw new Error(/مفتاح المساعد/.test(t)?'رمز المساعد غلط':t.slice(0,160)); }
+  return r.json();
+};
+// الذكاء: نفس ai-proxy بتاع لوحة التحكم (Groq)، بتفكير قليل عشان يرد بسرعة وما يقطعش الرد
+VT.chat = async function(msgs){
+  let last=null;
+  for(const model of ['openai/gpt-oss-120b','openai/gpt-oss-20b']){
+    try{
+      const r = await fetch(`${SUPABASE_URL}/functions/v1/ai-proxy?p=groq`,{method:'POST',
+        headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':'Bearer '+SUPABASE_KEY},
+        body:JSON.stringify({model, messages:msgs, temperature:0.2, max_tokens:4000, reasoning_effort:'low'})});
+      if(!r.ok){ last=new Error('HTTP '+r.status); continue; }
+      const d=await r.json(); const t=d?.choices?.[0]?.message?.content||'';
+      if(!t || d?.choices?.[0]?.finish_reason==='length'){ last=new Error('رد ناقص'); continue; }
+      return t;
+    }catch(e){ last=e; }
+  }
+  throw last||new Error('الذكاء مش متاح');
+};
+VT.load = async function(){ VT.tasks = await VT.rpc('va_list'); VT.loaded=true; return VT.tasks; };
+
+// ── الوقت بتوقيت القاهرة ──
+VT.parts = function(d){
+  const o={}; new Intl.DateTimeFormat('en-GB',{timeZone:VT.TZ,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false,weekday:'short'})
+    .formatToParts(d).forEach(p=>{ o[p.type]=p.value; }); if(o.hour==='24') o.hour='00'; return o;
+};
+VT.offsetFor = function(localStr){ // "YYYY-MM-DDTHH:MM" → "+02:00" أو "+03:00" (التوقيت الصيفي)
+  const guess = new Date(localStr+':00Z');
+  const n = new Intl.DateTimeFormat('en-US',{timeZone:VT.TZ,timeZoneName:'longOffset'}).formatToParts(guess).find(p=>p.type==='timeZoneName')?.value||'GMT+02:00';
+  const m = n.match(/([+-]\d{2}):?(\d{2})/); return m ? `${m[1]}:${m[2]}` : '+02:00';
+};
+VT.toISO = function(local){ // من "YYYY-MM-DDTHH:MM" (أو "YYYY-MM-DD HH:MM") بتوقيت القاهرة → ISO
+  if(!local) return null; const s=String(local).trim().replace(' ','T').slice(0,16);
+  if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return null;
+  const iso = `${s}:00${VT.offsetFor(s)}`; return isNaN(new Date(iso)) ? null : iso;
+};
+VT.DAYS = ['الأحد','الاتنين','التلات','الأربع','الخميس','الجمعة','السبت'];
+VT.dayName = d => VT.DAYS[new Date(new Date(d).toLocaleString('en-US',{timeZone:VT.TZ})).getDay()];
+VT.fmt = function(iso, withDay=true){
+  if(!iso) return ''; const p=VT.parts(new Date(iso));
+  let h=+p.hour, ap = h<12?'ص':'م'; const h12 = h%12||12;
+  const t = `${h12}${p.minute!=='00'?':'+p.minute:''} ${ap}`;
+  return withDay ? `${VT.dayName(iso)} ${+p.day}/${+p.month} ${t}` : t;
+};
+VT.nowCtx = function(){
+  const now=new Date(), p=VT.parts(now);
+  const days=[]; for(let i=0;i<8;i++){ const d=new Date(now.getTime()+i*864e5); const q=VT.parts(d); days.push(`${q.year}-${q.month}-${q.day} = ${VT.dayName(d)}${i===0?' (النهارده)':i===1?' (بكره)':''}`); }
+  return { now:`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`, today:VT.dayName(now), next_days:days };
+};
+
+// ── عقل المهام ──
+VT.SYS = `إنت سكرتير شخصي لأحمد (مدير مبيعات في شركة الطحان). بيكلمك مصري بالصوت أو بالكتابة (ممكن فيه غلطات تعرّف على الصوت).
+شغلتك تحوّل كلامه لـ JSON بس — من غير أي كلام قبله أو بعده:
+{"say":"رد قصير بالمصري","add":[],"done":[],"cancel":[],"update":[],"list":null,"ask":null,"pending":null}
+
+- add: مهام/مواعيد جديدة: {"title":"عنوان قصير واضح","details":"تفاصيل لو فيه أو null","kind":"task|meeting","start":"YYYY-MM-DDTHH:MM أو null","end":"YYYY-MM-DDTHH:MM أو null","remind":"YYYY-MM-DDTHH:MM أو null","no_time":false}
+  * الأوقات كلها بتوقيت القاهرة ومحسوبة من now و next_days. "بكره" = اليوم اللي بعد النهارده. "السبت" = أقرب سبت جاي.
+  * meeting = اجتماع/ميتنج/زيارة بميعاد. remind للاجتماع = قبل start بربع ساعة (إلا لو قال غير كده).
+  * task بميعاد ("فكرني الساعة 2") → remind = الميعاد ده. "الصبح" = 10:00، "الضهر" = 13:00، "بعد الضهر/العصر" = 15:00، "بالليل" = 20:00. يوم من غير ساعة = 10:00 الصبح.
+  * لو قال صراحة "من غير ميعاد" أو "حطها في القايمة بس" → remind null و no_time true.
+  * مهمة ملهاش أي ميعاد ومقالش "من غير ميعاد" → ماتحطهاش في add: حطها في pending واسأل في ask "أفكرك بيها إمتى؟".
+  * لو فيه تعارض واضح (زي "بكره الأحد" وبكره مش الأحد، أو ساعة مش منطقية) → ماتحطهاش في add: حطها في pending واسأل.
+  * كل حاجة واضحة تتسجل على طول من غير أسئلة. جملة فيها كذا مهمة = كذا عنصر.
+- done: أرقام id من open_tasks اللي قال إنها خلصت/اتعملت. cancel: اللي قال يلغيها/يشيلها.
+- update: [{"id":رقم,"start":..,"end":..,"remind":..,"title":..}] للتأجيل أو تغيير الميعاد (اكتب بس اللي اتغير). "أجّل ساعة" = remind بعد ساعة من now.
+  * لو الكلام ينفع لأكتر من مهمة مفتوحة → ماتختارش: اسأل في ask واذكر الاختيارات بأسمائها.
+- list: لو سأل عن مهامه: "today" (النهارده) أو "tomorrow" أو "week" (الأسبوع) أو "open" (كل المفتوح) أو "overdue" (اللي فات ميعاده) أو "done" (اللي خلص).
+- pending: لو سألت سؤال، حط فيه المهام الناقصة بنفس شكل add (من غير الحاجة الناقصة) عشان لما يرد تكمّلها. لو رد على سؤال قبل كده (في pending_from_before) كمّلها وحطها في add.
+- say: جملة قصيرة بالمصري البسيط تتقري بصوت (زي "تمام يا أحمد" أو "حاضر"). ماتكتبش التواريخ والساعات في say (النظام هيكتبها بنفسه). ماتقولش إنك سجلت حاجة مش في add.
+- لو الكلام مالوش علاقة بالمهام والمواعيد خالص → {"say":"","not_tasks":true}.`;
+
+VT.INTENT = /(فكر|ذكر|سجل|سجّل|اجتماع|ميتنج|ميعاد|معاد|موعد|مهم[هةا]|مهام|خلص|خلّص|اتعمل|اتعملت|عندي ايه|عندي إيه|ورايا|اجل|أجل|أجّل|الغي|ألغي|شيل المهم|نفذ|نفّذ|تذكير|افتكر|اكلم|أكلم|اتصل|ابعت|أبعت|ورايا ايه|ورايا إيه)/;
+VT.wants = function(text){ return !!VT.pending || VT.INTENT.test(String(text||'')); };
+
+VT.ask = async function(text, chat){
+  chat = chat || VT.chat;
+  if(!VT.loaded) await VT.load();
+  const open = VT.tasks.filter(t=>t.status==='open').map(t=>({id:t.id,title:t.title,kind:t.kind,start:t.start_at?VT.fmt(t.start_at):null,remind:t.remind_at?VT.fmt(t.remind_at):null}));
+  const ctx = Object.assign(VT.nowCtx(), {open_tasks:open, pending_from_before:VT.pending});
+  const msgs=[{role:'system',content:VT.SYS}];
+  VT.hist.slice(-6).forEach(h=>msgs.push(h));
+  msgs.push({role:'user',content:`السياق: ${JSON.stringify(ctx)}\n\nكلام أحمد: «${text}»`});
+  const out = await chat(msgs, 1500);
+  const s=String(out||'').replace(/```json|```/g,''); const a=s.indexOf('{'), b=s.lastIndexOf('}');
+  if(a<0||b<=a) throw new Error('رد الذكاء مش مفهوم');
+  const j = JSON.parse(s.slice(a,b+1));
+  VT.hist.push({role:'user',content:text},{role:'assistant',content:JSON.stringify(j)}); if(VT.hist.length>12) VT.hist=VT.hist.slice(-12);
+  return j;
+};
+
+// بينفّذ رد الذكاء وبيرجّع {say, lines[], ask} — السطور بتتكتب من الكود
+VT.NO_TIME_OK = /(من غير|بدون|مش محتاج|ملهاش|مالهاش)\s*(ميعاد|معاد|موعد|وقت|تذكير)|في القاي?م[هة] بس|حطها بس|سجلها بس/;
+VT.exec = async function(j, source, text){
+  const lines=[], ids=new Set(VT.tasks.filter(t=>t.status==='open').map(t=>+t.id));
+  // مهمة من غير أي ميعاد، وأحمد ماقالش "من غير ميعاد" → مانسجلهاش، ونسأله إمتى (القاعدة دي في الكود مش في الذكاء)
+  const explicitNoTime = VT.NO_TIME_OK.test(String(text||''));
+  const noTime = (j.add||[]).filter(x=>x && !x.start && !x.remind && !explicitNoTime);
+  if(noTime.length){
+    j.add = (j.add||[]).filter(x=>!noTime.includes(x));
+    j.pending = [...(j.pending||[]), ...noTime.map(x=>Object.assign({}, x, {no_time:false}))];
+    const names = noTime.map(x=>x.title).join('، و');
+    j.ask = [j.ask, `أفكرك إمتى ب${noTime.length>1?'دول':'ده'}: ${names}؟ ولو مش محتاج ميعاد قولي "من غير ميعاد".`].filter(Boolean).join(' ');
+  }
+  const byId = id => VT.tasks.find(t=>+t.id===+id);
+  // إضافة
+  const items=(j.add||[]).map(x=>{
+    const start=VT.toISO(x.start), end=VT.toISO(x.end);
+    let remind=VT.toISO(x.remind);
+    if(!remind && x.kind==='meeting' && start) remind=new Date(new Date(start).getTime()-15*60000).toISOString();
+    if(!remind && start && !x.no_time) remind=start;
+    return {title:String(x.title||'').trim(), details:x.details||null, kind:x.kind==='meeting'?'meeting':'task', start_at:start, end_at:end, remind_at:remind};
+  }).filter(x=>x.title);
+  if(items.length){
+    const saved = await VT.rpc('va_add',{p_items:items, p_source:source||null});
+    saved.forEach(t=>{
+      let s = `➕ ${t.title}`;
+      if(t.start_at){
+        s += ` — ${VT.fmt(t.start_at)}${t.end_at?' لحد '+VT.fmt(t.end_at,false):''}`;
+        if(t.remind_at && t.remind_at!==t.start_at) s += ` (هفكرك ${VT.dayKey(t.remind_at)===VT.dayKey(t.start_at)?VT.fmt(t.remind_at,false):VT.fmt(t.remind_at)})`;
+        if(!t.remind_at) s += ' (من غير تذكير)';
+      } else if(t.remind_at){ s += ` — هفكرك ${VT.fmt(t.remind_at)}`; }
+      else s += ' — من غير ميعاد';
+      lines.push(s);
+    });
+  }
+  for(const id of (j.done||[])){ if(!ids.has(+id)) continue; const t=await VT.rpc('va_update',{p_id:+id,p_patch:{status:'done'}}); lines.push(`✅ خلصت: ${t.title}`); }
+  for(const id of (j.cancel||[])){ if(!ids.has(+id)) continue; const t=await VT.rpc('va_update',{p_id:+id,p_patch:{status:'cancelled'}}); lines.push(`🗑️ اتلغت: ${t.title}`); }
+  for(const u of (j.update||[])){
+    if(!u || !ids.has(+u.id)) continue; const p={};
+    if(u.start!==undefined) p.start_at=VT.toISO(u.start); if(u.end!==undefined) p.end_at=VT.toISO(u.end);
+    if(u.remind!==undefined) p.remind_at=VT.toISO(u.remind);
+    if(u.start!==undefined && u.remind===undefined && p.start_at){ const o=byId(u.id); p.remind_at = o&&o.kind==='meeting' ? new Date(new Date(p.start_at).getTime()-15*60000).toISOString() : p.start_at; }
+    if(u.title) p.title=u.title;
+    if(!Object.keys(p).length) continue;
+    const t=await VT.rpc('va_update',{p_id:+u.id,p_patch:p});
+    lines.push(`⏰ ${t.title}: ${t.remind_at?'هفكرك '+VT.fmt(t.remind_at):'من غير تذكير'}`);
+  }
+  VT.pending = (j.ask && j.pending && j.pending.length) ? j.pending : (j.ask ? VT.pending : null);
+  if(items.length || (j.done||[]).length || (j.cancel||[]).length || (j.update||[]).length) await VT.load();
+  if(j.list) lines.push(...VT.listLines(j.list));
+  return {say:String(j.say||'').trim(), lines, ask:j.ask||null};
+};
+
+VT.dayKey = iso => { const p=VT.parts(new Date(iso)); return `${p.year}-${p.month}-${p.day}`; };
+VT.listLines = function(kind){
+  const now=Date.now(), today=VT.dayKey(new Date()), tmr=VT.dayKey(new Date(now+864e5));
+  const when = t => t.start_at||t.remind_at;
+  let arr = VT.tasks.filter(t=>t.status==='open'), title='';
+  if(kind==='today'){ arr=arr.filter(t=>when(t) && VT.dayKey(when(t))===today || (when(t) && new Date(when(t))<now)); title='النهارده'; }
+  else if(kind==='tomorrow'){ arr=arr.filter(t=>when(t) && VT.dayKey(when(t))===tmr); title='بكره'; }
+  else if(kind==='week'){ arr=arr.filter(t=>when(t) && new Date(when(t))<now+7*864e5); title='الأسبوع ده'; }
+  else if(kind==='overdue'){ arr=arr.filter(t=>when(t) && new Date(when(t))<now); title='اللي فات ميعاده'; }
+  else if(kind==='done'){ arr=VT.tasks.filter(t=>t.status==='done'); title='اللي خلص'; }
+  else { title='كل المفتوح'; }
+  if(!arr.length) return [`📋 ${title}: مفيش حاجة`];
+  return [`📋 ${title} (${arr.length}):`, ...arr.map(t=>`• ${t.title}${when(t)?' — '+VT.fmt(when(t)):''}${t.status==='open'&&when(t)&&new Date(when(t))<now?' ⚠️ فات':''}`)];
+};
+
+// نص يتقري بصوت (من غير رموز)
+VT.speakText = function(r){
+  const clean = s => String(s||'').replace(/[➕✅🗑️⏰📋•⚠️]/gu,'').replace(/—/g,'،').replace(/[()]/g,'')
+    .replace(/\s\d{1,2}\/\d{1,2}\s/g,' الساعة ')
+    .replace(/(\d{1,2}):(\d{2}) ([صم])/g,(m,h,mi,ap)=> (mi==='30'?`${h} ونص`:mi==='15'?`${h} وربع`:mi==='45'?`${+h%12+1} إلا ربع`:`${h} و ${+mi} دقيقة`)+' '+ap)
+    .replace(/ ص(?=$|\s|[،.])/g,' الصبح').replace(/\b12 م(?=$|\s|[،.])/g,'12 الضهر').replace(/ م(?=$|\s|[،.])/g,' مساءً')
+    .replace(/\s+/g,' ').trim();
+  const parts=[r.say, ...(r.lines||[]).map(clean), r.ask].filter(Boolean);
+  return parts.join('. ');
+};
+
+// التذكيرات اللي اتبعتت من آخر فحص (عشان الجهاز يقولها بصوت) — كل تذكير بيتقال مرة واحدة على الجهاز ده
+VT.pollFired = async function(onFire){
+  if(!VT.key) return;
+  try{ const s=JSON.parse(localStorage.getItem(VT.LS_SPOKEN)||'[]'); if(Array.isArray(s)) s.forEach(x=>VT.spoken.add(x)); }catch(e){}
+  const since = VT.lastFired || new Date(Date.now()-10*60000).toISOString();
+  const rows = await VT.rpc('va_fired',{p_since:since});
+  VT.lastFired = new Date(Date.now()-90000).toISOString();
+  for(const t of rows){
+    const k = t.id+'@'+t.reminded_at; if(VT.spoken.has(k)) continue;
+    VT.spoken.add(k); onFire(t);
+  }
+  try{ localStorage.setItem(VT.LS_SPOKEN, JSON.stringify([...VT.spoken].slice(-200))); }catch(e){}
+};
+VT.fireText = t => t.kind==='meeting' ? `فكرتك: ${t.title}${t.start_at?'، الساعة '+VT.fmt(t.start_at,false):''}` : `فكرتك: ${t.title}`;
+
+// ── ربط المساعد الشخصي بلوحة المساعد الصوتي ──
+function vaTasksKey(){
+  if(VT.key) return true;
+  VT.key = VT.getKey();
+  if(VT.key) return true;
+  const k = prompt('أول مرة: اكتب "رمز المساعد" (بيتحفظ على الجهاز ده بس)');
+  if(!k) return false;
+  VT.setKey(k); return true;
+}
+async function vaTasksHandle(said){
+  if(!vaTasksKey()){ vaSay('محتاج رمز المساعد الأول عشان أسجل المهام.',{kind:'err'}); return true; }
+  vaBubble('📋 بسجّل...','sys');
+  let j=null;
+  try{ j = await VT.ask(said); }
+  catch(e){
+    const th=[...document.querySelectorAll('#va-log .va-sys')].pop(); if(th && th.textContent==='📋 بسجّل...') th.remove();
+    if(/رمز المساعد/.test(e.message)){ VT.setKey(''); vaSay('رمز المساعد غلط. قولها تاني وهطلب الرمز.',{kind:'err'}); return true; }
+    console.warn('VT',e); return false;   // يكمّل بالطريقة العادية
+  }
+  const th=[...document.querySelectorAll('#va-log .va-sys')].pop(); if(th && th.textContent==='📋 بسجّل...') th.remove();
+  if(!j || j.not_tasks) return false;
+  let r;
+  try{ r = await VT.exec(j, 'admin', said); }
+  catch(e){ vaSay('حصلت مشكلة في الحفظ ومحدش اتسجل: '+e.message,{kind:'err'}); return true; }
+  const html = (r.say?`<div>${vaEscH(r.say)}</div>`:'') +
+    (r.lines.length?`<div style="margin-top:4px;font-size:12px;line-height:1.7">${r.lines.map(vaEscH).join('<br>')}</div>`:'') +
+    (r.ask?`<div style="margin-top:5px;color:#8B5A00;font-weight:700">❓ ${vaEscH(r.ask)}</div>`:'');
+  vaSay(VT.speakText(r)||'تمام', {html});
+  return true;
+}
+async function vaTasksShow(){
+  if(!vaTasksKey()) return;
+  try{ await VT.load(); }catch(e){ vaSay('مش قادر أجيب المهام: '+e.message,{kind:'err'}); if(/رمز/.test(e.message)) VT.setKey(''); return; }
+  const open = VT.tasks.filter(t=>t.status==='open');
+  const when = t => t.start_at||t.remind_at;
+  const row = t => `<div style="display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px dashed #E8DCC4">
+      <div style="flex:1;font-size:12px">${t.kind==='meeting'?'📅':'•'} ${vaEscH(t.title)}${when(t)?`<div style="font-size:10px;color:${new Date(when(t))<Date.now()?'#A32D2D':'#7A6A55'}">${vaEscH(VT.fmt(when(t)))}${new Date(when(t))<Date.now()?' — فات':''}</div>`:'<div style="font-size:10px;color:#999">من غير ميعاد</div>'}</div>
+      <button class="va-chip" title="خلصت" onclick="vaTaskAct(${t.id},'done')">✓</button>
+      <button class="va-chip" title="أجّل ساعة" onclick="vaTaskAct(${t.id},'snooze')">⏰</button>
+      <button class="va-chip" title="إلغاء" onclick="vaTaskAct(${t.id},'cancel')">✕</button></div>`;
+  vaBubble('', 'bot', open.length
+    ? `📋 <b>مهامك المفتوحة (${open.length})</b>${open.map(row).join('')}`
+    : '📋 مفيش مهام مفتوحة. قول مثلاً: فكرني أكلم هيثم بكره الساعة 2');
+}
+async function vaTaskAct(id, act){
+  try{
+    const patch = act==='done'?{status:'done'}: act==='cancel'?{status:'cancelled'}: {remind_at:new Date(Date.now()+3600e3).toISOString()};
+    const t = await VT.rpc('va_update',{p_id:id, p_patch:patch});
+    await VT.load();
+    vaSay(act==='done'?`تمام، قفلت ${t.title}`: act==='cancel'?`لغيت ${t.title}`:`هفكرك بـ ${t.title} كمان ساعة`);
+    vaTasksShow();
+  }catch(e){ vaSay('ماقدرتش: '+e.message,{kind:'err'}); }
+}
+// التذكير على اللاب: كل 30 ثانية نشوف التذكيرات اللي جه ميعادها (نفس اللي بيروح الموبايل) ونقولها بصوت
+function vaRemindTick(){
+  if(!VT.key) VT.key = VT.getKey();
+  if(!VT.key) return;
+  VT.pollFired(t=>{
+    const txt = VT.fireText(t);
+    vaSay(txt,{html:`⏰ <b>${vaEscH(txt)}</b><div style="margin-top:5px;display:flex;gap:4px"><button class="va-chip" onclick="vaTaskAct(${t.id},'done')">✓ خلصت</button><button class="va-chip" onclick="vaTaskAct(${t.id},'snooze')">⏰ كمان ساعة</button></div>`});
+    try{ if('Notification' in window && Notification.permission==='granted') new Notification('⏰ المساعد', {body:txt, tag:'va-'+t.id}); }catch(e){}
+  }).catch(e=>console.warn('VT poll',e));
+}
+setInterval(vaRemindTick, 30000); setTimeout(vaRemindTick, 5000);
+try{ if('Notification' in window && Notification.permission==='default' && VT.getKey()) Notification.requestPermission(); }catch(e){}
 
 // ════════════════════════════════════════════════════════════════════════════
 // 🧠 عقل المساعد — الذكاء الصناعي بيفهم الجملة بس، والنظام هو اللي بينفّذ ويجيب الأرقام
