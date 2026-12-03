@@ -7373,6 +7373,7 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
             <p>طلبات تصحيح لوكيشن الفروع من المشرفين + الفروع اللي موقعها المتسجّل بعيد عن مكان زيارات المنسقين</p>
           </div></div>
           <div id="blf-body"></div>
+          <div id="blr-body"></div>
         </div>
 
                 <div id="panel-sales-dashboard" class="panel">
@@ -41052,39 +41053,49 @@ function tdComputeRegion(regionKey, regionData, totalInput){
   const bySup = {};
   reps.forEach(r=>{ (bySup[r.supervisor] ||= []).push(r); });
 
-  let distributedSum = 0;
-  const supRows = Object.keys(bySup).map(supName=>{
+  // (3/12/2026، طلب أحمد: "اللي احطه هو اللي يظهر") — إجمالي الموزّع = الرقم المدخل بالظبط:
+  // التعديلات اليدوية (مندوب أو مشرف) ثابتة، والباقي من الرقم المدخل بيتوزع على باقي المناديب بنسبة متوسطهم،
+  // وفرق التقريب (لأقرب 10,000) بيتحط على أكبر هدف متوزع — فمفيش زيادة أو نقص زي 25,010,000.
+  const fixNice = (list, want)=>{ // يخلي مجموع list = want بتعديل أكبر هدف
+    if(!list.length) return;
+    const diff = Math.round(want) - list.reduce((s,r)=>s+r.target,0);
+    if(!diff) return;
+    const big = list.reduce((a,b)=>b.target>a.target?b:a);
+    if(big.target + diff >= 0) big.target += diff;
+  };
+  const teams = Object.keys(bySup).map(supName=>{
     const teamReps = bySup[supName];
-    const teamAvg = teamReps.reduce((s,r)=>s+r.avg,0);
-    const supPct = totalAvg>0 ? (teamAvg/totalAvg) : 0;
-    const repsWithTarget = teamReps.map(r=>{
-      const repPct = totalAvg>0 ? (r.avg/totalAvg) : 0;
-      const hasOverride = Object.prototype.hasOwnProperty.call(regionOverrides, r.name);
-      const repTarget = hasOverride ? regionOverrides[r.name] : tdRoundNice(totalInput * repPct); // رقم مقفول بدل كسور عشوائية، إلا لو اتعدّل يدويًا
-      return {...r, pct: repPct, target: repTarget, overridden: hasOverride};
-    }).sort((a,b)=>b.avg-a.avg);
-
     const supOverridden = Object.prototype.hasOwnProperty.call(regionSupOverrides, supName);
-    let supTarget;
-    if(supOverridden){
-      const supOverrideVal = regionSupOverrides[supName];
-      // المناديب اللي عندهم تعديل فردي بيفضلوا ثابتين، والباقي بيتوزع عليهم الباقي بنفس نسبهم النسبية
-      const fixedReps = repsWithTarget.filter(r=>r.overridden);
-      const flexReps = repsWithTarget.filter(r=>!r.overridden);
-      const fixedSum = fixedReps.reduce((s,r)=>s+r.target,0);
-      const remaining = Math.max(0, supOverrideVal - fixedSum);
-      const flexAvgSum = flexReps.reduce((s,r)=>s+r.avg,0);
-      flexReps.forEach(r=>{
-        const w = flexAvgSum>0 ? (r.avg/flexAvgSum) : (flexReps.length ? 1/flexReps.length : 0);
-        r.target = tdRoundNice(remaining * w);
-      });
-      supTarget = supOverrideVal;
-    }else{
-      // هدف المشرف = مجموع أهداف فريقه الفعلية (بعد أي تعديل يدوي)، مش نسبة منفصلة
-      supTarget = repsWithTarget.reduce((s,r)=>s+r.target, 0);
-    }
-    distributedSum += repsWithTarget.reduce((s,r)=>s+r.target, 0);
-    return { supName, teamAvg, supPct, supTarget, supOverridden, reps: repsWithTarget };
+    const repsWithTarget = teamReps.map(r=>{
+      const hasOverride = Object.prototype.hasOwnProperty.call(regionOverrides, r.name);
+      return {...r, pct: totalAvg>0 ? (r.avg/totalAvg) : 0, target: hasOverride ? regionOverrides[r.name] : 0, overridden: hasOverride};
+    }).sort((a,b)=>b.avg-a.avg);
+    return { supName, teamReps, supOverridden, reps: repsWithTarget };
+  });
+  // 1) المشرفين المعدّلين يدويًا: هدفهم ثابت، ومناديبهم (غير المعدّلين) بياخدوا الباقي من هدف المشرف بنسبهم
+  teams.filter(t=>t.supOverridden).forEach(t=>{
+    const supOverrideVal = regionSupOverrides[t.supName];
+    const flexReps = t.reps.filter(r=>!r.overridden);
+    const remaining = Math.max(0, supOverrideVal - t.reps.filter(r=>r.overridden).reduce((s,r)=>s+r.target,0));
+    const flexAvgSum = flexReps.reduce((s,r)=>s+r.avg,0);
+    flexReps.forEach(r=>{ const w = flexAvgSum>0 ? (r.avg/flexAvgSum) : 1/flexReps.length; r.target = tdRoundNice(remaining*w); });
+    fixNice(flexReps, remaining);
+  });
+  // 2) الباقي من الرقم المدخل على المناديب اللي مش معدّلين ومشرفهم مش معدّل
+  const fixedSum = teams.reduce((s,t)=> s + (t.supOverridden ? regionSupOverrides[t.supName] : t.reps.filter(r=>r.overridden).reduce((a,r)=>a+r.target,0)), 0);
+  const freeReps = teams.filter(t=>!t.supOverridden).flatMap(t=>t.reps.filter(r=>!r.overridden));
+  const freeRemaining = Math.max(0, (totalInput||0) - fixedSum);
+  const freeAvgSum = freeReps.reduce((s,r)=>s+r.avg,0);
+  freeReps.forEach(r=>{ const w = freeAvgSum>0 ? (r.avg/freeAvgSum) : 1/freeReps.length; r.target = tdRoundNice(freeRemaining*w); });
+  if(totalInput>0) fixNice(freeReps, freeRemaining);
+
+  let distributedSum = 0;
+  const supRows = teams.map(t=>{
+    const teamAvg = t.reps.reduce((s,r)=>s+r.avg,0);
+    const supPct = totalAvg>0 ? (teamAvg/totalAvg) : 0;
+    const supTarget = t.supOverridden ? regionSupOverrides[t.supName] : t.reps.reduce((s,r)=>s+r.target, 0);
+    distributedSum += t.reps.reduce((s,r)=>s+r.target, 0);
+    return { supName: t.supName, teamAvg, supPct, supTarget, supOverridden: t.supOverridden, reps: t.reps };
   }).sort((a,b)=>b.teamAvg-a.teamAvg);
 
   return { supRows, distributedSum };
@@ -45614,7 +45625,7 @@ function lkadmGeoPDF(){
   const outN = rows.filter(r=>r.result==='outside').length;
   const body = repbalMetaGrid([['الفترة','آخر 7 أيام'],['عدد الفحوصات',String(rows.length)],['بره الفرع',String(outN)],['من غير GPS / فرع مالوش موقع', rows.filter(r=>r.result==='no_gps').length+' / '+rows.filter(r=>r.result==='no_branch_loc').length]])
     + `<div style="font-size:15px;font-weight:900;color:#731E2E;border-bottom:2px solid #C8A96E;padding-bottom:5px;margin-bottom:8px">المحاولات اللي محتاجة مراجعة</div>` + tbl
-    + `<div style="font-size:11px;color:#6B5B45;margin-top:8px;line-height:1.8">النطاق المسموح = 150 متر + دقة الـ GPS وقت الفحص (أقصى 300 متر). "فرع مالوش موقع" = الزيارة اتسمحت واتبعت موقع المنسق للإدارة تعتمده.</div>`;
+    + `<div style="font-size:11px;color:#6B5B45;margin-top:8px;line-height:1.8">النطاق المسموح = الحد العام (من الإعداد فوق) + دقة الـ GPS وقت الفحص (أقصى 300 متر)، والفروع الكبيرة ليها حد خاص من صفحة "مواقع الفروع". "فرع مالوش موقع" = الزيارة اتسمحت واتبعت موقع المنسق للإدارة تعتمده.</div>`;
   repbalHtmlToPdf(repbalBrandDoc('موقع الفرع — تطبيق المنسق', 'آخر 7 أيام', body), `موقع_الفرع_المنسقين_${localISO()}.pdf`, 'موقع الفرع — المنسقين', 'محاولات الزيارة والحضور من بره الفرع — الطحان جولدن داتس');
 }
 async function lkadmSetRule(code, mode, threshold){
@@ -67555,6 +67566,7 @@ async function blfInit(){
   box.innerHTML='<div class="blf-empty">⏳ جاري التحميل...</div>';
   try{ await blfFetch(); blfRender(); blfBadge(); }
   catch(e){ box.innerHTML=`<div class="blf-empty" style="color:#B71C1C">❌ تعذر التحميل: ${blfE(e.message)}</div>`; }
+  blrLoad();
 }
 function blfRender(){
   const box=document.getElementById('blf-body'), D=BLF.d; if(!box||!D) return;
@@ -67602,6 +67614,54 @@ async function blfReject(i){
   const note=prompt(`رفض طلب ${r.by} لفرع "${r.branch}"؟\nالزيارة هتتسجّل "خارج النطاق".\n\nسبب الرفض (اختياري):`,''); if(note===null) return;
   try{ await srrRpc('branch_loc_reject',{p_id:r.id,p_by:blfWho(),p_note:note||null}); showToast('✖ اترفض الطلب'); blfInit(); }
   catch(e){ showToast('❌ '+e.message); }
+}
+// ══ (3/12) حد قفل الموقع لكل فرع (blr) — بقرار أحمد: 250 م لكل الفروع (rep_app_lock_rules.coord_geofence.threshold)
+// و400 للهايبرات والمولات الكبيرة (branches.geo_radius_m). RPC: branch_radius_list / branch_radius_set (السجل في zz_archive.branch_radius_history)
+// ⚠️ تطبيق المنسق لازم يقرا geo_radius_m (شغل شات تطبيق المنسق) — لحد كده الحد الخاص متسجل بس ومش شغال.
+const BLR={d:null};
+async function blrLoad(){
+  const box=document.getElementById('blr-body'); if(!box) return;
+  try{ BLR.d=await srrRpc('branch_radius_list',{}); blrRender(); }
+  catch(e){ box.innerHTML=`<div class="blf-sec"><div class="blf-empty" style="color:#B71C1C">❌ تعذر تحميل حد الفروع: ${blfE(e.message)}</div></div>`; }
+}
+function blrRender(){
+  const box=document.getElementById('blr-body'), D=BLR.d; if(!box||!D) return;
+  const R=D.rows||[], th=+(D.rule&&D.rule.threshold)||150;
+  let h=`<div class="blf-sec"><div class="blf-h">📏 حد قفل الموقع للفروع الكبيرة <span>(${R.length})</span></div>
+    <div class="blf-hint">الحد العام لكل الفروع <b>${th} متر</b> + دقة الـ GPS. الهايبرات والمولات الكبيرة ممكن تاخد حد أوسع لوحدها (زي 400 متر)، عشان المنسق مايتقفلش وهو جوه في آخر الهايبر، ومن غير ما الدبوس يتشد كل شوية. ماتوسعش الحد لفرع صغير: الأحسن تصلّح موقعه.</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:8px 0">
+      <input id="blr-name" list="blr-names" placeholder="اكتب اسم الفرع..." style="flex:1;min-width:200px;font-family:inherit;padding:7px 10px;border:1.5px solid #D4C4A8;border-radius:8px">
+      <datalist id="blr-names">${(D.names||[]).map(n=>`<option value="${blfE(n)}">`).join('')}</datalist>
+      <input id="blr-m" type="number" min="50" max="1000" step="10" value="400" style="width:90px;font-family:inherit;padding:7px;border:1.5px solid #D4C4A8;border-radius:8px"> متر
+      <button class="blf-btn" onclick="blrAdd()">➕ حط الحد</button></div>`;
+  if(!R.length) h+='<div class="blf-empty">لسه مفيش فرع ليه حد خاص — كله على الحد العام.</div>';
+  else h+=`<div class="blf-tw"><table class="blf-t"><thead><tr><th style="text-align:right">الفرع</th><th>المجموعة</th><th>الحد</th><th></th></tr></thead><tbody>
+    ${R.map((r,i)=>`<tr><td class="nm">${blfE(r.branch)}${r.has_loc?'':'<div class="sub" style="color:#B71C1C">⚠️ مالوش موقع متسجل</div>'}</td><td>${blfE(blfG(r.grp))}<div class="sub">${blfE(r.route||'')}</div></td>
+      <td class="m">${+r.radius} م</td><td><button class="blf-btn gh" onclick="blrEdit(${i})">✏️ غيّر</button> <button class="blf-btn gh" onclick="blrDel(${i})">↩ رجّعه للعام</button></td></tr>`).join('')}</tbody></table></div>`;
+  h+='</div>';
+  box.innerHTML=h;
+}
+async function blrSet(names, m, msg){
+  try{ const x=await srrRpc('branch_radius_set',{p_branches:names,p_radius:m,p_by:blfWho()}); showToast(msg+((x&&x.updated)?'':' (الفرع مش موجود)')); blrLoad(); }
+  catch(e){ showToast('❌ '+e.message); }
+}
+function blrAdd(){
+  const n=(document.getElementById('blr-name').value||'').trim(), m=+document.getElementById('blr-m').value;
+  if(!n) return showToast('اكتب اسم الفرع');
+  if(!(BLR.d.names||[]).includes(n)) return showToast('اختار الفرع من القايمة بالظبط');
+  if(!(m>=50&&m<=1000)) return showToast('الحد لازم يكون بين 50 و1000 متر');
+  if(!confirm(`حد قفل الموقع لفرع "${n}" يبقى ${m} متر؟`)) return;
+  blrSet([n], m, `✅ ${n}: ${m} متر`);
+}
+function blrEdit(i){
+  const r=BLR.d.rows[i]; const v=prompt(`الحد الجديد لفرع "${r.branch}" بالمتر (50 لـ 1000):`, r.radius); if(v===null) return;
+  const m=+v; if(!(m>=50&&m<=1000)) return showToast('الحد لازم يكون بين 50 و1000 متر');
+  blrSet([r.branch], m, `✅ ${r.branch}: ${m} متر`);
+}
+function blrDel(i){
+  const r=BLR.d.rows[i], th=+(BLR.d.rule&&BLR.d.rule.threshold)||150;
+  if(!confirm(`فرع "${r.branch}" يرجع للحد العام (${th} متر)؟`)) return;
+  blrSet([r.branch], null, `↩ ${r.branch} رجع للحد العام`);
 }
 async function blfSetSuspect(i){
   // (3/12) بقرار أحمد: زرار "اعتمد مكان الزيارات" اتشال — متوسط أماكن حفظ الزيارات مش مكان المحل

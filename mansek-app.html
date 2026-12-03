@@ -1698,6 +1698,10 @@ const mtApi = (() => {
     geoBranches(name, route) {
       return call('api-data', 'geo-branches', { name, route });
     },
+    /** (3/12) موقع فرع واحد بالاسم (لو الفرع مش في قايمة المنسق) — بيرجّع {branch_name, lat, lng, radius_m} أو null */
+    geoBranch(branch) {
+      return call('api-data', 'geo-branch', { branch });
+    },
     /** (29/11) تسجيل محاولة فحص الموقع — POST */
     geoLog(d) {
       return call('api-data', 'geo-log', null, { method: 'POST', body: d, retries: 0 });
@@ -4933,20 +4937,29 @@ async function geoGuard(action, branch, opts){
       if(v==='retry') continue;
       return {ok:false, loc};
     }
-    const limit = Math.min(base + (pos.acc||0), GEO_MAX_LIMIT);
     let target=null;
     if(branch){
-      target = geo.branches.find(b=>_geoNorm(b.branch_name)===_geoNorm(branch)) || {branch_name:branch, lat:null, lng:null};
+      target = geo.branches.find(b=>_geoNorm(b.branch_name)===_geoNorm(branch)) || null;
+      if(!target){
+        // (3/12) الفرع مش في قايمة مواقع المنسق ← كان بيتعامل كإنه "مالوش موقع": الزيارة بتتفتح من غير فحص
+        // وموقع المنسق بيتبعت للإدارة كطلب تصحيح (كارفور سيتي سنتر اسكندرية اتنقل 1 كم بطلب زي ده). دلوقتي نجيب موقعه من السيرفر.
+        try{ const r = await mtApi.data.geoBranch(branch); if(r && r.branch_name){ target = r; geo.branches.push(r); } }catch(e){ console.warn('geo branch', e); }
+        if(!target) target = {branch_name:branch, lat:null, lng:null, _unknown:true};
+      }
     }else{
       let best=null;
       geo.branches.forEach(b=>{ const la=parseFloat(b.lat), lo=parseFloat(b.lng); if(!isFinite(la)||!isFinite(lo)) return;
         const d=_geoDist(pos.lat,pos.lng,la,lo); if(!best||d<best.d) best={b,d}; });
       target = best ? best.b : null;
     }
+    // (3/12) حد الفرع: لو الفرع ليه نطاق خاص (radius_m من branches.geo_radius_m) يتاخد بدل النطاق العام
+    const tBase = (target && Number(target.radius_m) > 0) ? Number(target.radius_m) : base;
+    const cap = Math.max(GEO_MAX_LIMIT, tBase);
+    const limit = Math.min(tBase + (pos.acc||0), cap);
     const tla=target?parseFloat(target.lat):NaN, tlo=target?parseFloat(target.lng):NaN;
     if(!target || !isFinite(tla) || !isFinite(tlo)){
       _geoLog({action, branch_name:target?target.branch_name:null, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, limit_m:limit, result:'no_branch_loc', mode});
-      if(target && target.branch_name && !logOnly){
+      if(target && target.branch_name && !target._unknown && !logOnly){
         try{ mtApi.data.branchLocRequest({branch:target.branch_name, by:cu.name, lat:pos.lat, lng:pos.lng, acc:pos.acc}).catch(()=>{}); }catch(e){}
         showToastPWA('📍 الفرع ده مالوش موقع متسجل — اتبعت موقعك للإدارة تعتمده');
       }
@@ -4954,7 +4967,7 @@ async function geoGuard(action, branch, opts){
     }
     let dist = Math.round(_geoDist(pos.lat,pos.lng,tla,tlo));
     // (1/12) لو بره بفرق بسيط ← قراءة تانية بعد ثانيتين وناخد الأقرب (الـ GPS بيتهز جوه المباني)
-    if(dist > Math.min(base + (pos.acc||0), GEO_MAX_LIMIT) && dist <= GEO_MAX_LIMIT + 400){
+    if(dist > limit && dist <= cap + 400){
       await new Promise(r=>setTimeout(r,2000));
       const p2 = await _geoGetPos();
       if(p2){
@@ -4962,7 +4975,7 @@ async function geoGuard(action, branch, opts){
         if(d2 < dist){ dist = d2; pos.lat=p2.lat; pos.lng=p2.lng; pos.acc=p2.acc; }
       }
     }
-    const limit2 = Math.min(base + (pos.acc||0), GEO_MAX_LIMIT);
+    const limit2 = Math.min(tBase + (pos.acc||0), cap);
     const inside = dist <= Math.max(limit, limit2);
     _geoLog({action, branch_name:target.branch_name, lat:pos.lat, lng:pos.lng, acc_m:pos.acc, dist_m:dist, limit_m:limit,
              result:inside?'inside':'outside', mode, blocked:(!inside && mode==='lock' && !logOnly)});
