@@ -5475,6 +5475,7 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
                 </table>
               </div>
             </div>
+            <div id="pdb-client-items" style="margin-top:12px"></div>
             <!-- ══ نهاية قسم قاعدة الأصناف الكاملة (شاملة الآن التسعير في نفس الجدول) ══ -->
           </div>
 
@@ -15782,6 +15783,43 @@ function filterProdDB(fea, el){
   renderProdDB();
 }
 
+// ══ (3/12، أحمد) أصناف لعملاء محددين بس (قايمة استثنائية) — مش في قايمة الأصناف العامة (PDB) فماكانتش بتظهر هنا خالص،
+// وكمان البحث باسم جريد (المدموج) ماكانش بيلاقي الصنف. القسم ده عرض بس + زرار يفتح "ملف الصنف".
+let _pdbCI={rows:null,alias:null,loading:false};
+async function pdbClientItemsLoad(){
+  if(_pdbCI.loading) return; _pdbCI.loading=true;
+  try{ const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+    const [pm,al]=await Promise.all([
+      fetch(`${SUPABASE_URL}/rest/v1/products_master?select=name,price,tax_pct,barcode,clients,audience&active=eq.true&limit=5000`,{headers:H,cache:'no-store'}).then(r=>r.ok?r.json():[]),
+      fetch(`${SUPABASE_URL}/rest/v1/item_name_aliases?select=alias_name,canonical_name&limit=10000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[])]);
+    _pdbCI.rows=(pm||[]); _pdbCI.alias={}; (al||[]).forEach(a=>{ if(a&&a.canonical_name) (_pdbCI.alias[a.canonical_name] ||= []).push(a.alias_name); });
+  }catch(e){ _pdbCI.rows=[]; _pdbCI.alias={}; }
+  _pdbCI.loading=false; try{ renderProdDB(); }catch(e){}
+}
+function pdbClientItemsRender(search){
+  const box=document.getElementById('pdb-client-items'); if(!box) return;
+  if(!_pdbCI.rows){ pdbClientItemsLoad(); return; }
+  const esc=x=>String(x==null?'':x).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const N=x=>String(x||'').toLowerCase().replace(/[إأآ]/g,'ا').replace(/ة/g,'ه').replace(/ى/g,'ي').replace(/\s+/g,' ').trim();
+  const q=N(search);
+  const inPdb=new Set(); (function walk(o){ if(Array.isArray(o)) o.forEach(x=>{ const n=typeof x==='object'?x&&x.name:x; if(n) inPdb.add(String(n)); }); else if(o&&typeof o==='object') Object.values(o).forEach(walk); })(PDB||{});
+  // لو البحث باسم جريد مدموج مع صنف في القايمة العامة ← نقول هو فين
+  const aliasHit=q?Object.entries(_pdbCI.alias||{}).filter(([cn,al])=>al.some(a=>N(a).includes(q))).map(([cn])=>cn):[];
+  const L=_pdbCI.rows.filter(r=>!inPdb.has(r.name)).filter(r=>!q || N(r.name).includes(q) || (_pdbCI.alias[r.name]||[]).some(a=>N(a).includes(q)));
+  let h='';
+  const aliasGen=aliasHit.filter(cn=>inPdb.has(cn));
+  if(aliasGen.length) h+=`<div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:8px;padding:8px 12px;font-size:12px;color:#1D4ED8;margin-bottom:8px">🔗 الاسم ده من فواتير جريد ومدموج مع: ${aliasGen.map(x=>'<b>'+esc(x)+'</b>').join('، ')} — ابحث بالاسم ده.</div>`;
+  if(L.length) h+=`<div style="background:#FFFBF2;border:1.5px solid #E8D4A8;border-radius:10px;padding:10px 12px">
+    <div style="font-weight:800;color:#731E2E;margin-bottom:4px">⭐ أصناف لعملاء محددين بس <span style="color:#8B6F47;font-weight:600">(${L.length})</span></div>
+    <div style="font-size:11.5px;color:#8B6F47;margin-bottom:8px">مش في قايمة الأصناف العامة عشان مش لكل العملاء — بتظهر للعملاء اللي في قايمتها بس. للتعديل افتح "ملف الصنف".</div>
+    <div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12.5px;background:#fff"><tr style="background:#F3EBDD"><th style="padding:6px;text-align:right">الصنف</th><th>الباركود</th><th>السعر</th><th>ضريبة</th><th style="text-align:right">العملاء</th><th></th></tr>
+    ${L.slice(0,200).map(r=>{ const al=(_pdbCI.alias[r.name]||[]); return `<tr style="border-bottom:1px solid #EFE6D6"><td style="padding:6px;font-weight:700">${esc(r.name)}${al.length?`<div style="font-size:11px;color:#1565C0;font-weight:500">🔗 في جريد: ${al.map(esc).join('، ')}</div>`:''}</td>
+      <td style="text-align:center;direction:ltr">${esc(r.barcode||'—')}</td><td style="text-align:center">${r.price!=null?esc(r.price):'—'}</td><td style="text-align:center">${r.tax_pct!=null?esc(r.tax_pct)+'%':'—'}</td>
+      <td style="font-size:11.5px">${esc((r.clients||[]).join('، ')||'—')}</td>
+      <td style="text-align:center"><button type="button" class="btn btn-ghost btn-sm" data-n="${esc(r.name)}" onclick="pdbOpenFile(this.dataset.n)">📋 ملف الصنف</button></td></tr>`; }).join('')}</table></div></div>`;
+  box.innerHTML=h;
+}
+async function pdbOpenFile(name){ try{ await openAddProductModal(); const f=document.getElementById('np-find'); if(f) f.value=name; await npOpenExisting(name); }catch(e){ showToast('❌ '+(e&&e.message||e)); } }
 function renderProdDB(){
   const tbody  = document.getElementById('pdb-tbody');
   if(!tbody) return;
@@ -15807,6 +15845,7 @@ function renderProdDB(){
   });
   const countEl = document.getElementById('pdb-count');
   if(countEl) countEl.textContent = `${rows.length} صنف`;
+  try{ pdbClientItemsRender(search); }catch(e){}
   if(!rows.length){
     tbody.innerHTML=`<tr><td colspan="12" style="text-align:center;padding:2rem;color:#aaa">${Object.keys(PDB||{}).length?'لا توجد نتائج':'لم يتم رفع قاعدة الأصناف بعد — استخدم زرار رفع شيت Excel'}</td></tr>`;
     return;
@@ -16358,6 +16397,7 @@ async function addProductToPDB(){
     try{ localStorage.setItem('pdb_cache',JSON.stringify(PDB)); }catch(e){}
     await saveProductsToSupabase(PDB);
     try{ await fetch(`${SUPABASE_URL}/rest/v1/rpc/pm_refresh`,{method:'POST',headers:H,body:JSON.stringify({p_name:finalName})}); }catch(_){}
+    try{ _pdbCI.rows=null; }catch(_){}
     if(_sciBarcodeIdx) _sciBarcodeIdx[finalName]=code;
     try{ _splPrices=[]; await ensureSplPrices(); }catch(_){}
     try{ if(typeof _pmSpl!=='undefined') _pmSpl=null; if(typeof splSpecialInit==='function') await splSpecialInit(); }catch(_){}
@@ -19035,6 +19075,14 @@ async function nicCatalogNames(){
   let P=(typeof PDB!=='undefined'&&PDB&&Object.keys(PDB).length)?PDB:null;
   if(!P){ try{ const r=await fetch(`${SUPABASE_URL}/rest/v1/products_db?select=value&key=eq.pdb`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}); const j=r.ok?await r.json():[]; P=j[0]?(typeof j[0].value==='string'?JSON.parse(j[0].value):j[0].value):{}; }catch(e){ P={}; } }
   const out=new Set(); (function walk(o){ if(Array.isArray(o)) o.forEach(x=>{ const n=typeof x==='object'?x&&x.name:x; if(n) out.add(String(n)); }); else if(o&&typeof o==='object') Object.values(o).forEach(walk); })(P);
+  // (3/12، أحمد) الصنف اللي اتسجل لعملاء محددين بس (قايمة استثنائية — زي معمول التمر بالحبه الكامله لمحطات الوقود) مش بيبقى في PDB،
+  // فكان مش بيظهر في بحث الدمج. نضيف كل الأصناف المتسجلة في الجدول الموحد + الأسعار.
+  try{ const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+    const [pm,sp]=await Promise.all([
+      fetch(`${SUPABASE_URL}/rest/v1/products_master?select=name&active=eq.true&limit=5000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
+      fetch(`${SUPABASE_URL}/rest/v1/sales_prices?select=snf_name&deleted_at=is.null&limit=5000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[])]);
+    (pm||[]).forEach(x=>{ if(x&&x.name) out.add(String(x.name)); }); (sp||[]).forEach(x=>{ if(x&&x.snf_name) out.add(String(x.snf_name)); });
+  }catch(e){}
   return [...out];
 }
 function nicNorm(s){ return String(s||'').toLowerCase().replace(/[أإآ]/g,'ا').replace(/ى/g,'ي').replace(/ة/g,'ه').replace(/جرام|gram|جم|g\b/g,'جم').replace(/[^؀-ۿa-z0-9]+/g,' ').trim(); }
@@ -19069,6 +19117,7 @@ async function nicMergeDo(canon){
     const j=r.ok?await r.json():null; if(!j||!j.ok) throw new Error((j&&j.msg)||('HTTP '+r.status)); }
   catch(e){ alert('⚠️ الدمج ماتمش — جرّب تاني\n'+(e&&e.message||'')); return; }
   document.getElementById('nic-merge-modal').style.display='none';
+  try{ _pdbCI.rows=null; }catch(e){}
   try{ if(typeof _sciItemAliasMap!=='undefined') _sciItemAliasMap=null; }catch(e){}
   showToast('✅ اتدمج: '+it+' ← '+canon); nicLoad();
 }
