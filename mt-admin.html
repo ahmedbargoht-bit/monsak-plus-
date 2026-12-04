@@ -71136,6 +71136,11 @@ const COMM_ROLES_DEF={
   alex:{sales:{'مشرف مبيعات':[7000,1500,1500],'مشرف توريدات':[5000,500,500],'مشرف تسليمات':[4000,500,500],'مندوب بيع':[4500,1000,500],'مندوب تسليم':[3500,1000,500],'سائق':[4000,0,0]},
         coord:{'مدير تنسيق':[7000,1500,1500],'مشرف تنسيق':[3000,1000,1000],'تيم ليدر تنسيق':[2100,700,700],'منسق ثابت':[1500,500,500],'منسق متحرك':[1000,250,250]}}};
 const COMM_ADMIN='إداري (من غير عمولة)';
+const COMM_AS_REP={'عبد العظيم محمد':{job:'مندوب بيع'}};
+// 4/12 (أحمد): رأس كل قسم = اسم المجموعة مش اسم المشرف (ويتعدّل بالقلم ✏️ ويتحفظ مع الشهر)
+const COMM_GRP={giza:'مجموعة الجيزة',cairo:'مجموعة القاهرة',tajmuat:'مجموعة التجمعات',south:'مجموعة جنوب وشرق القاهرة',hyper:'هايبر ماركت وتوريدات',private_chains_giza:'الأسواق الخاصة',private_chains_cairo:'الأسواق الخاصة',alex:'سلاسل الإسكندرية',delta:'مجموعة الدلتا'};
+function commGrpLabel(g){ return COMM_GRP[g]||(g?('مجموعة '+g):'مجموعة'); }
+function commTitle(key,def){ const t=(COMM.data.titles||{})[key]; return t||def; } // مندوب رسميًا وإن كان level sup في users
 function commE(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function commN(v){ return (v==null||v==='')?'—':Math.round(+v).toLocaleString('en-US'); }
 function commP(v){ return v==null?'—':(v*100).toFixed(1)+'%'; }
@@ -71197,31 +71202,38 @@ function commBuild(){
   const tg={}; (S.targets||[]).forEach(t=>{ tg[t.name]=t; });
   const ach={}; (S.reps||[]).forEach(r=>{ ach[r.name]=r; });
   const su={}; (S.sales_users||[]).forEach(u=>{ su[u.name]=u; });
-  const isLead=n=>su[n]&&(su[n].level==='sup'||su[n].level==='manager');
+  // 4/12 (أحمد): عبد العظيم محمد رسميًا لسه مندوب — صافيه = "بيع اداري عبد العظيم محمد"، ومكان مشرف مجموعته فاضي لحين التعديل رسميًا
+  Object.keys(COMM_AS_REP).forEach(x=>{ const ad=ach['بيع اداري '+x]; if(ad){ ach[x]={...ad,name:x,app:0}; delete ach['بيع اداري '+x]; } });
+  const isLead=n=>!COMM_AS_REP[n]&&su[n]&&(su[n].level==='sup'||su[n].level==='manager');
   let names=[...new Set([...Object.keys(tg),...Object.keys(ach).filter(n=>+ach[n].achieved>0)])];
   names=names.filter(n=>{ const a=ach[n]; if(a&&!(+a.report>0)&&+a.app>0&&ach['بيع اداري '+n]){ alerts.push(`"${n}" (فواتير التطبيق ${commN(a.app)}) اتحسب مرة واحدة مع "بيع اداري ${n}"`); return false; } return true; });
-  const secs={};
+  const secs={}; M.cairo.mgrSelf=[]; M.alex.mgrSelf=[];
+  const isMgrN=n=>su[n]&&su[n].level==='manager';
   names.forEach(n=>{
     const t=tg[n], u=su[n]||{}, a=ach[n]||{};
-    const sup=isLead(n)?n:((t&&t.sup)||u.sup||'—'); const grp=(t&&t.grp)||u.grp||(su[sup]&&su[sup].grp)||'';
+    const sup=(isLead(n)||COMM_AS_REP[n])?n:((t&&t.sup)||u.sup||'—'); const grp=(t&&t.grp)||u.grp||(su[sup]&&su[sup].grp)||'';
     const region=grp==='alex'?'alex':'cairo';
     if(!t) alerts.push(`"${n}" له مبيعات ${commN(a.achieved)} ومش في جدول أهداف الشهر`);
-    const defJob=(/^بيع اداري/.test(n)||isLead(n))?COMM_ADMIN:(/private_chains|alex/.test(grp)?'مندوب بيع':'مندوب تسليم');
-    const r=commRow('S:'+n,{kind:'rep',name:n,defJob,defTarget:t?+t.target:null,net:+(a.achieved||0),src:'تقرير المناديب'});
-    const k=region+'|'+sup; (secs[k]=secs[k]||{region,sup,rows:[]}).rows.push(r);
+    const defJob=COMM_AS_REP[n]?COMM_AS_REP[n].job:(/^بيع اداري/.test(n)||isLead(n))?COMM_ADMIN:(/private_chains|alex/.test(grp)?'مندوب بيع':'مندوب تسليم');
+    const r=commRow('S:'+n,{kind:'rep',name:n,defJob,defTarget:t?+t.target:null,net:+(a.achieved||0),src:'تقرير المناديب',grp});
+    if(isMgrN(n)){ M[region].mgrSelf.push(commCalc(r,region,'sales')); return; } // بيع المدير نفسه في قسم المدير
+    // المناديب اللي تبع المدير مباشرة: قسم لكل مجموعة ومكان المشرف فاضي (زي الأسواق الخاصة)
+    const vac=isMgrN(sup); const k=vac?region+'|MGR:'+commGrpLabel(grp):region+'|'+sup;
+    (secs[k]=secs[k]||{region,sup,rows:[],vacant:vac,key:k}).rows.push(r);
   });
   Object.values(secs).forEach(sc=>{
-    const lead=su[sc.sup]; const isMgr=lead&&lead.level==='manager';
+    const isMgr=false; const vac=sc.vacant||!!COMM_AS_REP[sc.sup]||sc.sup==='—';
     sc.rows.forEach(r=>commCalc(r,sc.region,'sales'));
     sc.rows.sort((a,b)=>(a.job===COMM_ADMIN)-(b.job===COMM_ADMIN)||b.net-a.net);
     const sumT=sc.rows.reduce((s,r)=>s+(+r.target||0),0), sumN=sc.rows.reduce((s,r)=>s+r.net,0);
-    sc.head=isMgr?null:commCalc(commRow('SS:'+sc.sup,{kind:'sup',name:sc.sup==='—'?'':sc.sup,defJob:'مشرف مبيعات',defTarget:sumT,net:sumN,src:'مجموع المناديب'}),sc.region,'sales');
-    sc.title=isMgr?`تبع ${sc.sup} مباشرة`:`مجموعة ${sc.sup}`; sc.sumT=sumT; sc.sumN=sumN; sc.kind='sales';
+    sc.head=commCalc(commRow('SS:'+(sc.vacant?sc.key:sc.sup),{kind:'sup',name:vac?'':sc.sup,defJob:'مشرف مبيعات',defTarget:sumT,net:sumN,src:'مجموع المناديب'}),sc.region,'sales');
+    const lg=su[sc.sup]&&su[sc.sup].grp; const def=sc.vacant?commGrpLabel(sc.rows[0]&&sc.rows[0].grp):(lg&&!COMM_AS_REP[sc.sup]?commGrpLabel(lg):[...new Set(sc.rows.map(r=>commGrpLabel(r.grp)))].join(' + '));
+    sc.tkey='S|'+sc.key; sc.title=commTitle(sc.tkey,def); sc.sumT=sumT; sc.sumN=sumN; sc.kind='sales';
     M[sc.region].sales.push(sc);
   });
   ['cairo','alex'].forEach(rg=>M[rg].sales.sort((a,b)=>b.sumN-a.sumN));
   const mgr=(S.sales_users||[]).find(u=>u.level==='manager');
-  if(mgr){ const all=M.cairo.sales; const T=all.reduce((s,x)=>s+x.sumT,0), N=all.reduce((s,x)=>s+x.sumN,0);
+  if(mgr){ const all=M.cairo.sales, ms=M.cairo.mgrSelf; const T=all.reduce((s,x)=>s+x.sumT,0)+ms.reduce((s,r)=>s+(+r.target||0),0), N=all.reduce((s,x)=>s+x.sumN,0)+ms.reduce((s,r)=>s+r.net,0);
     M.cairo.mgr=commCalc(commRow('SM:'+mgr.name,{kind:'mgr',name:mgr.name,defJob:'مدير بيع سلاسل',defTarget:T,net:N,src:'مجموع القاهرة'}),'cairo','sales'); }
   // التنسيق
   const cs=(S.coord_sups||[]).filter(x=>x.level==='sup'), dms=(S.coord_sups||[]).filter(x=>x.level==='dm');
@@ -71241,7 +71253,8 @@ function commBuild(){
     const sumT=sc.rows.reduce((s,r)=>s+(+r.target||0),0), sumN=sc.rows.reduce((s,r)=>s+r.net,0);
     sc.fixed=sc.sup==='__FIXED';
     sc.head=(sc.sup&&!sc.fixed)?commCalc(commRow('CS:'+sc.sup,{kind:'csup',name:sc.sup,label:[...sc.grps].join('، '),defJob:'مشرف تنسيق',defTarget:sumT,net:sumN,src:'مجموع الخطوط'}),sc.region,'coord'):null;
-    sc.title=sc.fixed?'المنسقين الثابت (من غير مشرف)':(sc.sup?`منسقين ${sc.sup}`:'منسقين من غير مشرف تنسيق'); sc.sumT=sumT; sc.sumN=sumN; sc.kind='coord';
+    const sp=cs.find(x=>x.name===sc.sup); sc.tkey='C|'+sc.region+'|'+sc.sup;
+    sc.title=sc.fixed?'المنسقين الثابت (من غير مشرف)':commTitle(sc.tkey,sp?gl(sp).map(commGrpLabel).join(' + '):'منسقين من غير مشرف تنسيق'); sc.sumT=sumT; sc.sumN=sumN; sc.kind='coord';
     M[sc.region].coord.push(sc);
   });
   ['cairo','alex'].forEach(rg=>M[rg].coord.sort((a,b)=>(a.fixed-b.fixed)||b.sumN-a.sumN));
@@ -71258,7 +71271,7 @@ function commBuild(){
   // مجاميع
   const tot={sales:0,coord:0,drivers:drivers.reduce((s,d)=>s+d.total,0)};
   ['cairo','alex'].forEach(rg=>{ const R=M[rg];
-    R.sales.forEach(sc=>{ tot.sales+=(sc.head?sc.head.total:0)+sc.rows.reduce((s,r)=>s+r.total,0); }); if(R.mgr) tot.sales+=R.mgr.total;
+    R.sales.forEach(sc=>{ tot.sales+=(sc.head?sc.head.total:0)+sc.rows.reduce((s,r)=>s+r.total,0); }); if(R.mgr) tot.sales+=R.mgr.total; (R.mgrSelf||[]).forEach(r=>{ tot.sales+=r.total; });
     R.coord.forEach(sc=>{ tot.coord+=(sc.head?sc.head.total:0)+sc.rows.reduce((s,r)=>s+r.total,0); }); R.cmgr.forEach(x=>{ tot.coord+=x.total; });
     R.sumT=R.sales.reduce((s,x)=>s+x.sumT,0); R.sumN=R.sales.reduce((s,x)=>s+x.sumN,0);
   });
@@ -71309,7 +71322,7 @@ function commTog(r,f){ const v=r[f]!=='n'; const L=commLocked();
   return `<button type="button" ${L?'disabled':''} onclick="commSet('${commE(r.key)}','${f}','${v?'n':'y'}')" style="${r.status?'opacity:.4;':''}font-family:inherit;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;border:none;cursor:${L?'default':'pointer'};background:${v?'#E7F3E8':'#FBE7E5'};color:${v?'#1F5F2A':'#8A1F17'}">${v?'يستحق':'لا يستحق'}</button>`; }
 function commRowHTML(r,region,kind,lead){
   const L=commLocked(); const bad=r.status&&r.status!=='';
-  const tgt=r.autoT?`<div style="font-weight:900;font-size:13.5px">${commN(r.target)}</div><div style="font-size:10px;color:#8B7B60">بيتجمع لوحده</div>`:`<input type="text" inputmode="numeric" ${L?'disabled':''} value=""${r.target!=null&&r.target!==''?Math.round(r.target).toLocaleString('en-US'):''}" placeholder="الهدف" onchange="commSet('${commE(r.key)}','t',this.value)" style="width:110px;font-family:inherit;font-size:13px;font-weight:700;padding:5px 8px;border:1.5px solid #D9C9A8;border-radius:8px;background:#FFFDF8;text-align:center">`;
+  const tgt=r.autoT?`<div style="font-weight:900;font-size:13.5px">${commN(r.target)}</div><div style="font-size:10px;color:#8B7B60">بيتجمع لوحده</div>`:`<input type="text" inputmode="numeric" ${L?'disabled':''} value="${r.target!=null&&r.target!==''?Math.round(r.target).toLocaleString('en-US'):''}" placeholder="الهدف" onchange="commSet('${commE(r.key)}','t',this.value)" style="width:110px;font-family:inherit;font-size:13px;font-weight:700;padding:5px 8px;border:1.5px solid #D9C9A8;border-radius:8px;background:#FFFDF8;text-align:center">`;
   const pc=r.pct==null?'—':`<b style="color:${r.pct>=0.79?'#1F5F2A':'#8A1F17'}">${commP(r.pct)}</b>`;
   const tc=r.status?`<span style="color:${r.status==='إداري'?'#7A6A4F':'#8A1F17'};font-weight:700;font-size:12px">${commE(r.status)}</span>`:commN(r.tgtC);
   return `<tr style="background:${lead?'#F6EEDF':'#fff'}${lead?';font-weight:800':''}">
@@ -71332,7 +71345,7 @@ function commTable(rows,region,kind,leadKeys){
 function commSecHTML(sc,region){
   const rows=[...(sc.head?[sc.head]:[]),...sc.rows]; const tot=rows.reduce((s,r)=>s+r.total,0);
   return `<section style="background:#FFFCF6;border:1px solid #E6DAC3;border-radius:14px;padding:14px;margin-bottom:12px">
-    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:10px"><h3 style="margin:0;font-size:16px;color:#731E2E">${commE(sc.title)}</h3>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-bottom:10px"><h3 style="margin:0;font-size:16px;color:#731E2E">${commE(sc.title)}${sc.tkey&&!commLocked()?` <button type="button" onclick="commTitleEdit('${commE(sc.tkey)}','${commE(sc.title)}')" title="غيّر اسم المجموعة" style="border:none;background:none;cursor:pointer;font-size:13px;color:#8B7B60">✏️</button>`:''}</h3>
     <div style="font-size:13px;color:#5C4A2A">الهدف ${commN(sc.sumT)} · الصافي ${commN(sc.sumN)} · <b>عمولة القسم ${commN(tot)}</b></div></div>
     ${commTable(rows,region,sc.kind,sc.head?[sc.head.key]:[])}</section>`;
 }
@@ -71340,7 +71353,7 @@ function commRegionHTML(rg,md){
   const R=md.M[rg]; let h='';
   const al=md.alerts; if(al.length) h+=`<div style="background:#FFF6E5;border:1px solid #EBC98A;border-radius:12px;padding:10px 14px;font-size:12.5px;color:#5C3D00;line-height:1.9;margin-bottom:12px"><b>تنبيهات الشهر:</b><br>${al.slice(0,14).map(commE).join('<br>')}${al.length>14?`<br>و${al.length-14} كمان`:''}</div>`;
   h+=`<h2 style="font-size:18px;color:#2C1F0A;margin:6px 0 10px">المبيعات — ${COMM_REG[rg]}</h2>`;
-  if(R.mgr){ h+=commSecHTML({title:'المدير',kind:'sales',head:R.mgr,rows:[],sumT:R.mgr.target,sumN:R.mgr.net},rg);
+  if(R.mgr){ h+=commSecHTML({title:'المدير',kind:'sales',head:R.mgr,rows:R.mgrSelf||[],sumT:R.mgr.target,sumN:R.mgr.net},rg);
     // الهدف الإجمالي (يدوي) والفرق عن مجموع المشرفين — للعرض بس
     const tt=(COMM.data.totalT||{})[rg]; const d=tt>0?(R.mgr.target||0)-tt:null; const L=commLocked();
     const dTxt=d==null?'<span style="color:#8B7B60">اكتب الهدف الإجمالي عشان تشوف الفرق</span>':(Math.round(d)===0?'<b style="color:#1F5F2A">✅ مجموع المشرفين = الهدف الإجمالي</b>':`<b style="color:${d<0?'#8A1F17':'#1F5F2A'}">${d<0?'ناقص':'زيادة'} ${commN(Math.abs(d))}</b> <span style="color:#7A6A4F">(مجموع المشرفين ${commN(R.mgr.target)})</span>`);
@@ -71387,6 +71400,7 @@ function commRolesHTML(){
 function commSet(key,f,v){ if(commLocked()) return; const p=COMM.data.p[key]=COMM.data.p[key]||{};
   if(f==='t'){ const n=commNum(v); if(n==null) delete p.t; else p.t=n; } else p[f]=v; commDirty(); }
 function commRoleSet(rg,k,j,i,v){ if(commLocked()) return; const n=commNum(v); if(n==null) return; COMM.data.roles[rg][k][j][i]=n; commDirty(); }
+function commTitleEdit(k,cur){ if(commLocked()) return; const v=prompt('اسم المجموعة',cur); if(v==null) return; COMM.data.titles=COMM.data.titles||{}; if(v.trim()) COMM.data.titles[k]=v.trim(); else delete COMM.data.titles[k]; commDirty(); }
 function commTotalSet(rg,v){ if(commLocked()) return; const n=commNum(v); COMM.data.totalT=COMM.data.totalT||{}; if(n==null) delete COMM.data.totalT[rg]; else COMM.data.totalT[rg]=n; commDirty(); }
 function commDrvBonusSet(rg,v){ if(commLocked()) return; const n=commNum(v); if(n==null) return; COMM.data.roles[rg].drvBonus=n; commDirty(); }
 function commDrvAdd(){ COMM.data.drivers.push({id:'d'+Date.now(),name:'',region:COMM.tab==='alex'?'alex':'cairo',rep:'',md:'n'}); commDirty(); }
@@ -71410,7 +71424,7 @@ async function commApprove(){
 function commExportModel(){
   const md=COMM.model||commBuild(); const out=[];
   ['cairo','alex'].forEach(rg=>{ const R=md.M[rg]; const secs=[];
-    if(R.mgr) secs.push({title:'المدير',kind:'sales',rows:[R.mgr],lead:[R.mgr.key]});
+    if(R.mgr) secs.push({title:'المدير',kind:'sales',rows:[R.mgr,...(R.mgrSelf||[])],lead:[R.mgr.key]});
     R.sales.forEach(sc=>secs.push({title:sc.title,kind:'sales',rows:[...(sc.head?[sc.head]:[]),...sc.rows],lead:sc.head?[sc.head.key]:[]}));
     R.cmgr.forEach(x=>secs.push({title:'مدير التنسيق',kind:'coord',rows:[x],lead:[x.key]}));
     R.coord.forEach(sc=>secs.push({title:sc.title,kind:'coord',rows:[...(sc.head?[sc.head]:[]),...sc.rows],lead:sc.head?[sc.head.key]:[]}));
@@ -71526,7 +71540,7 @@ async function commExcel(){
       put('T'+r,Math.round(d.total),st.r,`N(R${r})*IFERROR(VLOOKUP("سائق",${SR},2,FALSE),0)+N(S${r})`);
     };
     // ── أقسام المبيعات ──
-    const salesSecs=[]; if(R.mgr) salesSecs.push({title:'المدير',head:R.mgr,rows:[]}); R.sales.forEach(sc=>salesSecs.push({title:sc.title,head:sc.head,rows:sc.rows}));
+    const salesSecs=[]; if(R.mgr) salesSecs.push({title:'المدير',head:R.mgr,rows:R.mgrSelf||[]}); R.sales.forEach(sc=>salesSecs.push({title:sc.title,head:sc.head,rows:sc.rows}));
     const pending=[]; const repRanges=[]; let mgrRow=null;
     salesSecs.forEach((sc,si)=>{
       secHead(sc.title,'sales',true); const first=row; let hr=null;
