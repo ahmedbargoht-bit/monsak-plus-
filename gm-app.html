@@ -71203,23 +71203,46 @@ function commCalc(row,region,kind){
   else if(!(row.target>0)){ row.status='اكتب الهدف'; }
   else if(row.pct<0.79){ row.status='لم يحقق'; }
   else { row.tgtC=Math.min(row.pct,1.5)*role[0]; row.k1C=row.k1!=='n'?role[1]:0; row.k2C=row.k2!=='n'?role[2]:0; }
+  // 4/12 (أحمد): التنسيق — فلوس جودة الخدمة والحضور مالهاش علاقة بتحقيق التارجت، وممكن تبقى نسبة (من التقييمات/الغياب)
+  if(kind==='coord'&&named&&role){ const p1=row.k1P!=null?row.k1P:(row.k1!=='n'?1:0), p2=row.k2P!=null?row.k2P:(row.k2!=='n'?1:0);
+    row.k1C=role[1]*p1; row.k2C=role[2]*p2; }
   row.total=row.tgtC+row.k1C+row.k2C; row.named=named;
   return row;
 }
 function commMan(key){ return COMM.data.p[key]||{}; }
 function commRow(key,o){ const m=commMan(key); const r={key,...o};
   r.autoT=(o.kind==='sup'||o.kind==='mgr'); // 4/12 (أحمد): هدف المشرف = مناديبه + البيع الإداري، هدف المدير = مشرفينه — بيتجمعوا لوحدهم
-  r.target=(!r.autoT&&m.t!=null)?m.t:o.defTarget; r.job=m.j||o.defJob; r.k1=m.k1||'y'; r.k2=m.k2||'y'; r.k1Manual=m.k1!=null; commEvalK1(r); return r; }
+  r.target=(!r.autoT&&m.t!=null)?m.t:o.defTarget; r.job=m.j||o.defJob; r.k1=m.k1||'y'; r.k2=m.k2||'y'; r.k1Manual=m.k1!=null; r.k2Manual=m.k2!=null; commEvalK1(r); return r; }
 // 4/12 (أحمد): "تفعيل تقييمات النظام" — كي بي آي جودة الخدمة للتنسيق من التقييمات (المنسق: متوسط تقييمه الأسبوعي من مشرفه،
 // المشرف/مدير التنسيق: نتيجة شاشة "تقييم مشرفي التنسيق" لنفس الشهر). اللي اتعلّم بإيده قراره هو اللي بيمشي.
-function commEvalCfg(){ const e=COMM.data.evalCfg||{}; return {on:!!e.on, coordMin:e.coordMin!=null?+e.coordMin:3.5, supMin:e.supMin!=null?+e.supMin:65}; }
+function commEvalCfg(){ const e=COMM.data.evalCfg||{}; const n=(k,d)=>e[k]!=null?+e[k]:d;
+  return {on:!!e.on, t1:n('t1',4.5), p1:n('p1',100), t2:n('t2',4), p2:n('p2',80), t3:n('t3',3.5), p3:n('p3',60), minN:n('minN',2), attDay:n('attDay',25), attWarn:n('attWarn',10), supEx:n('supEx',100), supGood:n('supGood',65), supNeed:n('supNeed',0)}; }
+function commQualPct(avg,cfg){ return avg>=cfg.t1?cfg.p1:avg>=cfg.t2?cfg.p2:avg>=cfg.t3?cfg.p3:0; }
+function commLvlPct(lvl,cfg){ return lvl==='excellent'?cfg.supEx:lvl==='good'?cfg.supGood:lvl==='needsWork'?cfg.supNeed:null; }
+const COMM_LVL={excellent:'ممتاز',good:'جيد',needsWork:'يحتاج متابعة'};
+// 4/12 (أحمد، "نفذ"): المنسق — جودة الخدمة بشرايح من متوسط تقييمه الأسبوعي (لازم تقييمين على الأقل، ومن غير تقييم كافي ياخدها كاملة + علامة)،
+// والحضور: كل يوم غياب حقيقي (بدون إذن / غياب / مش متصنّف) = 25% خصم من مبلغ الحضور لحد صفر — الإجازات المتصنّفة مش بتتخصم.
+// المشرف/المدير: جودة الخدمة من التقدير العام في شاشة تقييم المشرفين، والحضور من معيار "متابعة الحضور والغياب" فيها.
 function commEvalK1(r){
-  r.evalTxt=''; const cfg=commEvalCfg(); if(!cfg.on||!['coord','csup','cmgr'].includes(r.kind)||!r.name) return;
-  const S=commSrc()||{}; let auto=null;
-  if(r.kind==='coord'){ const x=(S.coord_ratings||{})[r.name]; if(x&&x.n){ auto=+x.avg>=cfg.coordMin?'y':'n'; r.evalTxt=`تقييمه ${(+x.avg).toFixed(2)} من 5 (${x.n} أسبوع)`; } else r.evalTxt='مالوش تقييم الشهر ده'; }
-  else { const E=commEvalData(); const x=E&&(E[r.kind==='cmgr'?'mgrs':'sups']||{})[r.name];
-    if(E==null) r.evalTxt='جاري حساب تقييم المشرفين...'; else if(x&&x.pct!=null){ auto=x.pct>=cfg.supMin?'y':'n'; r.evalTxt=`تقييمه ${Math.round(x.pct)}% — ${({excellent:'ممتاز',good:'جيد',needsWork:'يحتاج متابعة'})[x.overall]||''}`; } else r.evalTxt='مالوش تقييم في شاشة المشرفين'; }
-  r.evalNone=auto==null; if(auto!=null&&!r.k1Manual) r.k1=auto; if(r.k1Manual) r.evalTxt+=' · بإيدك';
+  r.evalTxt=''; r.attTxt=''; r.k1P=null; r.k2P=null; r.evalNone=false; r.attWarn=false;
+  const cfg=commEvalCfg(); if(!cfg.on||!['coord','csup','cmgr'].includes(r.kind)||!r.name) return;
+  const S=commSrc()||{};
+  if(r.kind==='coord'){
+    const x=(S.coord_ratings||{})[r.name];
+    if(x&&x.n>=cfg.minN){ const p=commQualPct(+x.avg,cfg); r.k1P=p/100; r.evalTxt=`تقييمه ${(+x.avg).toFixed(2)} من 5 (${x.n} أسبوع) ← ${p}%`; }
+    else { r.k1P=1; r.evalNone=true; r.evalTxt=x&&x.n?`تقييم أسبوع واحد بس (${(+x.avg).toFixed(1)}) ← كاملة`:'مالوش تقييم ← كاملة (المشرف ماقيّمش)'; }
+    const ov=((COMM.data.attOv||{})[r.name]); const a=(S.coord_att||{})[r.name];
+    if(a||ov!=null){ const un=ov!=null?+ov:+a.unexcused; const p=Math.max(0,100-cfg.attDay*un); r.k2P=p/100; r.attUn=un;
+      r.attTxt=`غياب حقيقي ${un} يوم${a&&a.excused?` · إجازات ${a.excused}`:''}${ov!=null?' (متعدّل بإيدك)':''} ← ${p}%`; r.attWarn=a&&(+a.work-+a.present)>cfg.attWarn; }
+    else r.attTxt='مالوش بيانات حضور';
+  } else {
+    const E=commEvalData(); const x=E&&(E[r.kind==='cmgr'?'mgrs':'sups']||{})[r.name];
+    if(E==null){ r.evalTxt='جاري حساب تقييم المشرفين...'; }
+    else if(x&&x.overall){ const p=commLvlPct(x.overall,cfg); r.k1P=p/100; r.evalTxt=`تقييمه ${Math.round(x.pct||0)}% — ${COMM_LVL[x.overall]||''} ← ${p}%`;
+      const pa=commLvlPct(x.att,cfg); if(pa!=null){ r.k2P=pa/100; r.attTxt=`متابعة الحضور والغياب: ${COMM_LVL[x.att]} ← ${pa}%`; } else r.attTxt='معيار الحضور مش موجود'; }
+    else { r.evalNone=true; r.evalTxt='مالوش تقييم في شاشة المشرفين'; }
+  }
+  if(r.k1Manual){ r.k1P=null; r.evalTxt+=' · بإيدك'; } if(r.k2Manual){ r.k2P=null; if(r.attTxt) r.attTxt+=' · بإيدك'; }
 }
 function commEvalData(){ const snap=commLocked()&&COMM.data.snap&&COMM.data.snap.eval; if(snap) return snap; return (COMM.evalCache||{})[COMM.month]||null; }
 async function commEvalLoad(force){
@@ -71229,8 +71252,9 @@ async function commEvalLoad(force){
   const oSel=(typeof _sevSelectedWho!=='undefined')?_sevSelectedWho.slice():[]; const oRes=(typeof _sevResults!=='undefined')?_sevResults:[];
   const out={sups:{},mgrs:{}};
   try{ if(wf) wf.value='custom_month'; if(cm) cm.value=m; _sevSelectedWho=[];
-    await renderSupervisorEval(); (_sevResults||[]).forEach(x=>{ out.sups[x.name]={pct:x.pct,overall:x.overall}; });
-    await renderManagerEval(); (_sevResults||[]).forEach(x=>{ out.mgrs[x.name]={pct:x.pct,overall:x.overall}; });
+    await renderSupervisorEval(); const attLvl=x=>((x.crits||[]).find(c=>/متابعة الحضور والغياب/.test(c.title||''))||{}).level||null;
+    (_sevResults||[]).forEach(x=>{ out.sups[x.name]={pct:x.pct,overall:x.overall,att:attLvl(x)}; });
+    await renderManagerEval(); (_sevResults||[]).forEach(x=>{ out.mgrs[x.name]={pct:x.pct,overall:x.overall,att:attLvl(x)}; });
   }catch(e){ out.err=e.message; console.error('[commEvalLoad]',e); }
   finally{ if(wf) wf.value=ow; if(cm) cm.value=oc; _sevSelectedWho=oSel; _sevResults=oRes; }
   COMM.evalCache[m]=out; return out;
@@ -71238,7 +71262,24 @@ async function commEvalLoad(force){
 function commEvalSet(f,v){ if(commLocked()) return; const e=COMM.data.evalCfg=COMM.data.evalCfg||{};
   if(f==='on'){ e.on=!e.on; if(e.on&&!commEvalData()){ commDirty(); commEvalLoad().then(()=>commRender()); return; } }
   else { const n=commNum(v); if(n==null) delete e[f]; else e[f]=n; } commDirty(); }
-function commK1Clear(key){ if(commLocked()) return; const p=COMM.data.p[key]; if(p) delete p.k1; commDirty(); }
+function commK1Clear(key,f){ if(commLocked()) return; const p=COMM.data.p[key]; if(p) delete p[f||'k1']; commDirty(); }
+function commAttOv(name,v){ if(commLocked()) return; COMM.data.attOv=COMM.data.attOv||{}; const n=commNum(v); if(n==null) delete COMM.data.attOv[name]; else COMM.data.attOv[name]=Math.max(0,n); commDirty(); }
+function commAttShow(){ COMM.attShow=!COMM.attShow; commRender(); }
+function commAttTable(rg,md){
+  const S=commSrc()||{}, A=S.coord_att||{}, cfg=commEvalCfg(), L=commLocked();
+  const rows=md.M[rg].coord.flatMap(sc=>sc.rows).filter(r=>r.named).sort((a,b)=>(b.attUn||0)-(a.attUn||0));
+  const TD='padding:6px 8px;border-bottom:1px solid #EFE6D6;text-align:center;white-space:nowrap';
+  return `<section style="background:#FFFCF6;border:1px solid #E6DAC3;border-radius:14px;padding:14px;margin-bottom:12px">
+    <h3 style="margin:0 0 6px;font-size:16px;color:#1B4F72">مراجعة الحضور قبل الاعتماد — ${COMM_REG[rg]}</h3>
+    <div style="font-size:12px;color:#7A6A4F;margin-bottom:8px">نفس حساب تاب الحضور والانصراف: أيام الشهر لحد النهارده − يوم الراحة − الإجازات الرسمية = أيام العمل. الغياب الحقيقي (بدون إذن / غياب / مش متصنّف) بيتخصم ${cfg.attDay}% لليوم من مبلغ الحضور، والإجازات المتصنّفة لأ. تقدر تعدّل "الغياب الحقيقي" لأي حد (مثلاً لو يوم راحته مش متسجل).</div>
+    <div style="overflow-x:auto;border:1px solid #E6DAC3;border-radius:12px"><table style="width:100%;border-collapse:collapse;font-size:12.5px;background:#fff">
+    <thead><tr>${['المنسق','يوم الراحة','أيام العمل','حضر','إجازات متصنّفة','غياب حقيقي (للخصم)','نسبة مبلغ الحضور','المبلغ'].map((x,i)=>`<th style="padding:8px;background:#1B4F72;color:#fff;text-align:${i?'center':'right'}">${x}</th>`).join('')}</tr></thead><tbody>
+    ${rows.map(r=>{ const a=A[r.name]||{}; const ov=(COMM.data.attOv||{})[r.name]; const warn=(+a.work-+a.present)>cfg.attWarn;
+      return `<tr style="background:${warn?'#FBE7E5':'#fff'}"><td style="${TD};text-align:right">${commE(r.name)}${warn?' ⚠️':''}</td><td style="${TD}">${a.day_off==='friday'?'جمعة':'<span style="color:#8A1F17">مش متسجل</span>'}</td><td style="${TD}">${a.work??'—'}</td><td style="${TD}">${a.present??'—'}</td><td style="${TD}">${a.excused??0}</td>
+      <td style="${TD}"><input ${L?'disabled':''} value="${ov!=null?ov:(a.unexcused??'')}" onchange="commAttOv('${commE(r.name)}',this.value)" style="width:56px;text-align:center;font-family:inherit;font-weight:800;border:1.5px solid ${ov!=null?'#731E2E':'#D9C9A8'};border-radius:6px;background:${ov!=null?'#FBE7E5':'#fff'}">${ov!=null&&!L?` <a href="javascript:void(0)" onclick="commAttOv('${commE(r.name)}','')" title="رجّعه للنظام">↺</a>`:''}</td>
+      <td style="${TD};font-weight:800">${r.k2P!=null?Math.round(r.k2P*100)+'%':(r.k2==='n'?'0% (بإيدك)':'100% (بإيدك)')}</td><td style="${TD};font-weight:800">${commN(r.k2C)}</td></tr>`; }).join('')}
+    </tbody></table></div><div style="font-size:11.5px;color:#7A6A4F;margin-top:6px">⚠️ = غيابه أكتر من ${cfg.attWarn} يوم — راجعه قبل الاعتماد (ممكن مش بيسجّل من التطبيق).</div></section>`;
+}
 function commBuild(){
   const S=commSrc(); const M={cairo:{sales:[],mgr:null,coord:[],cmgr:[]},alex:{sales:[],mgr:null,coord:[],cmgr:[]}};
   const alerts=[];
@@ -71334,7 +71375,9 @@ function commBuild(){
     R.sumT=R.sales.reduce((s,x)=>s+x.sumT,0); R.sumN=R.sales.reduce((s,x)=>s+x.sumN,0);
   });
   { const ne=[]; ['cairo','alex'].forEach(rg=>[...M[rg].coord.flatMap(sc=>[sc.head,...sc.rows]),...M[rg].cmgr].filter(Boolean).forEach(r=>{ if(r.evalNone&&!r.k1Manual) ne.push(r.name); }));
-    if(ne.length) alerts.push(`تقييمات النظام: ${ne.length} مالهمش تقييم الشهر ده (الكي بي آي بتاعهم فضل زي ما هو — علّم عليه بإيدك): ${ne.slice(0,10).join('، ')}${ne.length>10?'...':''}`); }
+    if(ne.length) alerts.push(`تقييمات النظام: ${ne.length} مالهمش تقييم كافي الشهر ده — أخدوا جودة الخدمة كاملة (المشرف ماقيّمش): ${ne.slice(0,10).join('، ')}${ne.length>10?'...':''}`);
+    const aw=[]; ['cairo','alex'].forEach(rg=>M[rg].coord.flatMap(sc=>sc.rows).forEach(r=>{ if(r.attWarn&&!r.k2Manual) aw.push(r.name); }));
+    if(aw.length) alerts.push(`الحضور: ${aw.length} غيابهم أكتر من ${commEvalCfg().attWarn} يوم — راجعهم في "مراجعة الحضور قبل الاعتماد": ${aw.slice(0,10).join('، ')}${aw.length>10?'...':''}`); }
   ['cairo','alex'].forEach(rg=>[...M[rg].sales,...M[rg].coord].forEach(sc=>[sc.head,...sc.rows].filter(Boolean).forEach(r=>{
     if(r.named&&r.status==='لم يحقق'&&r.target>0) alerts.push(`${r.name}${r.label?' ('+r.label+')':''} حقق ${commP(r.pct)} — أقل من 79% فمالوش عمولة`); })));
   COMM.model={M,drivers,tot,alerts}; return COMM.model;
@@ -71378,8 +71421,10 @@ function commJobSel(r,region,kind){
   if(!opts.includes(r.job)) opts.unshift(r.job);
   return `<select ${L?'disabled':''} onchange="commSet('${commE(r.key)}','j',this.value)" style="font-family:inherit;font-size:12.5px;padding:4px 6px;border:1px solid #D9C9A8;border-radius:7px;background:#FFFDF8">${opts.map(o=>`<option ${o===r.job?'selected':''}>${commE(o)}</option>`).join('')}</select>`;
 }
-function commTog(r,f){ const v=r[f]!=='n'; const L=commLocked();
-  return `<button type="button" ${L?'disabled':''} onclick="commSet('${commE(r.key)}','${f}','${v?'n':'y'}')" style="${r.status?'opacity:.4;':''}font-family:inherit;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;border:none;cursor:${L?'default':'pointer'};background:${v?'#E7F3E8':'#FBE7E5'};color:${v?'#1F5F2A':'#8A1F17'}">${v?'يستحق':'لا يستحق'}</button>`; }
+function commKpiP(r,f){ const p=r[f+'P']; return p!=null?p:(r[f]!=='n'?1:0); }
+function commKpiLabel(r,f){ const p=r[f+'P']; return p!=null&&p>0&&p<1?Math.round(p*100)+'%':(commKpiP(r,f)>0?'يستحق':'لا يستحق'); }
+function commTog(r,f){ const p=commKpiP(r,f), v=p>0; const L=commLocked(); const coordFree=['coord','csup','cmgr'].includes(r.kind)&&r.named;
+  return `<button type="button" ${L?'disabled':''} onclick="commSet('${commE(r.key)}','${f}','${v?'n':'y'}')" style="${r.status&&!coordFree?'opacity:.4;':''}font-family:inherit;font-size:12px;font-weight:700;padding:4px 10px;border-radius:999px;border:none;cursor:${L?'default':'pointer'};background:${v?(p<1?'#FFF3D6':'#E7F3E8'):'#FBE7E5'};color:${v?(p<1?'#7A5200':'#1F5F2A'):'#8A1F17'}">${commKpiLabel(r,f)}</button>`; }
 function commRowHTML(r,region,kind,lead){
   const L=commLocked(); const bad=r.status&&r.status!=='';
   const tgt=r.autoT?`<div style="font-weight:900;font-size:13.5px">${commN(r.target)}</div><div style="font-size:10px;color:#8B7B60">بيتجمع لوحده</div>`:`<input type="text" inputmode="numeric" ${L?'disabled':''} value="${r.target!=null&&r.target!==''?Math.round(r.target).toLocaleString('en-US'):''}" placeholder="الهدف" onchange="commSet('${commE(r.key)}','t',this.value)" style="width:110px;font-family:inherit;font-size:13px;font-weight:700;padding:5px 8px;border:1.5px solid #D9C9A8;border-radius:8px;background:#FFFDF8;text-align:center">`;
@@ -71392,8 +71437,8 @@ function commRowHTML(r,region,kind,lead){
     <td style="${COMM_TD}">${tgt}</td>
     <td style="${COMM_TD}"><b>${commN(r.net)}</b>${lead?'':`<div style="font-size:10px;color:#8B7B60">${commE(r.src)}</div>`}</td>
     <td style="${COMM_TD}">${pc}</td><td style="${COMM_TD}">${tc}</td>
-    <td style="${COMM_TD}">${commTog(r,'k1')}${r.k1C?`<div style="font-size:10.5px;color:#555">${commN(r.k1C)}</div>`:''}${r.evalTxt?`<div style="font-size:10px;color:${r.evalNone?'#8A1F17':'#5C4A2A'};white-space:normal;max-width:130px;margin:auto">${commE(r.evalTxt)}${r.k1Manual&&!commLocked()?` <a href="javascript:void(0)" onclick="commK1Clear('${commE(r.key)}')" title="رجّعه للتقييم">↺</a>`:''}</div>`:''}</td>
-    <td style="${COMM_TD}">${commTog(r,'k2')}${r.k2C?`<div style="font-size:10.5px;color:#555">${commN(r.k2C)}</div>`:''}</td>
+    <td style="${COMM_TD}">${commTog(r,'k1')}${r.k1C?`<div style="font-size:10.5px;color:#555">${commN(r.k1C)}</div>`:''}${r.evalTxt?`<div style="font-size:10px;color:${r.evalNone?'#8A1F17':'#5C4A2A'};white-space:normal;max-width:140px;margin:auto">${commE(r.evalTxt)}${r.k1Manual&&!commLocked()?` <a href="javascript:void(0)" onclick="commK1Clear('${commE(r.key)}','k1')" title="رجّعه للتقييم">↺</a>`:''}</div>`:''}</td>
+    <td style="${COMM_TD}">${commTog(r,'k2')}${r.k2C?`<div style="font-size:10.5px;color:#555">${commN(r.k2C)}</div>`:''}${r.attTxt?`<div style="font-size:10px;color:${r.attWarn?'#8A1F17':'#5C4A2A'};white-space:normal;max-width:140px;margin:auto">${r.attWarn?'⚠️ ':''}${commE(r.attTxt)}${r.k2Manual&&!commLocked()?` <a href="javascript:void(0)" onclick="commK1Clear('${commE(r.key)}','k2')" title="رجّعه للنظام">↺</a>`:''}</div>`:''}</td>
     <td style="${COMM_TD};font-weight:900">${commN(r.total)}</td></tr>`;
 }
 function commTable(rows,region,kind,leadKeys){
@@ -71436,9 +71481,12 @@ function commRegionHTML(rg,md){
   { const cfg=commEvalCfg(), L=commLocked(); const E=commEvalData();
     h+=`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;padding:10px 14px;border:1.5px solid ${cfg.on?'#1B4F72':'#D9C9A8'};border-radius:12px;background:${cfg.on?'#EAF2F8':'#FFFCF6'};font-size:13px">
       <button type="button" ${L?'disabled':''} onclick="commEvalSet('on')" style="font-family:inherit;font-size:12.5px;font-weight:800;padding:6px 14px;border-radius:999px;border:none;cursor:${L?'default':'pointer'};background:${cfg.on?'#1B4F72':'#E6DAC3'};color:${cfg.on?'#fff':'#4B3C1A'}">${cfg.on?'✅ تقييمات النظام مفعّلة':'تفعيل تقييمات النظام'}</button>
-      <span style="font-size:12px">كي بي آي "جودة الخدمة": المنسق يستحق من متوسط <input ${L?'disabled':''} value="${cfg.coordMin}" onchange="commEvalSet('coordMin',this.value)" style="width:44px;text-align:center;font-family:inherit;border:1px solid #D9C9A8;border-radius:6px"> من 5 · المشرف والمدير من <input ${L?'disabled':''} value="${cfg.supMin}" onchange="commEvalSet('supMin',this.value)" style="width:44px;text-align:center;font-family:inherit;border:1px solid #D9C9A8;border-radius:6px">% في شاشة تقييم المشرفين</span>
+      ${(()=>{ const I=(k,w)=>`<input ${L?'disabled':''} value="${cfg[k]}" onchange="commEvalSet('${k}',this.value)" style="width:${w||40}px;text-align:center;font-family:inherit;border:1px solid #D9C9A8;border-radius:6px">`;
+        return `<span style="font-size:11.5px;line-height:2">جودة الخدمة (المنسق): ${I('t1')}+ ← ${I('p1')}% · ${I('t2')}+ ← ${I('p2')}% · ${I('t3')}+ ← ${I('p3')}% · أقل ← 0 · أقل عدد تقييمات ${I('minN',32)}<br>الحضور (المنسق): كل يوم غياب حقيقي يخصم ${I('attDay')}% · المشرف/المدير: ممتاز ${I('supEx')}% · جيد ${I('supGood')}% · يحتاج متابعة ${I('supNeed')}%<br><b>فلوس جودة الخدمة والحضور في التنسيق مالهاش علاقة بتحقيق التارجت.</b></span>`; })()}
+      <button type="button" onclick="commAttShow()" style="font-family:inherit;font-size:12px;font-weight:800;border:1.5px solid #1B4F72;background:#fff;color:#1B4F72;border-radius:999px;padding:5px 12px;cursor:pointer">${COMM.attShow?'▲ اخفي':'📋 مراجعة الحضور قبل الاعتماد'}</button>
       ${cfg.on&&!E?'<span style="font-size:11.5px;color:#7A6A4F">جاري حساب تقييم المشرفين...</span>':''}${cfg.on&&E&&E.err?`<span style="font-size:11.5px;color:#8A1F17">تقييم المشرفين ماتحسبش: ${commE(E.err)}</span>`:''}
-      ${cfg.on&&!L?'<button type="button" onclick="commEvalLoad(true).then(()=>commRender())" style="font-family:inherit;font-size:11.5px;border:1px solid #D9C9A8;background:#fff;border-radius:999px;padding:3px 10px;cursor:pointer">🔄 احسب تقييم المشرفين تاني</button>':''}</div>`; }
+      ${cfg.on&&!L?'<button type="button" onclick="commEvalLoad(true).then(()=>commRender())" style="font-family:inherit;font-size:11.5px;border:1px solid #D9C9A8;background:#fff;border-radius:999px;padding:3px 10px;cursor:pointer">🔄 احسب تقييم المشرفين تاني</button>':''}</div>`;
+    if(COMM.attShow) h+=commAttTable(rg,md); }
   R.cmgr.forEach(x=>{ h+=commSecHTML({title:'مدير التنسيق',kind:'coord',head:x,rows:[],sumT:x.target,sumN:x.net},rg); });
   R.coord.forEach(sc=>{ h+=commSecHTML(sc,rg); });
   return h;
@@ -71548,7 +71596,7 @@ function commExportModel(){
     out.push({rg,name:COMM_REG[rg],secs,drv,roles:COMM.data.roles[rg]}); });
   return out;
 }
-function commCells(r,kind){ return [r.name||'—',r.job,...(kind==='coord'?[r.label||'']:[]),r.target>0?Math.round(r.target):'',Math.round(r.net),r.pct,r.status||Math.round(r.tgtC),r.status?'—':(r.k1==='n'?'لا يستحق':'يستحق'),r.status?'—':(r.k2==='n'?'لا يستحق':'يستحق'),Math.round(r.total)]; }
+function commCells(r,kind){ return [r.name||'—',r.job,...(kind==='coord'?[r.label||'']:[]),r.target>0?Math.round(r.target):'',Math.round(r.net),r.pct,r.status||Math.round(r.tgtC),(r.status&&kind!=='coord')?'—':commKpiLabel(r,'k1'),(r.status&&kind!=='coord')?'—':commKpiLabel(r,'k2'),Math.round(r.total)]; }
 function commHead(kind){ return ['الاسم','الوظيفة',...(kind==='coord'?['خط السير / الفرع']:[]),'الهدف الشهري','صافي البيع','نسبة المحقق','عمولة تارجت',kind==='coord'?'kpi جودة الخدمة':'kpi نسبة تحصيل','kpi حضور والتزام','اجمالي العمولة']; }
 function commEnsureExcelJS(){
   if(window.ExcelJS) return Promise.resolve(true);
@@ -71630,11 +71678,16 @@ async function commExcel(){
       put('G'+r,x.pct||0,S.p,`IFERROR(F${r}/E${r},0)`);
       const tv=x.status==='لم يحقق'?'لم يحقق':Math.round(x.tgtC);
       put('H'+r,tv,S.r,`IF(OR(C${r}="",C${r}="-",ISNUMBER(SEARCH("تحت التعي",C${r})),N(E${r})=0),0,IF(G${r}<0.79,"لم يحقق",MIN(G${r},1.5)*IFERROR(VLOOKUP(D${r},${RNG},2,FALSE),0)))`);
+      const isC=['coord','csup','cmgr'].includes(x.kind); const kp=c=>`IF(${c}${r}="يستحق",1,IF(${c}${r}="لا يستحق",0,IFERROR(VALUE(${c}${r}),0)))`;
+      const okC=`AND(C${r}<>"",C${r}<>"-")`;
+      if(isC){ put('I'+r,Math.round(x.k1C),S.r,`IF(${okC},IFERROR(VLOOKUP(D${r},${RNG},3,FALSE),0)*${kp('N')},0)`); put('J'+r,Math.round(x.k2C),S.r,`IF(${okC},IFERROR(VLOOKUP(D${r},${RNG},4,FALSE),0)*${kp('O')},0)`); }
+      else {
       put('I'+r,Math.round(x.k1C),S.r,`IF(AND(ISNUMBER(H${r}),N(H${r})>0,N${r}="يستحق"),IFERROR(VLOOKUP(D${r},${RNG},3,FALSE),0),0)`);
-      put('J'+r,Math.round(x.k2C),S.r,`IF(AND(ISNUMBER(H${r}),N(H${r})>0,O${r}="يستحق"),IFERROR(VLOOKUP(D${r},${RNG},4,FALSE),0),0)`);
+      put('J'+r,Math.round(x.k2C),S.r,`IF(AND(ISNUMBER(H${r}),N(H${r})>0,O${r}="يستحق"),IFERROR(VLOOKUP(D${r},${RNG},4,FALSE),0),0)`); }
       put('K'+r,Math.round(x.total),S.r,`SUM(H${r}:J${r})`);
-      put('L'+r,[x.status&&x.status!=='لم يحقق'?x.status:'',x.evalTxt||''].filter(Boolean).join(' · '),S.t);
-      put('N'+r,x.k1==='n'?'لا يستحق':'يستحق',x.k1==='n'?st.kN:st.k); put('O'+r,x.k2==='n'?'لا يستحق':'يستحق',x.k2==='n'?st.kN:st.k);
+      put('L'+r,[x.status&&x.status!=='لم يحقق'?x.status:'',x.evalTxt||'',x.attTxt||''].filter(Boolean).join(' · '),S.t);
+      const kv=f=>{ const p=commKpiP(x,f); return p>0&&p<1?(Math.round(p*100)+'%'):(p>0?'يستحق':'لا يستحق'); };
+      put('N'+r,kv('k1'),commKpiP(x,'k1')>0?st.k:st.kN); put('O'+r,kv('k2'),commKpiP(x,'k2')>0?st.k:st.kN);
     };
     const secHead=(title,kind,withDrv)=>{
       mg('B'+row,'C'+row); put('B'+row,title,st.sec); put('C'+row,'',st.sec); mg('N'+row,'O'+row); put('N'+row,'kpi',st.kpiT); put('O'+row,'',st.kpiT); row++;
