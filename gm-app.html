@@ -71141,6 +71141,9 @@ const COMM_ROLES_DEF={
   alex:{sales:{'مشرف مبيعات':[7000,1500,1500],'مشرف توريدات':[5000,500,500],'مشرف تسليمات':[4000,500,500],'مندوب بيع':[4500,1000,500],'مندوب تسليم':[3500,1000,500],'سائق':[4000,0,0]},
         coord:{'مدير تنسيق':[7000,1500,1500],'مشرف تنسيق':[3000,1000,1000],'تيم ليدر تنسيق':[2100,700,700],'منسق ثابت':[1500,500,500],'منسق متحرك':[1000,250,250]}}};
 const COMM_ADMIN='إداري (من غير عمولة)';
+const COMM_JOBS_REMOVED=['تيم ليدر تنسيق','مسئول اون لاين','مسئول توريدات','مشرف تسليمات','مشرف توريدات']; // 4/12 (أحمد): مش موجودين
+(function(){ ['cairo','alex'].forEach(rg=>['sales','coord'].forEach(k=>COMM_JOBS_REMOVED.forEach(j=>{ delete COMM_ROLES_DEF[rg][k][j]; })));
+  COMM_ROLES_DEF.cairo.sales.drvBonus; })();
 const COMM_COORD_NO_SUP={'محمد جابر':1};
 const COMM_COORD_OWN_GRP={delta:1}; // 4/12 (أحمد): منسقين الدلتا (الإسماعيلية) قسم لوحدهم من غير مشرف وبره مجموع عمر احمد ومحمد علي // 4/12 (أحمد): مشرف تنسيق إسكندرية مايظهرش في العمولات مؤقتًا لحد ما يتعين رسمي
 const COMM_AS_REP={'عبد العظيم محمد':{job:'مندوب بيع'}};
@@ -71174,9 +71177,12 @@ async function commLoad(){
     const saved=src.saved; delete src.saved;
     COMM.src=src; COMM.status=(saved&&saved.status)||'draft'; COMM.meta=saved||null;
     COMM.data=(saved&&saved.data&&Object.keys(saved.data).length)?saved.data:{v:1,p:{},drivers:[]};
-    if(!COMM.data.roles) COMM.data.roles=JSON.parse(JSON.stringify(COMM_ROLES_DEF));
+    // 4/12 (أحمد): الشهر الجديد بياخد جداول الوظايف من آخر شهر اتحفظ (الإضافات والمسح بيكمّلوا)، وإلا أرقام ملف أكتوبر
+    if(!COMM.data.roles) COMM.data.roles=JSON.parse(JSON.stringify(src.prev_roles||COMM_ROLES_DEF));
+    ['cairo','alex'].forEach(rg=>{ COMM.data.roles[rg]=COMM.data.roles[rg]||JSON.parse(JSON.stringify(COMM_ROLES_DEF[rg])); ['sales','coord'].forEach(k=>{ COMM.data.roles[rg][k]=COMM.data.roles[rg][k]||{}; COMM_JOBS_REMOVED.forEach(j=>{ delete COMM.data.roles[rg][k][j]; }); }); });
     if(!COMM.data.p) COMM.data.p={}; if(!COMM.data.drivers) COMM.data.drivers=[];
     commRender();
+    if(commEvalCfg().on&&!commEvalData()){ const mm=COMM.month; commEvalLoad().then(()=>{ if(COMM.month===mm) commRender(); }); }
   }catch(e){ box.innerHTML=`<div style="color:#A32D2D;padding:16px">❌ تعذر التحميل: ${commE(e.message)}</div>`; }
 }
 function commLocked(){ return COMM.status==='approved'; }
@@ -71203,7 +71209,36 @@ function commCalc(row,region,kind){
 function commMan(key){ return COMM.data.p[key]||{}; }
 function commRow(key,o){ const m=commMan(key); const r={key,...o};
   r.autoT=(o.kind==='sup'||o.kind==='mgr'); // 4/12 (أحمد): هدف المشرف = مناديبه + البيع الإداري، هدف المدير = مشرفينه — بيتجمعوا لوحدهم
-  r.target=(!r.autoT&&m.t!=null)?m.t:o.defTarget; r.job=m.j||o.defJob; r.k1=m.k1||'y'; r.k2=m.k2||'y'; return r; }
+  r.target=(!r.autoT&&m.t!=null)?m.t:o.defTarget; r.job=m.j||o.defJob; r.k1=m.k1||'y'; r.k2=m.k2||'y'; r.k1Manual=m.k1!=null; commEvalK1(r); return r; }
+// 4/12 (أحمد): "تفعيل تقييمات النظام" — كي بي آي جودة الخدمة للتنسيق من التقييمات (المنسق: متوسط تقييمه الأسبوعي من مشرفه،
+// المشرف/مدير التنسيق: نتيجة شاشة "تقييم مشرفي التنسيق" لنفس الشهر). اللي اتعلّم بإيده قراره هو اللي بيمشي.
+function commEvalCfg(){ const e=COMM.data.evalCfg||{}; return {on:!!e.on, coordMin:e.coordMin!=null?+e.coordMin:3.5, supMin:e.supMin!=null?+e.supMin:65}; }
+function commEvalK1(r){
+  r.evalTxt=''; const cfg=commEvalCfg(); if(!cfg.on||!['coord','csup','cmgr'].includes(r.kind)||!r.name) return;
+  const S=commSrc()||{}; let auto=null;
+  if(r.kind==='coord'){ const x=(S.coord_ratings||{})[r.name]; if(x&&x.n){ auto=+x.avg>=cfg.coordMin?'y':'n'; r.evalTxt=`تقييمه ${(+x.avg).toFixed(2)} من 5 (${x.n} أسبوع)`; } else r.evalTxt='مالوش تقييم الشهر ده'; }
+  else { const E=commEvalData(); const x=E&&(E[r.kind==='cmgr'?'mgrs':'sups']||{})[r.name];
+    if(E==null) r.evalTxt='جاري حساب تقييم المشرفين...'; else if(x&&x.pct!=null){ auto=x.pct>=cfg.supMin?'y':'n'; r.evalTxt=`تقييمه ${Math.round(x.pct)}% — ${({excellent:'ممتاز',good:'جيد',needsWork:'يحتاج متابعة'})[x.overall]||''}`; } else r.evalTxt='مالوش تقييم في شاشة المشرفين'; }
+  r.evalNone=auto==null; if(auto!=null&&!r.k1Manual) r.k1=auto; if(r.k1Manual) r.evalTxt+=' · بإيدك';
+}
+function commEvalData(){ const snap=commLocked()&&COMM.data.snap&&COMM.data.snap.eval; if(snap) return snap; return (COMM.evalCache||{})[COMM.month]||null; }
+async function commEvalLoad(force){
+  const m=COMM.month; COMM.evalCache=COMM.evalCache||{}; if(COMM.evalCache[m]&&!force) return COMM.evalCache[m];
+  if(typeof renderSupervisorEval!=='function'||typeof renderManagerEval!=='function'){ COMM.evalCache[m]={sups:{},mgrs:{},err:'شاشة التقييم مش موجودة'}; return COMM.evalCache[m]; }
+  const wf=document.getElementById('sev-week-filter'), cm=document.getElementById('sev-custom-month'); const ow=wf&&wf.value, oc=cm&&cm.value;
+  const oSel=(typeof _sevSelectedWho!=='undefined')?_sevSelectedWho.slice():[]; const oRes=(typeof _sevResults!=='undefined')?_sevResults:[];
+  const out={sups:{},mgrs:{}};
+  try{ if(wf) wf.value='custom_month'; if(cm) cm.value=m; _sevSelectedWho=[];
+    await renderSupervisorEval(); (_sevResults||[]).forEach(x=>{ out.sups[x.name]={pct:x.pct,overall:x.overall}; });
+    await renderManagerEval(); (_sevResults||[]).forEach(x=>{ out.mgrs[x.name]={pct:x.pct,overall:x.overall}; });
+  }catch(e){ out.err=e.message; console.error('[commEvalLoad]',e); }
+  finally{ if(wf) wf.value=ow; if(cm) cm.value=oc; _sevSelectedWho=oSel; _sevResults=oRes; }
+  COMM.evalCache[m]=out; return out;
+}
+function commEvalSet(f,v){ if(commLocked()) return; const e=COMM.data.evalCfg=COMM.data.evalCfg||{};
+  if(f==='on'){ e.on=!e.on; if(e.on&&!commEvalData()){ commDirty(); commEvalLoad().then(()=>commRender()); return; } }
+  else { const n=commNum(v); if(n==null) delete e[f]; else e[f]=n; } commDirty(); }
+function commK1Clear(key){ if(commLocked()) return; const p=COMM.data.p[key]; if(p) delete p.k1; commDirty(); }
 function commBuild(){
   const S=commSrc(); const M={cairo:{sales:[],mgr:null,coord:[],cmgr:[]},alex:{sales:[],mgr:null,coord:[],cmgr:[]}};
   const alerts=[];
@@ -71298,6 +71333,8 @@ function commBuild(){
     R.coord.forEach(sc=>{ tot.coord+=(sc.head?sc.head.total:0)+sc.rows.reduce((s,r)=>s+r.total,0); }); R.cmgr.forEach(x=>{ tot.coord+=x.total; });
     R.sumT=R.sales.reduce((s,x)=>s+x.sumT,0); R.sumN=R.sales.reduce((s,x)=>s+x.sumN,0);
   });
+  { const ne=[]; ['cairo','alex'].forEach(rg=>[...M[rg].coord.flatMap(sc=>[sc.head,...sc.rows]),...M[rg].cmgr].filter(Boolean).forEach(r=>{ if(r.evalNone&&!r.k1Manual) ne.push(r.name); }));
+    if(ne.length) alerts.push(`تقييمات النظام: ${ne.length} مالهمش تقييم الشهر ده (الكي بي آي بتاعهم فضل زي ما هو — علّم عليه بإيدك): ${ne.slice(0,10).join('، ')}${ne.length>10?'...':''}`); }
   ['cairo','alex'].forEach(rg=>[...M[rg].sales,...M[rg].coord].forEach(sc=>[sc.head,...sc.rows].filter(Boolean).forEach(r=>{
     if(r.named&&r.status==='لم يحقق'&&r.target>0) alerts.push(`${r.name}${r.label?' ('+r.label+')':''} حقق ${commP(r.pct)} — أقل من 79% فمالوش عمولة`); })));
   COMM.model={M,drivers,tot,alerts}; return COMM.model;
@@ -71355,7 +71392,7 @@ function commRowHTML(r,region,kind,lead){
     <td style="${COMM_TD}">${tgt}</td>
     <td style="${COMM_TD}"><b>${commN(r.net)}</b>${lead?'':`<div style="font-size:10px;color:#8B7B60">${commE(r.src)}</div>`}</td>
     <td style="${COMM_TD}">${pc}</td><td style="${COMM_TD}">${tc}</td>
-    <td style="${COMM_TD}">${commTog(r,'k1')}${r.k1C?`<div style="font-size:10.5px;color:#555">${commN(r.k1C)}</div>`:''}</td>
+    <td style="${COMM_TD}">${commTog(r,'k1')}${r.k1C?`<div style="font-size:10.5px;color:#555">${commN(r.k1C)}</div>`:''}${r.evalTxt?`<div style="font-size:10px;color:${r.evalNone?'#8A1F17':'#5C4A2A'};white-space:normal;max-width:130px;margin:auto">${commE(r.evalTxt)}${r.k1Manual&&!commLocked()?` <a href="javascript:void(0)" onclick="commK1Clear('${commE(r.key)}')" title="رجّعه للتقييم">↺</a>`:''}</div>`:''}</td>
     <td style="${COMM_TD}">${commTog(r,'k2')}${r.k2C?`<div style="font-size:10.5px;color:#555">${commN(r.k2C)}</div>`:''}</td>
     <td style="${COMM_TD};font-weight:900">${commN(r.total)}</td></tr>`;
 }
@@ -71396,6 +71433,12 @@ function commRegionHTML(rg,md){
   R.sales.forEach(sc=>{ h+=commSecHTML(sc,rg); });
   if(!R.sales.length) h+='<div style="color:#8B7B60;padding:10px">مفيش مناديب للشهر ده في المنطقة دي</div>';
   h+=`<h2 style="font-size:18px;color:#2C1F0A;margin:16px 0 10px">التنسيق — ${COMM_REG[rg]}</h2>`;
+  { const cfg=commEvalCfg(), L=commLocked(); const E=commEvalData();
+    h+=`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;padding:10px 14px;border:1.5px solid ${cfg.on?'#1B4F72':'#D9C9A8'};border-radius:12px;background:${cfg.on?'#EAF2F8':'#FFFCF6'};font-size:13px">
+      <button type="button" ${L?'disabled':''} onclick="commEvalSet('on')" style="font-family:inherit;font-size:12.5px;font-weight:800;padding:6px 14px;border-radius:999px;border:none;cursor:${L?'default':'pointer'};background:${cfg.on?'#1B4F72':'#E6DAC3'};color:${cfg.on?'#fff':'#4B3C1A'}">${cfg.on?'✅ تقييمات النظام مفعّلة':'تفعيل تقييمات النظام'}</button>
+      <span style="font-size:12px">كي بي آي "جودة الخدمة": المنسق يستحق من متوسط <input ${L?'disabled':''} value="${cfg.coordMin}" onchange="commEvalSet('coordMin',this.value)" style="width:44px;text-align:center;font-family:inherit;border:1px solid #D9C9A8;border-radius:6px"> من 5 · المشرف والمدير من <input ${L?'disabled':''} value="${cfg.supMin}" onchange="commEvalSet('supMin',this.value)" style="width:44px;text-align:center;font-family:inherit;border:1px solid #D9C9A8;border-radius:6px">% في شاشة تقييم المشرفين</span>
+      ${cfg.on&&!E?'<span style="font-size:11.5px;color:#7A6A4F">جاري حساب تقييم المشرفين...</span>':''}${cfg.on&&E&&E.err?`<span style="font-size:11.5px;color:#8A1F17">تقييم المشرفين ماتحسبش: ${commE(E.err)}</span>`:''}
+      ${cfg.on&&!L?'<button type="button" onclick="commEvalLoad(true).then(()=>commRender())" style="font-family:inherit;font-size:11.5px;border:1px solid #D9C9A8;background:#fff;border-radius:999px;padding:3px 10px;cursor:pointer">🔄 احسب تقييم المشرفين تاني</button>':''}</div>`; }
   R.cmgr.forEach(x=>{ h+=commSecHTML({title:'مدير التنسيق',kind:'coord',head:x,rows:[],sumT:x.target,sumN:x.net},rg); });
   R.coord.forEach(sc=>{ h+=commSecHTML(sc,rg); });
   return h;
@@ -71422,15 +71465,26 @@ function commRolesHTML(){
     const t=COMM.data.roles[rg][k]; const H=k==='sales'?['الوظيفة','تحقيق التارجت','التحصيل','الحضور','الإجمالي']:['الوظيفة','تحقيق التارجت','جودة الخدمة','الحضور','الإجمالي'];
     h+=`<section style="background:#FFFCF6;border:1px solid #E6DAC3;border-radius:14px;padding:12px"><h3 style="margin:0 0 8px;font-size:15px;color:#731E2E">${COMM_REG[rg]} — ${k==='sales'?'المبيعات':'التنسيق'}</h3>
       <table style="width:100%;border-collapse:collapse;font-size:13px;background:#fff"><thead><tr>${H.map(x=>`<th style="padding:7px;background:#731E2E;color:#fff">${x}</th>`).join('')}</tr></thead><tbody>
-      ${Object.entries(t).map(([j,v])=>`<tr><td style="${COMM_TD};text-align:right">${commE(j)}</td>${[0,1,2].map(i=>`<td style="${COMM_TD}"><input type="text" ${L?'disabled':''} value="${v[i]}" onchange="commRoleSet('${rg}','${k}','${commE(j)}',${i},this.value)" style="width:70px;font-family:inherit;text-align:center;padding:4px;border:1px solid #D9C9A8;border-radius:6px"></td>`).join('')}<td style="${COMM_TD};font-weight:800">${commN(v[0]+v[1]+v[2])}</td></tr>`).join('')}
+      ${Object.entries(t).map(([j,v])=>`<tr><td style="${COMM_TD};text-align:right">${L?'':`<button type="button" title="امسح الوظيفة" onclick="commJobDel('${rg}','${k}','${commE(j)}')" style="border:none;background:none;color:#A32D2D;cursor:pointer;font-size:13px">✕</button> `}${commE(j)}</td>${[0,1,2].map(i=>`<td style="${COMM_TD}"><input type="text" ${L?'disabled':''} value="${v[i]}" onchange="commRoleSet('${rg}','${k}','${commE(j)}',${i},this.value)" style="width:70px;font-family:inherit;text-align:center;padding:4px;border:1px solid #D9C9A8;border-radius:6px"></td>`).join('')}<td style="${COMM_TD};font-weight:800">${commN(v[0]+v[1]+v[2])}</td></tr>`).join('')}
       ${k==='sales'?`<tr><td style="${COMM_TD};text-align:right;font-weight:800">حافز مندوب وسائق</td><td style="${COMM_TD}"><input type="text" ${L?'disabled':''} value="${commDrvBonus(rg)}" onchange="commDrvBonusSet('${rg}',this.value)" style="width:70px;font-family:inherit;text-align:center;padding:4px;border:1px solid #D9C9A8;border-radius:6px"></td><td colspan="3" style="${COMM_TD};font-size:11.5px;color:#7A6A4F;text-align:right">للسواق اللي تختاره "يستحق"</td></tr>`:''}
+      ${L?'':`<tr style="background:#FBF6EC"><td style="${COMM_TD}"><input id="cj-${rg}-${k}-n" placeholder="➕ اسم وظيفة جديدة" style="width:150px;font-family:inherit;padding:4px 6px;border:1px solid #D9C9A8;border-radius:6px"></td>${[0,1,2].map(i=>`<td style="${COMM_TD}"><input id="cj-${rg}-${k}-${i}" inputmode="numeric" placeholder="0" style="width:70px;font-family:inherit;text-align:center;padding:4px;border:1px solid #D9C9A8;border-radius:6px"></td>`).join('')}<td style="${COMM_TD}"><label style="font-size:11px;display:block"><input type="checkbox" id="cj-${rg}-${k}-both"> للمنطقتين</label><button type="button" class="btn btn-sm" onclick="commJobAdd('${rg}','${k}')" style="background:#731E2E;color:#fff;margin-top:3px">إضافة</button></td></tr>`}
       </tbody></table></section>`; }));
-  return h+'</div><div style="font-size:12px;color:#7A6A4F;margin-top:8px">التعديل هنا بيتحفظ مع الشهر ده بس. الشهور الجديدة بتبدأ بنفس أرقام ملف أكتوبر.</div>';
+  return h+'</div><div style="font-size:12px;color:#7A6A4F;margin-top:8px">التعديل هنا بيتحفظ مع الشهر ده، والشهر الجديد بيبدأ بجداول آخر شهر اتحفظ. الوظيفة الجديدة بتظهر في قايمة الوظيفة لكل الناس في نفس المنطقة والنوع، وفي الإكسيل والـ PDF.</div>';
 }
 
 // ── التعديل والحفظ ──
 function commSet(key,f,v){ if(commLocked()) return; const p=COMM.data.p[key]=COMM.data.p[key]||{};
   if(f==='t'){ const n=commNum(v); if(n==null) delete p.t; else p.t=n; } else p[f]=v; commDirty(); }
+function commJobAdd(rg,k){ if(commLocked()) return; const g=id=>document.getElementById(`cj-${rg}-${k}-${id}`);
+  const name=(g('n').value||'').trim(); if(!name){ showToast('اكتب اسم الوظيفة'); return; }
+  const v=[0,1,2].map(i=>commNum(g(i).value)||0); const both=g('both').checked; const regs=both?['cairo','alex']:[rg];
+  if(name===COMM_ADMIN){ showToast('الاسم ده محجوز'); return; }
+  if(regs.some(r=>COMM.data.roles[r][k][name])&&!confirm('الوظيفة دي موجودة — تحدّث أرقامها؟')) return;
+  regs.forEach(r=>{ COMM.data.roles[r][k][name]=v.slice(); }); commDirty(); showToast('✅ اتضافت الوظيفة: '+name); }
+function commJobDel(rg,k,j){ if(commLocked()) return; const md=COMM.model||commBuild(); const who=[];
+  [...md.M[rg].sales,...md.M[rg].coord].forEach(sc=>[sc.head,...sc.rows].filter(Boolean).forEach(r=>{ if(r.job===j&&r.name) who.push(r.name); })); if(md.M[rg].mgr&&md.M[rg].mgr.job===j) who.push(md.M[rg].mgr.name);
+  if(!confirm(`تمسح وظيفة "${j}" من ${COMM_REG[rg]}؟${who.length?`\n⚠️ ${who.length} شغالين عليها: ${who.slice(0,8).join('، ')}${who.length>8?'...':''}\nهيطلعوا "وظيفة مش في الجدول" لحد ما تختارلهم وظيفة تانية.`:''}`)) return;
+  delete COMM.data.roles[rg][k][j]; commDirty(); }
 function commRoleSet(rg,k,j,i,v){ if(commLocked()) return; const n=commNum(v); if(n==null) return; COMM.data.roles[rg][k][j][i]=n; commDirty(); }
 function commTitleEdit(k,cur){ if(commLocked()) return; const v=prompt('اسم المجموعة',cur); if(v==null) return; COMM.data.titles=COMM.data.titles||{}; if(v.trim()) COMM.data.titles[k]=v.trim(); else delete COMM.data.titles[k]; commDirty(); }
 function commTotalSet(rg,v){ if(commLocked()) return; const n=commNum(v); COMM.data.totalT=COMM.data.totalT||{}; if(n==null) delete COMM.data.totalT[rg]; else COMM.data.totalT[rg]=n; commDirty(); }
@@ -71478,7 +71532,8 @@ async function commApprove(){
   if(commLocked()){ if(!confirm('تفتح الشهر للتعديل؟ الأرقام هترجع تتحدّث من السيستم لحد ما تعتمده تاني.')) return; delete COMM.data.snap; await commSave('draft'); showToast('🔓 الشهر اتفتح للتعديل'); return; }
   const md=COMM.model||commBuild(); const miss=[]; ['cairo','alex'].forEach(rg=>[...md.M[rg].sales,...md.M[rg].coord].forEach(sc=>sc.rows.forEach(r=>{ if(r.named&&r.job!==COMM_ADMIN&&!(r.target>0)) miss.push(r.name); })));
   if(!confirm(`تعتمد عمولة ${commMonthLabel(COMM.month)}؟\nإجمالي العمولة ${commN(md.tot.sales+md.tot.coord+md.tot.drivers)}${miss.length?`\n⚠️ ${miss.length} من غير هدف (مش هياخدوا): ${miss.slice(0,6).join('، ')}${miss.length>6?'...':''}`:''}\n\nالأرقام هتتحفظ زي ما هي ومش هتتغير بعد كده.`)) return;
-  COMM.data.snap={at:new Date().toISOString(),by:commWho(),src:COMM.src}; await commSave('approved'); showToast('✅ اتعتمد الشهر واتحفظت نسخته');
+  if(commEvalCfg().on&&!commEvalData()) await commEvalLoad();
+  COMM.data.snap={at:new Date().toISOString(),by:commWho(),src:COMM.src,eval:commEvalCfg().on?commEvalData():null}; await commSave('approved'); showToast('✅ اتعتمد الشهر واتحفظت نسخته');
 }
 
 // ── التصدير (من غير ملخص المبيعات) ──
@@ -71578,7 +71633,7 @@ async function commExcel(){
       put('I'+r,Math.round(x.k1C),S.r,`IF(AND(ISNUMBER(H${r}),N(H${r})>0,N${r}="يستحق"),IFERROR(VLOOKUP(D${r},${RNG},3,FALSE),0),0)`);
       put('J'+r,Math.round(x.k2C),S.r,`IF(AND(ISNUMBER(H${r}),N(H${r})>0,O${r}="يستحق"),IFERROR(VLOOKUP(D${r},${RNG},4,FALSE),0),0)`);
       put('K'+r,Math.round(x.total),S.r,`SUM(H${r}:J${r})`);
-      put('L'+r,x.status&&x.status!=='لم يحقق'?x.status:'',S.t);
+      put('L'+r,[x.status&&x.status!=='لم يحقق'?x.status:'',x.evalTxt||''].filter(Boolean).join(' · '),S.t);
       put('N'+r,x.k1==='n'?'لا يستحق':'يستحق',x.k1==='n'?st.kN:st.k); put('O'+r,x.k2==='n'?'لا يستحق':'يستحق',x.k2==='n'?st.kN:st.k);
     };
     const secHead=(title,kind,withDrv)=>{
