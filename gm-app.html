@@ -71240,6 +71240,13 @@ function commBuild(){
   const mgr=(S.sales_users||[]).find(u=>u.level==='manager');
   if(mgr){ const all=M.cairo.sales, ms=M.cairo.mgrSelf; const T=all.reduce((s,x)=>s+x.sumT,0)+ms.reduce((s,r)=>s+(+r.target||0),0), N=all.reduce((s,x)=>s+x.sumN,0)+ms.reduce((s,r)=>s+r.net,0);
     M.cairo.mgr=commCalc(commRow('SM:'+mgr.name,{kind:'mgr',name:mgr.name,defJob:'مدير بيع سلاسل',defTarget:T,net:N,src:'مجموع القاهرة'}),'cairo','sales'); }
+  // 4/12 (أحمد): إشعارات الخصم — لو مفعّلة: تتوزع على كل المجموعات على قد صافي كل مجموعة (حتى اللي من غير مشرف)
+  // وتتخصم من المشرف الموجود، والمدير يتخصم منه الإجمالي. المناديب مش بيتأثروا.
+  ['cairo','alex'].forEach(rg=>{ const R=M[rg]; const nf=commNotif(rg); R.notif={...nf,base:0};
+    const base=R.sales.reduce((s,x)=>s+x.sumN,0)+(R.mgrSelf||[]).reduce((s,r)=>s+r.net,0); R.notif.base=base;
+    R.sales.forEach(sc=>{ sc.notifShare=(nf.on&&base>0)?nf.v*sc.sumN/base:0;
+      if(sc.notifShare&&sc.head&&sc.head.name){ sc.head.netBefore=sc.head.net; sc.head.net=sc.head.net-sc.notifShare; sc.head.src=`قبل الإشعارات ${commN(sc.head.netBefore)} − نصيبه ${commN(sc.notifShare)} (${(sc.sumN/base*100).toFixed(1)}%)`; commCalc(sc.head,rg,'sales'); } });
+    if(R.mgr&&nf.on&&nf.v){ R.mgr.netBefore=R.mgr.net; R.mgr.net=R.mgr.net-nf.v; R.mgr.src=`قبل الإشعارات ${commN(R.mgr.netBefore)} − الإشعارات ${commN(nf.v)}`; commCalc(R.mgr,rg,'sales'); } });
   // التنسيق
   const cs=(S.coord_sups||[]).filter(x=>x.level==='sup'), dms=(S.coord_sups||[]).filter(x=>x.level==='dm');
   const gl=x=>String(x.groups||'').split(',').map(s=>s.trim()).filter(Boolean);
@@ -71358,6 +71365,13 @@ function commRegionHTML(rg,md){
   const R=md.M[rg]; let h='';
   const al=md.alerts; if(al.length) h+=`<div style="background:#FFF6E5;border:1px solid #EBC98A;border-radius:12px;padding:10px 14px;font-size:12.5px;color:#5C3D00;line-height:1.9;margin-bottom:12px"><b>تنبيهات الشهر:</b><br>${al.slice(0,14).map(commE).join('<br>')}${al.length>14?`<br>و${al.length-14} كمان`:''}</div>`;
   h+=`<h2 style="font-size:18px;color:#2C1F0A;margin:6px 0 10px">المبيعات — ${COMM_REG[rg]}</h2>`;
+  { const nf=R.notif||commNotif(rg); const L=commLocked();
+    h+=`<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px;padding:10px 14px;border:1.5px solid ${nf.on?'#8A1F17':'#D9C9A8'};border-radius:12px;background:${nf.on?'#FBE7E5':'#FFFCF6'};font-size:13px">
+      <b style="color:#4B3C1A">إشعارات الخصم</b>
+      <input type="text" inputmode="numeric" ${L?'disabled':''} value="${nf.v?Math.round(nf.v).toLocaleString('en-US'):''}" onchange="commNotifSet('${rg}','v',this.value)" style="width:140px;font-family:inherit;font-size:13px;font-weight:800;padding:5px 8px;border:1.5px solid #D9C9A8;border-radius:8px;background:#fff;text-align:center">
+      <button type="button" ${L?'disabled':''} onclick="commNotifSet('${rg}','on')" style="font-family:inherit;font-size:12.5px;font-weight:800;padding:6px 14px;border-radius:999px;border:none;cursor:${L?'default':'pointer'};background:${nf.on?'#8A1F17':'#E6DAC3'};color:${nf.on?'#fff':'#4B3C1A'}">${nf.on?'✅ الخصم مفعّل':'تفعيل خصم الإشعارات'}</button>
+      <span style="font-size:11.5px;color:#7A6A4F">${nf.manual?`مقترح التقرير ${commN(nf.sug)}`:'الرقم ده مقترح من تقرير المناديب — تقدر تعدّله'}</span>
+      ${nf.on?`<span style="font-size:12px;color:#8A1F17;font-weight:700">بيتوزع على المجموعات على قد صافي كل مجموعة، وبيتخصم من المشرفين${R.mgr?' والمدير (الإجمالي)':''}. صافي المنطقة بعد الإشعارات ${commN((nf.base||0)-nf.v)}</span>`:''}</div>`; }
   if(R.mgr){ h+=commSecHTML({title:'المدير',kind:'sales',head:R.mgr,rows:R.mgrSelf||[],sumT:R.mgr.target,sumN:R.mgr.net},rg);
     // الهدف الإجمالي (يدوي) والفرق عن مجموع المشرفين — للعرض بس
     const tt=(COMM.data.totalT||{})[rg]; const d=tt>0?(R.mgr.target||0)-tt:null; const L=commLocked();
@@ -71407,6 +71421,9 @@ function commSet(key,f,v){ if(commLocked()) return; const p=COMM.data.p[key]=COM
 function commRoleSet(rg,k,j,i,v){ if(commLocked()) return; const n=commNum(v); if(n==null) return; COMM.data.roles[rg][k][j][i]=n; commDirty(); }
 function commTitleEdit(k,cur){ if(commLocked()) return; const v=prompt('اسم المجموعة',cur); if(v==null) return; COMM.data.titles=COMM.data.titles||{}; if(v.trim()) COMM.data.titles[k]=v.trim(); else delete COMM.data.titles[k]; commDirty(); }
 function commTotalSet(rg,v){ if(commLocked()) return; const n=commNum(v); COMM.data.totalT=COMM.data.totalT||{}; if(n==null) delete COMM.data.totalT[rg]; else COMM.data.totalT[rg]=n; commDirty(); }
+function commNotif(rg){ const d=(COMM.data.notif||{})[rg]||{}; const sug=+(((commSrc()||{}).notif||{})[rg]||0); return {v:d.v!=null?+d.v:sug, sug, on:!!d.on, manual:d.v!=null}; }
+function commNotifSet(rg,f,v){ if(commLocked()) return; COMM.data.notif=COMM.data.notif||{}; const d=COMM.data.notif[rg]=COMM.data.notif[rg]||{};
+  if(f==='v'){ const n=commNum(v); if(n==null) delete d.v; else d.v=n; } else d.on=!d.on; commDirty(); }
 function commDrvBonusSet(rg,v){ if(commLocked()) return; const n=commNum(v); if(n==null) return; COMM.data.roles[rg].drvBonus=n; commDirty(); }
 function commDrvAdd(){ COMM.data.drivers.push({id:'d'+Date.now(),name:'',region:COMM.tab==='alex'?'alex':'cairo',rep:'',md:'n'}); commDirty(); }
 function commDrvDel(id){ if(!confirm('تمسح السواق ده من الشهر؟')) return; COMM.data.drivers=COMM.data.drivers.filter(d=>d.id!==id); commDirty(); }
@@ -71499,12 +71516,15 @@ async function commExcel(){
     // ── رأس الشيت ──
     let row=Math.max(bonusRow,cEnd)+3; const h0=row;
     mg('D'+h0,'H'+h0); put('D'+h0,'عمولة مبيعات',st.big); put('J'+h0,+COMM.month.slice(5,7),st.box); mg('M'+h0,'N'+h0); put('M'+h0,yr,st.box);
-    const h1=h0+2, h2=h0+3, h3=h0+4;
+    const h1=h0+2, h2=h0+3, h3=h0+4; const NF=R.notif&&R.notif.on&&R.notif.v?R.notif:null; const h4=h0+5, h5=h0+6;
     put('B'+h1,'فرع',st.lab); mg('C'+h1,'D'+h1); put('C'+h1,rg==='alex'?'سلاسل الإسكندرية':'سلاسل القاهرة الكبرى',st.lab);
     put('B'+h2,'شهر',st.lab); mg('C'+h2,'D'+h2); put('C'+h2,monName,st.lab);
     mg('H'+h1,'I'+h1); put('H'+h1,'هدف الشهر',st.lab); mg('H'+h2,'I'+h2); put('H'+h2,'صافي البيع',st.lab); mg('H'+h3,'I'+h3); put('H'+h3,'نسبة المحقق',st.lab);
     mg('M'+h1,'O'+h1); put('M'+h1,'اجمالي العمولة',st.lab); mg('M'+h2,'O'+h2);
-    row=h3+3;
+    if(NF){ mg('H'+h4,'I'+h4); put('H'+h4,'إشعارات الخصم',st.lab); mg('J'+h4,'K'+h4); put('J'+h4,Math.round(NF.v*100)/100,st.val);
+      mg('H'+h5,'I'+h5); put('H'+h5,'الصافي بعد الإشعارات',st.lab); mg('J'+h5,'K'+h5); put('J'+h5,Math.round(NF.base-NF.v),st.val,`J${h2}-J${h4}`); }
+    row=(NF?h5:h3)+3;
+    const nfAdj=f=>NF?`(${f})*(1-IF(N($J$${h2})=0,0,$J$${h4}/$J$${h2}))`:f;
     const salesTot=[], allTotK=[], drvTotT=[]; const repRow={}; const drvBy={};
     (md.drivers||[]).filter(d=>(d.region||'cairo')===rg).forEach(d=>{ (drvBy[d.rep||'']=drvBy[d.rep||'']||[]).push(d); });
     // ── صف شخص ──
@@ -71558,13 +71578,13 @@ async function commExcel(){
       // الصفوف الفاضية (لو السواقين أكتر)
       for(let r=first;r<row;r++){ if(!ws['C'+r]) ['B','C','D','E','F','G','H','I','J','K','L','N','O'].forEach(c=>put(c+r,'',st.tx)); }
       if(sc.rows.length){ sc.rows.forEach(x=>person(repRow[x.name],x,SR,false)); repRanges.push(`F${a}:F${b}`); }
-      if(hr){ if(sc.head===R.mgr) mgrRow=hr; else person(hr,sc.head,SR,true,sc.rows.length?`SUM(F${a}:F${b})`:null,sc.rows.length?`SUM(E${a}:E${b})`:null); }
+      if(hr){ if(sc.head===R.mgr) mgrRow=hr; else person(hr,sc.head,SR,true,sc.rows.length?(sc.head.name?nfAdj(`SUM(F${a}:F${b})`):`SUM(F${a}:F${b})`):null,sc.rows.length?`SUM(E${a}:E${b})`:null); }
       for(let r=first;r<row;r++){ if(!ws['Q'+r]) ['Q','R','S','T'].forEach(c=>put(c+r,'',st.tx)); }
       drvRows.forEach(([r,d])=>drvCells(r,d));
       const last=row-1; const t=totRow(first,last,sc.rows.length?a:null,b,true,first,last);
       if(sc.rows.length) salesTot.push(t);
     });
-    if(mgrRow) person(mgrRow,R.mgr,SR,true,repRanges.length?`SUM(${repRanges.join(',')})`:null,repRanges.length?`SUM(${repRanges.map(x=>x.replace(/F/g,'E')).join(',')})`:null);
+    if(mgrRow) person(mgrRow,R.mgr,SR,true,repRanges.length?`SUM(${repRanges.join(',')})`+(NF?`-$J$${h4}`:''):null,repRanges.length?`SUM(${repRanges.map(x=>x.replace(/F/g,'E')).join(',')})`:null);
     // ── التنسيق: الثابت ──
     const fixed=R.coord.filter(sc=>sc.fixed), mob=R.coord.filter(sc=>!sc.fixed);
     fixed.forEach(sc=>{ secHead(sc.title,'fixed',false); const a=row;
@@ -71612,7 +71632,7 @@ async function commPdf(){
   try{
     showToast('جاري تجهيز الـ PDF...'); const ok=await ensurePdfLibs(); if(!ok){ showToast('مكتبة الـ PDF مش محمّلة'); return; }
     const logo=(typeof SINV_LOGO!=='undefined'&&SINV_LOGO)||'';
-    const mdl=COMM.model||commBuild(); const regSum=t=>{ const rg=Object.keys(COMM_REG).find(k=>COMM_REG[k]===t); const R=rg&&mdl.M[rg]; if(!R) return ''; const p=R.sumT>0?R.sumN/R.sumT:null; return `<div style="font-size:11px;color:#F0D9B0;text-align:left;line-height:1.5">هدف الشهر <b style="color:#fff">${commN(R.sumT)}</b><br>صافي البيع <b style="color:#fff">${commN(R.sumN)}</b> · <b style="color:#fff">${commP(p)}</b></div>`; };
+    const mdl=COMM.model||commBuild(); const regSum=t=>{ const rg=Object.keys(COMM_REG).find(k=>COMM_REG[k]===t); const R=rg&&mdl.M[rg]; if(!R) return ''; const p=R.sumT>0?R.sumN/R.sumT:null; const nf=R.notif&&R.notif.on&&R.notif.v?R.notif:null; return `<div style="font-size:11px;color:#F0D9B0;text-align:left;line-height:1.5">هدف الشهر <b style="color:#fff">${commN(R.sumT)}</b><br>صافي البيع <b style="color:#fff">${commN(R.sumN)}</b> · <b style="color:#fff">${commP(p)}</b>${nf?`<br>إشعارات الخصم <b style="color:#fff">${commN(nf.v)}</b> · بعدها <b style="color:#fff">${commN(nf.base-nf.v)}</b>`:''}</div>`; };
     const head=(t)=>`<div style="display:flex;align-items:center;gap:12px;background:linear-gradient(135deg,#731E2E,#4A0F1B);color:#fff;border-radius:12px;padding:10px 16px;margin-bottom:10px">${logo?`<img src="${logo}" style="height:46px;background:#FBF1DF;border-radius:8px;padding:3px 6px">`:''}<div style="flex:1"><div style="font-size:20px;font-weight:900">عمولة ${commE(t)} — ${commMonthLabel(COMM.month)}</div><div style="font-size:11px;color:#F0D9B0">${commLocked()?'نسخة معتمدة':'مسودة'} · الطحان جولدن داتس</div></div>${regSum(t)}<div style="font-size:10.5px;color:#F0D9B0">${new Date().toLocaleDateString('en-GB')}</div></div>`;
     const th=a=>`<tr>${a.map(x=>`<th style="background:#731E2E;color:#fff;padding:5px 4px;font-size:10.5px;border:1px solid #fff">${commE(x)}</th>`).join('')}</tr>`;
     const td=(v,lead)=>`<td style="padding:4px;border:1px solid #E6DAC3;text-align:center;font-size:10.5px;${lead?'background:#F6EEDF;font-weight:800':''}">${v}</td>`;
