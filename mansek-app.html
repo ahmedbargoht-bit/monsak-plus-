@@ -2839,6 +2839,26 @@ function startShiftTimer(checkInTime){
   showShiftTimer(checkInTime);
 }
 
+// (5/12) عمرو محمد على: الحضور الحقيقي 09:36 والكارت كان بيعرض 12:17 — التطبيق نسي الحضور (اتقفل في الخلفية)
+// فبعت حضور جديد مع الفرع، والسيرفر تجاهله (skipped) بس الشاشة فضلت بوقت المحاولة. هنا بنجيب أول حضور النهارده من السيرفر.
+async function _syncAttInFromServer(){
+  try{
+    if(!cu || !cu.name) return;
+    const today = localDateStr();
+    const data = await _apiFetch(
+      `${SUPABASE_URL}/rest/v1/attendance?name=eq.${encodeURIComponent(cu.name)}&date=eq.${today}&select=time_in,time_out&order=id.asc&limit=5`,
+      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}
+    ).then(r=>r.ok?r.json():[]).catch(()=>[]);
+    const first = (data||[]).find(d => d.time_in && d.time_in!=='--');
+    if(!first || !attIn || first.time_in === attIn.time) return;
+    attIn.time = first.time_in;
+    const el = document.getElementById('att-in-time');
+    if(el) el.textContent = first.time_in;
+    if(isFixedRep(cu?.coordType)) startShiftTimer(first.time_in);
+    try{ saveVisitStateToSession(); }catch(e){}
+  }catch(e){ console.warn('sync attIn', e); }
+}
+
 async function restoreShiftTimer(){
   const todayStr  = new Date().toDateString();
   const savedDate = localStorage.getItem('shift_date_'+cu?.name);
@@ -4547,7 +4567,10 @@ async function geoBranchGate(branch){
   if(!_prevV || _prevV.date !== _today || (!isFixedRep(cu?.coordType) && _prevV.branch !== branch)){
     try{ resetVisitData(); }catch(e){ console.warn('resetVisitData on new visit:', e); }
   }
-  window._visitStart = {branch, date:_today, time: n.getHours().toString().padStart(2,'0')+':'+n.getMinutes().toString().padStart(2,'0')};
+  // (5/12) عمرو محمد على — العثيم زغلول: دخل 12:59 والزيارة اتحفظت بدخول 13:42، لأن الفحص اتعاد لنفس الفرع
+  // (رجوع من الخلفية) ووقت الدخول اتكتب من جديد. لو نفس الفرع ونفس اليوم: وقت الدخول الأول يفضل زي ما هو.
+  const _keepT = (_prevV && _prevV.date === _today && _prevV.branch === branch && _prevV.time) ? _prevV.time : null;
+  window._visitStart = {branch, date:_today, time: _keepT || (n.getHours().toString().padStart(2,'0')+':'+n.getMinutes().toString().padStart(2,'0'))};
   lockBranchSelect();
   saveVisitStateToSession();
   if(!attIn){
@@ -5080,6 +5103,7 @@ function recordAtt(type){
 
     if(type==='in'){
       attIn={time:t,lat,lng,loc};
+      _syncAttInFromServer(); // (5/12) لو الحضور كان متسجل قبل كده النهارده، اعرض وقته الحقيقي مش وقت المحاولة دي
       document.getElementById('btn-in').classList.add('in');
       // ثبّت الفرع المختار — مينفعش يتغير لحد ما يخرج من التطبيق بالكامل
       lockBranchSelect();
@@ -9047,6 +9071,7 @@ window.addEventListener('DOMContentLoaded', () => {
       if(fCtype  && vs.ctype){  fCtype.value  = vs.ctype;  }
       // (29/11) الفرع اللي الموقع اتأكد فيه قبل الـ refresh مايتفحصش تاني
       if(vs.geoOk && vs.geoOk === vs.branch){ window._geoOkBranch = vs.geoOk; window._visitStart = vs.visitStart || null; }
+      else if(vs.visitStart && vs.visitStart.branch === vs.branch){ window._visitStart = vs.visitStart; } // (5/12) وقت الدخول يفضل حتى لو الموقع هيتفحص تاني
       // لو الفرع المحفوظ من قبل مبقاش موجود في قائمة الفروع الحالية (مثلاً الأدمن غيّر
       // تخصيص الفروع أثناء اليوم)، fBranch.value = vs.branch بتفشل بصمت والحقل يفضل فاضي
       // من غير أي تفسير — المنسق يفضل شايف شاشة فاضية ومش فاهم ليه. بدل الصمت، نوضحله.
