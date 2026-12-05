@@ -2839,25 +2839,52 @@ function startShiftTimer(checkInTime){
   showShiftTimer(checkInTime);
 }
 
-// (5/12) عمرو محمد على: الحضور الحقيقي 09:36 والكارت كان بيعرض 12:17 — التطبيق نسي الحضور (اتقفل في الخلفية)
-// فبعت حضور جديد مع الفرع، والسيرفر تجاهله (skipped) بس الشاشة فضلت بوقت المحاولة. هنا بنجيب أول حضور النهارده من السيرفر.
-async function _syncAttInFromServer(){
+// (5/12) خطة التسجيل — خطوة 3: الحضور والانصراف بيتعرضوا من السيرفر دايماً (سجل واحد لكل منسق في اليوم).
+// قبل كده التطبيق كان بيعتمد على اللي في الموبايل: حضور امبارح يرجع، أو التطبيق ينسى الحضور فيبعت واحد جديد
+// والكارت يعرض وقت المحاولة (عمرو محمد على 5/12: الكارت 12:17 والحقيقي 09:36).
+let _attSyncBusy = false;
+async function _attSyncFromServer(){
+  if(!cu || !cu.name || _attSyncBusy) return false;
+  _attSyncBusy = true;
   try{
-    if(!cu || !cu.name) return;
     const today = localDateStr();
-    const data = await _apiFetch(
+    const r = await _apiFetch(
       `${SUPABASE_URL}/rest/v1/attendance?name=eq.${encodeURIComponent(cu.name)}&date=eq.${today}&select=time_in,time_out&order=id.asc&limit=5`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}
-    ).then(r=>r.ok?r.json():[]).catch(()=>[]);
-    const first = (data||[]).find(d => d.time_in && d.time_in!=='--');
-    if(!first || !attIn || first.time_in === attIn.time) return;
-    attIn.time = first.time_in;
-    const el = document.getElementById('att-in-time');
-    if(el) el.textContent = first.time_in;
-    if(isFixedRep(cu?.coordType)) startShiftTimer(first.time_in);
+    ).catch(()=>null);
+    if(!r || !r.ok) return false;                       // مفيش نت: سيب اللي على الشاشة زي ما هو
+    const data = await r.json().catch(()=>null);
+    if(!Array.isArray(data)) return false;
+    const rec = data.find(d => d.time_in && d.time_in!=='--') || null;
+    const elIn = document.getElementById('att-in-time'), elOut = document.getElementById('att-out-time');
+    const localToday = !!(attIn && attIn.date === today);
+    if(!rec){
+      // مفيش حضور النهارده على السيرفر: أي حضور في الموبايل من يوم تاني يتشال
+      if(attIn && !localToday){
+        attIn = null; attOut = null;
+        if(elIn) elIn.textContent='--:--'; if(elOut) elOut.textContent='--:--';
+        document.getElementById('btn-in')?.classList.remove('in');
+        try{ localStorage.removeItem('shift_checkin_'+cu.name); localStorage.removeItem('shift_date_'+cu.name); }catch(e){}
+        try{ saveVisitStateToSession(); }catch(e){}
+        try{ updateDash(); }catch(e){}
+      }
+      return true;
+    }
+    if(!localToday) attOut = null;                       // انصراف قديم من يوم تاني مايتحسبش
+    attIn = {time: rec.time_in, lat: attIn?.lat||'', lng: attIn?.lng||'', loc: attIn?.loc, date: today};
+    if(rec.time_out && rec.time_out !== '--') attOut = {time: rec.time_out, lat: attOut?.lat||'', lng: attOut?.lng||''};
+    if(elIn) elIn.textContent = attIn.time;
+    if(elOut && attOut) elOut.textContent = attOut.time;
+    document.getElementById('btn-in')?.classList.add('in');
+    if(isFixedRep(cu?.coordType) && !attOut) startShiftTimer(attIn.time);
     try{ saveVisitStateToSession(); }catch(e){}
-  }catch(e){ console.warn('sync attIn', e); }
+    try{ updateDash(); }catch(e){}
+    return true;
+  }catch(e){ console.warn('att sync', e); return false; }
+  finally{ _attSyncBusy = false; }
 }
+function _syncAttInFromServer(){ return _attSyncFromServer(); }
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible' && cu) setTimeout(_attSyncFromServer, 800); });
 
 async function restoreShiftTimer(){
   const todayStr  = new Date().toDateString();
@@ -2866,7 +2893,7 @@ async function restoreShiftTimer(){
 
   // أولاً: من localStorage
   if(savedDate === todayStr && savedTime){
-    attIn = {time: savedTime, lat:'', lng:''};
+    attIn = {time: savedTime, lat:'', lng:'', date: localDateStr()};
     const el = document.getElementById('att-in-time');
     if(el) el.textContent = savedTime;
     document.getElementById('btn-in')?.classList.add('in');
@@ -2895,7 +2922,7 @@ async function restoreShiftTimer(){
     const timeIn = openRecord.time_in;
     localStorage.setItem('shift_checkin_'+cu.name, timeIn);
     localStorage.setItem('shift_date_'+cu.name, todayStr);
-    attIn = {time: timeIn, lat:'', lng:''};
+    attIn = {time: timeIn, lat:'', lng:'', date: localDateStr()};
     const el = document.getElementById('att-in-time');
     if(el) el.textContent = timeIn;
     document.getElementById('btn-in')?.classList.add('in');
@@ -3240,6 +3267,7 @@ async function doLogin(){
   const routeDisp = document.getElementById('f-route-disp');
   if(routeDisp) routeDisp.textContent=freshRep.route;
   await popBranches(freshRep.route);
+  setTimeout(_attSyncFromServer, 500); // (5/12) الحضور من السيرفر
   if(isFixedRep(repType)){
     document.getElementById('fixed-banner-wrap').style.display='block';
     // عرض الفرع المختار من القائمة بدل الـ route
@@ -4573,6 +4601,7 @@ async function geoBranchGate(branch){
   window._visitStart = {branch, date:_today, time: _keepT || (n.getHours().toString().padStart(2,'0')+':'+n.getMinutes().toString().padStart(2,'0'))};
   lockBranchSelect();
   saveVisitStateToSession();
+  if(!attIn){ try{ await Promise.race([_attSyncFromServer(), new Promise(r=>setTimeout(r,3000))]); }catch(e){} } // (5/12) يمكن الحضور متسجل أصلاً
   if(!attIn){
     // حضور اليوم أوتوماتيك بنفس قراءة الموقع — ومنفتحش الخطوات غير لما الحضور يتسجل فعلاً على السيرفر
     if(ok){ ok.textContent='⏳ بنسجّل حضورك...'; ok.style.background='#EFF6FF'; ok.style.color='#1D4ED8'; ok.style.display='block'; }
@@ -4904,7 +4933,31 @@ async function _geoGetPos(){
   if(b && !b.err) return b;
   return null;
 }
-function _geoLog(d){ try{ mtApi.data.geoLog(Object.assign({coord_name:cu.name}, d)).catch(()=>{}); }catch(e){} }
+// (5/12) خطة التسجيل: كل سجل بيتبعت بوقته على الموبايل (client_at)، ولو النت فاصل بيستنى في الموبايل ويتبعت بعدين
+// بنفس وقته — عشان السيرفر يحسب وقت دخول الزيارة من أول مرة المنسق اتشاف جوه الفرع (trg_visits_server_time_in).
+const _GEO_Q_KEY = 'geo_log_queue';
+function _geoQ(){ try{ return JSON.parse(localStorage.getItem(_GEO_Q_KEY)||'[]'); }catch(e){ return []; } }
+function _geoQSave(q){ try{ localStorage.setItem(_GEO_Q_KEY, JSON.stringify(q.slice(-200))); }catch(e){} }
+function _geoLog(d){
+  try{
+    const rec = Object.assign({coord_name:cu.name, client_at:new Date().toISOString()}, d);
+    mtApi.data.geoLog(rec).catch(()=>{ const q=_geoQ(); q.push(rec); _geoQSave(q); });
+  }catch(e){}
+}
+let _geoQBusy = false;
+async function _geoFlushQueue(){
+  if(_geoQBusy) return; const q=_geoQ(); if(!q.length) return;
+  _geoQBusy = true;
+  const left=[], dayAgo=Date.now()-23*3600000;
+  for(const rec of q){
+    if(new Date(rec.client_at).getTime() < dayAgo) continue; // أقدم من يوم: السيرفر مش هيقبل وقته
+    try{ await mtApi.data.geoLog(rec); }catch(e){ left.push(rec); }
+  }
+  _geoQSave(left); _geoQBusy = false;
+}
+window.addEventListener('online', ()=>setTimeout(_geoFlushQueue, 1500));
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') setTimeout(_geoFlushQueue, 1500); });
+setInterval(_geoFlushQueue, 60000);
 function _geoModal(html, buttons){
   return new Promise(res=>{
     let ov=document.getElementById('geo-modal'); if(ov) ov.remove();
@@ -5102,7 +5155,7 @@ function recordAtt(type){
     }
 
     if(type==='in'){
-      attIn={time:t,lat,lng,loc};
+      attIn={time:t,lat,lng,loc,date:localDateStr()};
       _syncAttInFromServer(); // (5/12) لو الحضور كان متسجل قبل كده النهارده، اعرض وقته الحقيقي مش وقت المحاولة دي
       document.getElementById('btn-in').classList.add('in');
       // ثبّت الفرع المختار — مينفعش يتغير لحد ما يخرج من التطبيق بالكامل
@@ -5227,6 +5280,8 @@ let _saveVisitBusy = false;
 async function saveVisit(){
   if(_saveVisitBusy) return;
   _saveVisitBusy = true;
+  // (5/12) ابعت سجلات الموقع اللي مستنية الأول، عشان السيرفر يحسب وقت الدخول منها (أقصى 4 ثواني)
+  try{ await Promise.race([_geoFlushQueue(), new Promise(r=>setTimeout(r,4000))]); }catch(e){}
   try{ return await _saveVisitInner(); } finally { _saveVisitBusy = false; }
 }
 async function _saveVisitInner(){
@@ -7128,7 +7183,7 @@ function saveVisitStateToSession(){
       branch: document.getElementById('f-branch')?.value || '',
       ctype:  document.getElementById('f-ctype')?.value  || '',
       geoOk:  window._geoOkBranch || null, visitStart: window._visitStart || null,
-      attIn, attOut
+      attIn, attOut, date: localDateStr()
     }));
     sessionStorage.removeItem('visit_state'); // تنظيف أي نسخة قديمة من قبل الإصلاح
   }catch(e){}
@@ -9063,6 +9118,12 @@ window.addEventListener('DOMContentLoaded', () => {
       const savedVisit = localStorage.getItem('visit_state') || sessionStorage.getItem('visit_state');
       if(!savedVisit) return;
       const vs = JSON.parse(savedVisit);
+      // (5/12) حالة من يوم تاني: ماترجعش (لا فرع ولا حضور) — والحضور الحقيقي بيتجاب من السيرفر تحت
+      if(vs.date && vs.date !== localDateStr()){
+        try{ localStorage.removeItem('visit_state'); }catch(e){}
+        setTimeout(_attSyncFromServer, 300);
+        return;
+      }
       attIn  = vs.attIn  || null;
       attOut = vs.attOut || null;
       const fBranch = document.getElementById('f-branch');
@@ -9099,6 +9160,7 @@ window.addEventListener('DOMContentLoaded', () => {
         const elTime = document.getElementById('att-out-time');
         if(elTime) elTime.textContent = attOut.time||'';
       }
+      setTimeout(_attSyncFromServer, 300); // (5/12) الحضور الحقيقي من السيرفر
     }catch(e){ console.warn('restoreVisitStateIndependently error:', e); }
   }
 
