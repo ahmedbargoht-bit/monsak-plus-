@@ -917,6 +917,10 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
     <div class="tab" onclick="showTab('mgr-returns')" id="tab-mgr-returns" style="display:none">
       <i class="ti ti-report-analytics"></i>المرتجعات التفصيلية
     </div>
+    <div class="tab" onclick="showTab('branch-locs')" id="tab-branch-locs" style="display:none;position:relative">
+      <i class="ti ti-map-pin-cog"></i>مواقع الفروع
+      <span id="sbl-badge" style="display:none;position:absolute;top:4px;right:calc(50% - 14px);background:#C0392B;color:#fff;border-radius:999px;font-size:9px;padding:1px 5px;font-weight:700;min-width:16px;text-align:center"></span>
+    </div>
     <div class="tab" onclick="showTab('missing')" id="tab-missing" style="position:relative">
       <i class="ti ti-alert-triangle"></i>النواقص
       <span id="miss-sup-badge" style="display:none;position:absolute;top:4px;right:calc(50% - 14px);background:#F77F00;color:#fff;border-radius:999px;font-size:9px;padding:1px 5px;font-weight:700;min-width:16px;text-align:center"></span>
@@ -1706,6 +1710,17 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
       </div>
     </div>
 
+    </div>
+
+    <!-- ══ (8/12) مواقع الفروع — مدير التنسيق (dm) بس — نفس منطق تاب "مواقع الفروع" في لوحة التحكم ══ -->
+    <div class="screen" id="screen-branch-locs">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <div class="card-title" style="margin-bottom:0"><i class="ti ti-map-pin-cog" style="color:#731E2E"></i> مواقع الفروع</div>
+          <button class="mret-btn" style="background:#fff;color:var(--navy);border:1px solid var(--border)" onclick="sblInit()"><i class="ti ti-refresh"></i> تحديث</button>
+        </div>
+        <div id="sbl-body"><div class="empty">جاري التحميل...</div></div>
+      </div>
     </div>
 
     <!-- ══ المرتجعات التفصيلية — مدير التنسيق (dm/gm) فقط — نسخة من تاب المرتجعات في الأدمن ══ -->
@@ -3223,6 +3238,7 @@ const NAV_DEFAULT = [
   {id:'expiry',          icon:'ti-alert-circle',        label:'الصلاحية',        visible:true},
   {id:'returns',         icon:'ti-arrow-back-up',       label:'المرتجعات',       visible:true},
   {id:'mgr-returns',     icon:'ti-report-analytics',    label:'المرتجعات التفصيلية', visible:true},
+  {id:'branch-locs',     icon:'ti-map-pin-cog',         label:'مواقع الفروع',    visible:true},
   {id:'missing',         icon:'ti-alert-triangle',      label:'النواقص',         visible:true},
   {id:'market-expiry',   icon:'ti-calendar-stats',      label:'صلاحيات',         visible:true},
   {id:'competitor',      icon:'ti-building-store',      label:'المنافس',         visible:true},
@@ -3234,7 +3250,7 @@ const NAV_DEFAULT = [
 let navOrder = [];
 
 // ── ترتيب تابات مدير التنسيق (dm) فقط — منفصل عن الترتيب المشترك لباقي المستويات ──
-const DM_NAV_ORDER  = ['plan','daily','team-plans','prod-report','competitor','sup-visits','spt','route-branches','visits','sup-orders','attendance','logs','expiry','returns','mgr-returns','missing'];
+const DM_NAV_ORDER  = ['plan','daily','team-plans','prod-report','competitor','sup-visits','spt','route-branches','visits','sup-orders','attendance','logs','expiry','returns','mgr-returns','branch-locs','missing'];
 const DM_NAV_HIDDEN = ['market-expiry'];
 const DM_NAV_LSKEY  = 'nav_order_coordsup_dm_v1';
 function navDmList(){
@@ -3433,6 +3449,8 @@ function navApplyToDOM(){
       el.style.display = 'none';
     } else if(item.id === 'mgr-returns'){
       el.style.display = (cu?.level==='dm'||cu?.level==='gm') ? '' : 'none';
+    } else if(item.id === 'branch-locs'){
+      el.style.display = sblAllowed() ? '' : 'none';   // (8/12) مدير التنسيق بس
     } else if(item.id !== 'team-plans' && item.id !== 'sup-visits'){
       el.style.display = '';
     }
@@ -3807,6 +3825,7 @@ function showTab(tab){
   if(tab==='expiry') supLoadExpiry();
   if(tab==='returns'){ retLoadRouteFilter(); supLoadReturns(); }
   if(tab==='mgr-returns'){ mgrLoadReturns(); }
+  if(tab==='branch-locs'){ sblInit(); }
   if(tab==='missing'){ missLoadRouteFilter(); supLoadMissing(); }
   if(tab==='market-expiry') meInit();
   if(tab==='prod-report') supRptInit();
@@ -11823,6 +11842,134 @@ function mgrExportReturnsPDF(onlySelected){
   showToast('📄 جاري فتح نافذة PDF...');
 }
 
+// ════════════════════════════════════════════════════════════════
+// (8/12/2026) مواقع الفروع — لمدير التنسيق (dm) بس، بقرار أحمد
+// نفس منطق تاب "مواقع الفروع" في mt-admin (blf*): نفس الدوال في الداتابيز ونفس التحذيرات:
+//   branch_loc_overview (قراءة) / branch_loc_approve / branch_loc_reject
+// قرار أحمد: موافقة مدير التنسيق نهائية (الموقع بيتغيّر على طول، والقديم في zz_archive.branch_loc_history).
+// الفلتر: مجموعات المدير اللي داخل (cu.groups) — مش أسماء ثابتة. كارت "حد قفل الموقع" مش هنا (لوحة التحكم بس).
+// ⚠️ الصلاحية هنا في الشاشة بس — الدوال مفتوحة للمفتاح العام (زي لوحة التحكم) لحد خطة الأمان.
+// ════════════════════════════════════════════════════════════════
+const SBL = {d:null, br:null, req:[], sus:[], rec:[]};
+function sblAllowed(){ return cu?.level === 'dm'; }
+function sblE(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function sblM(n){ n=+n; if(!isFinite(n)) return '—'; return n>=1000?(n/1000).toFixed(1)+' كم':Math.round(n)+' م'; }
+function sblMap(lat,lng,t){ return (lat==null||lng==null)?'':`<a href="https://www.google.com/maps?q=${+lat},${+lng}" target="_blank" rel="noopener" style="color:#1565C0;font-weight:700;text-decoration:none">${t}</a>`; }
+function sblDir(a1,o1,a2,o2){ return (a1==null||a2==null)?'':`<a href="https://www.google.com/maps/dir/${+a1},${+o1}/${+a2},${+o2}" target="_blank" rel="noopener" style="color:#1565C0;font-weight:700;text-decoration:none">↔️ الاتنين على الخريطة</a>`; }
+function sblG(g){ return (GROUPS&&GROUPS[g]&&GROUPS[g].label)?String(GROUPS[g].label):(g||'—'); }
+function sblDT(d){ try{ return new Date(d).toLocaleString('ar-EG-u-nu-latn',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}); }catch(e){ return ''; } }
+async function sblRpc(fn, body){
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`,{method:'POST',
+    headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
+    body:JSON.stringify(body||{})});
+  const j = await r.json().catch(()=>null);
+  if(!r.ok) throw new Error((j&&(j.message||j.hint))||('HTTP '+r.status));
+  return j;
+}
+// فروع مجموعات المدير (عشان "آخر القرارات" مافيهاش مجموعة، وأي طلب مجموعته فاضية)
+async function sblBranchesOfGroups(){
+  const g = (cu?.groups||[]).filter(Boolean);
+  if(!g.length) return new Set();
+  const list = g.map(x=>'"'+String(x).replace(/"/g,'')+'"').join(',');
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&grp=in.(${encodeURIComponent(list)})`,
+    {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
+  const j = r.ok ? await r.json().catch(()=>[]) : [];
+  return new Set((Array.isArray(j)?j:[]).map(b=>b.branch_name));
+}
+async function sblLoad(badgeOnly){
+  if(!sblAllowed()) return;
+  const [d, br] = await Promise.all([sblRpc('branch_loc_overview',{}), sblBranchesOfGroups().catch(()=>new Set())]);
+  const grps = new Set((cu?.groups||[]).filter(Boolean));
+  const mine = x => (x.grp && grps.has(x.grp)) || br.has(x.branch);
+  SBL.d = d; SBL.br = br;
+  SBL.req = (d.requests||[]).filter(mine);
+  SBL.sus = (d.suspects||[]).filter(mine);
+  SBL.rec = (d.recent||[]).filter(x=>br.has(x.branch));
+  const b = document.getElementById('sbl-badge');
+  if(b){ b.textContent = SBL.req.length; b.style.display = SBL.req.length ? '' : 'none'; }
+  if(!badgeOnly) sblRender();
+}
+async function sblInit(){
+  const box = document.getElementById('sbl-body'); if(!box) return;
+  if(!sblAllowed()){ box.innerHTML = '<div class="empty">التاب ده لمدير التنسيق بس.</div>'; return; }
+  box.innerHTML = '<div class="empty">⏳ جاري التحميل...</div>';
+  try{ await sblLoad(false); }
+  catch(e){ box.innerHTML = `<div class="empty" style="color:#B71C1C">❌ تعذر التحميل: ${sblE(e.message)}<br>اتأكد من النت ودوس تحديث.</div>`; }
+}
+function sblCard(inner, border){ return `<div style="background:#fff;border:1.5px solid ${border||'#E8DCC4'};border-radius:12px;padding:11px 12px;margin-bottom:9px">${inner}</div>`; }
+function sblRender(){
+  const box = document.getElementById('sbl-body'); if(!box) return;
+  const R = SBL.req, S = SBL.sus, RC = SBL.rec;
+  const gl = (cu?.groups||[]).map(sblG).join('، ') || '—';
+  let h = `<div style="font-size:11.5px;color:var(--text2);margin-bottom:8px">مجموعاتك: <b>${sblE(gl)}</b></div>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px">
+      <div class="mret-stat" style="${R.length?'border-color:#C0392B;background:#FDF0EE':''}"><div class="n" style="color:#C0392B">${R.length}</div><div class="l">طلب تصحيح مستني</div></div>
+      <div class="mret-stat"><div class="n" style="color:#B26A00">${S.length}</div><div class="l">فرع موقعه بعيد عن مكان الزيارات (+250 م)</div></div>
+    </div>`;
+  // ── الطلبات
+  h += `<div style="font-weight:900;color:#731E2E;font-size:14px;margin:4px 0 6px">📨 طلبات تصحيح الموقع (${R.length})</div>
+    <div style="font-size:11.5px;color:#5C4A2A;background:#FBF8F1;border-radius:10px;padding:8px 10px;margin-bottom:8px;line-height:1.8">المنسق أو المشرف كان في الفرع والسيستم شافه بعيد. قارن موقعه بمكان زيارات المنسقين: لو قريبين من بعض يبقى لوكيشن الفرع المتسجّل هو الغلط. <b>الاعتماد نهائي</b>: بيحط موقعه للفرع على طول (القديم محفوظ في السجل)، وزيارته وأي زيارة مستنية للفرع ده جوه 300 م بتبقى موثّقة.</div>`;
+  if(!R.length) h += '<div class="empty">✅ مفيش طلبات مستنية.</div>';
+  else R.forEach((r,i)=>{
+    const cd=r.coord_dist, ok=cd!=null&&cd<=150, far=cd!=null&&cd>400;
+    const lvl = r.level==='coordinator'?'منسق':(r.level==='dm'?'مدير تنسيق':'مشرف');
+    h += sblCard(`
+      <div style="font-weight:900;font-size:14px;color:#2C1F0A">${sblE(r.branch)}</div>
+      <div style="font-size:11px;color:var(--text2);margin-bottom:6px">${sblE(sblG(r.grp))} · ${sblE(sblDT(r.at))}</div>
+      <div style="font-size:12.5px;line-height:1.9">
+        👤 ${sblE(lvl)}: <b>${sblE(r.by)}</b><br>
+        📏 بُعده عن الموقع المتسجّل: <b>${sblM(r.dist)}</b>${r.acc?` <span style="color:var(--text2);font-size:11px">(دقة الـ GPS ±${Math.round(r.acc)} م)</span>`:''}<br>
+        👥 بُعده عن مكان المنسقين: ${cd==null?'<span style="color:var(--text2)">مفيش زيارات منسقين كفاية</span>':`<b style="color:${ok?'#1A7A4A':far?'#B71C1C':'#B26A00'}">${sblM(cd)}</b> <span style="font-size:11px;color:var(--text2)">${ok?'✅ متطابق':far?'⚠️ بعيد':'قريب'} (${r.coord_n} زيارة)</span>`}
+      </div>
+      <div style="font-size:12px;margin:6px 0;line-height:2">${sblMap(r.lat,r.lng,'📍 موقع صاحب الطلب')}${r.old_lat!=null?' · '+sblMap(r.old_lat,r.old_lng,'🏬 الموقع المتسجّل')+'<br>'+sblDir(r.old_lat,r.old_lng,r.lat,r.lng):''}</div>
+      <div style="display:flex;gap:8px;margin-top:6px">
+        <button class="mret-btn" style="background:#1A7A4A;flex:1;justify-content:center;padding:10px" onclick="sblApprove(${i})">✅ اعتمد</button>
+        <button class="mret-btn" style="background:#fff;color:#B71C1C;border:1.5px solid #E8B4B4;flex:1;justify-content:center;padding:10px" onclick="sblReject(${i})">✖ ارفض</button>
+      </div>`, far?'#E8B4B4':'#E8DCC4');
+  });
+  // ── الفروع البعيدة (تنبيه بس)
+  h += `<div style="font-weight:900;color:#731E2E;font-size:14px;margin:14px 0 6px">🧭 فروع موقعها بعيد عن مكان زيارات المنسقين (${S.length})</div>
+    <div style="font-size:11.5px;color:#5C4A2A;background:#FBF8F1;border-radius:10px;padding:8px 10px;margin-bottom:8px;line-height:1.8">للتنبيه بس: مكان الزيارات = متوسط الأماكن اللي المنسقين حفظوا منها زياراتهم، ومش لازم يكون مكان المحل. "ثبات مكان الزيارات" = نسبة الزيارات اللي في نفس المكان (جوه 150 م). التصحيح بيبقى من طلب المنسق وهو قدام الفرع.</div>`;
+  if(!S.length) h += '<div class="empty">✅ كل فروعك موقعها متطابق مع مكان الزيارات.</div>';
+  else S.forEach(s=>{
+    const p=+s.pct150, c=p>=75?'#1A7A4A':p>=50?'#B26A00':'#B71C1C';
+    h += sblCard(`<div style="font-weight:800;font-size:13.5px">${sblE(s.branch)}</div>
+      <div style="font-size:11px;color:var(--text2)">${sblE(sblG(s.grp))}${s.route?' · '+sblE(s.route):''}${s.pending?` · <span style="color:#9A5B00">📨 عليه ${s.pending} طلب</span>`:''}</div>
+      <div style="font-size:12.5px;margin-top:4px;line-height:1.9">البُعد: <b>${sblM(s.dist)}</b> · زيارات/منسقين: ${s.n}/${s.nc} · ثبات المكان: <b style="color:${c}">${p}%</b></div>
+      <div style="font-size:12px;line-height:2">${sblMap(s.blat,s.blng,'🏬 المتسجّل')} · ${sblMap(s.mlat,s.mlng,'👥 مكان الزيارات')}<br>${sblDir(s.blat,s.blng,s.mlat,s.mlng)}</div>`);
+  });
+  // ── آخر القرارات
+  if(RC.length){
+    const st = {approved:'✅ اتعتمد',rejected:'✖ اترفض',superseded:'↪ اتحل بقرار تاني'};
+    h += `<div style="font-weight:900;color:#731E2E;font-size:14px;margin:14px 0 6px">🕓 آخر القرارات على فروعك</div>`;
+    h += RC.map(r=>`<div style="border-bottom:1px solid #EFE8DA;padding:7px 2px;font-size:12px;line-height:1.8">
+      <b>${sblE(r.branch)}</b> — ${st[r.status]||sblE(r.status)}<br>
+      <span style="color:var(--text2)">طلب ${sblE(r.by)} · قرار ${sblE(r.decided_by||'')}${r.decided_at?' · '+sblE(sblDT(r.decided_at)):''}</span>${r.note?`<br><span style="color:#8B6F47">${sblE(r.note)}</span>`:''}</div>`).join('');
+  }
+  box.innerHTML = h;
+}
+function sblGone(e){ return /اتراجع قبل كده|مش موجود/.test(String(e&&e.message||'')); }
+let _sblBusy = false;
+async function sblApprove(i){
+  if(_sblBusy) return;
+  const r = SBL.req[i]; if(!r) return;
+  const cd=r.coord_dist, warn=cd!=null&&cd>400?`\n\n⚠️ موقع صاحب الطلب بعيد ${sblM(cd)} عن مكان زيارات المنسقين — اتأكد على الخريطة الأول.`:'';
+  if(!confirm(`اعتماد موقع ${r.by} كلوكيشن لفرع "${r.branch}"؟\nالموقع المتسجّل هيتغير على طول (القديم محفوظ في السجل).${warn}`)) return;
+  _sblBusy = true;
+  try{ const x = await sblRpc('branch_loc_approve',{p_id:r.id,p_by:cu?.name||''}); showToast(`✅ اتعتمد — ${(x&&x.visits_verified)||0} زيارة بقت موثّقة`); }
+  catch(e){ showToast(sblGone(e) ? 'ℹ️ الطلب ده اتراجع قبل كده (من الإدارة أو طلب تاني لنفس الفرع)' : '❌ '+e.message); }
+  finally{ _sblBusy = false; sblInit(); }
+}
+async function sblReject(i){
+  if(_sblBusy) return;
+  const r = SBL.req[i]; if(!r) return;
+  const note = prompt(`رفض طلب ${r.by} لفرع "${r.branch}"؟\nالزيارة هتتسجّل "خارج النطاق".\n\nسبب الرفض (اختياري):`,''); if(note===null) return;
+  _sblBusy = true;
+  try{ await sblRpc('branch_loc_reject',{p_id:r.id,p_by:cu?.name||'',p_note:note||null}); showToast('✖ اترفض الطلب'); }
+  catch(e){ showToast(sblGone(e) ? 'ℹ️ الطلب ده اتراجع قبل كده (من الإدارة أو طلب تاني لنفس الفرع)' : '❌ '+e.message); }
+  finally{ _sblBusy = false; sblInit(); }
+}
+
 function setupTabsByRole(){
   const level = cu?.level || 'sup';
 
@@ -11835,6 +11982,10 @@ function setupTabsByRole(){
   if(svmTab){ svmTab.style.display = (level === 'dm' || level === 'gm') ? 'flex' : 'none'; }
   const mretTab = document.getElementById('tab-mgr-returns');
   if(mretTab){ mretTab.style.display = (level === 'dm' || level === 'gm') ? '' : 'none'; }
+  // (8/12) مواقع الفروع — مدير التنسيق بس (مش متربط باسم)
+  const sblTab = document.getElementById('tab-branch-locs');
+  if(sblTab){ sblTab.style.display = sblAllowed() ? '' : 'none'; }
+  if(sblAllowed()) setTimeout(()=>{ sblLoad(true).catch(()=>{}); }, 2500);   // العدّاد على التاب
 }
 
 // ════════════════════════════════════════════════════════════════
