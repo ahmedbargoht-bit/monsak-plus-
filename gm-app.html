@@ -3,6 +3,10 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.13 | 2026-12-11 | شاشة نواقص المبيعات: الجدول بيترسم على دفعات 400 صف بدل innerHTML واحد لكل الصفوف — أول صفوف تظهر بدل ما الشاشة تتجمد لحد ما 2721 صف يخلصوا. الجدول النهائي مطابق حرف بحرف (البصمة زي ما هي)، وفيه حماية إن رسمة أقدم تتوقف لو واحدة أحدث بدأت.
+  v5.12 | 2026-12-11 | شاشة نواقص المبيعات بقت مستثناة من التحديث الخلفي زي المرتجعات: وهي مفتوحة كان refreshAll بيعيد تنزيل missing كاملة (~6000 صف / 3.4 ميجا) + visits/attendance/location/messages كل 5 دقايق وعند الـfocus، ومن غير أي فايدة لأن الشاشة بتقرا بنفسها. اتأكدت إن مفيش أي حاجة بتعيد رسم الشاشة من refreshAll (renderCurrentPanel ملهاش case ليها، وsmissLoad مابتنشاش من أي مؤقّت) — ده توفير بايتات بس، والأرقام زي ما هي.
+  v5.11 | 2026-12-11 | الشاشتين (مرتجعات/نواقص المبيعات): اسم خط السير لكل صف بقى من Map واحد بيتبني مرة في التحميل بدل بحث خطّي على ADMIN_ROUTES_DATA لكل صف — نفس النتيجة بالحرف (أول تطابق محفوظ)، البصمة زي ما هي.
+  v5.10 | 2026-12-11 | شاشة نواقص المبيعات: القراءة بقت تجيب الأعمدة الـ13 اللي الشاشة بتستخدمها بدل select=* (19 عمود) — نفس الصفوف ونفس الأرقام بالبصمة (1450 نوفمبر / 2721 أكتوبر، البصمة زي ما هي)، بايتات أقل بس. حجم الصفحة مرفوعش لأن السيرفر بيرد 1000 صف كحد أقصى حتى لو طلبت 5000، وأي رفع كان هيقطع بصمت.
   v5.9 | 2026-12-11 | شاشة العمولات: بعد "فتح الشهر للتعديل" بقت تجيب مصدر الشهر الحي من السيرفر (commReloadLive) بدل ما تعتمد على مصدر جاي مع رد الشهر المعتمد — ولو الفتح نجح والتحميل فشل بتظهر رسالة حمرا واضحة + mtFault بدل شهر فاضي. مفيش أي رقم أو قاعدة اتغيرت (البصمات زي ما هي على 11 و10 و12).
   v5.8 | 2026-12-11 | شاشة رصيد مخزن المندوب: الرصيد كله بقى يتحسب في السيرفر (دالة mt_rep_balance في mt-rep-balance-rpc.sql) بدل تنزيل ~8,500 صف / 11.35 ميجا وتجميع الـJSON في المتصفح — ولو الدالة لسه ماتعملتش الشاشة شغالة زي ما هي بنفس الأرقام وبتحذّر إن الدالة ناقصة
   v5.7 | 2026-12-11 | إصلاحين في شاشة مبيعات اليوم: (1) قراءة فواتير الشهر (deliveries) كانت بتتخطى لما mt_rep_today ترجع بيانات، فـ"تصنيف المناديب" كان بيطلع كل المناديب 0% و"ضعيف" من غير تحذير — بقت دايمة (من الكاش). (2) مبيعات اليوم كانت بتتجمع مرتين (من الدالة ومن الفواتير) لما المصدرين موجودين — بقت من مصدر واحد بس
@@ -17524,7 +17528,7 @@ async function salesArchiveLoad(){
 }
 
 // تابات تقارير المبيعات/MT — بتجيب بياناتها بنفسها من السيرفر ومابتستخدمش بيانات المنسقين اللحظية
-const BG_SKIP_PANELS = new Set(['perf-eval','chain-sales','branch-items','sales-forecast','item-plan','sales-outlook','indirect-disc','stmt','vacancy','db-health','branch-loc','sales-returns','sector-strength']);
+const BG_SKIP_PANELS = new Set(['perf-eval','chain-sales','branch-items','sales-forecast','item-plan','sales-outlook','indirect-disc','stmt','vacancy','db-health','branch-loc','sales-returns','sales-missing','sector-strength']);
 let _bgLast = 0, _bgBusy = false, _bgPending = false, _bgStaticPending = false;
 function bgActivePanel(){ const a=document.querySelector('.panel.active'); return a ? a.id.replace('panel-','') : ''; }
 async function bgRefresh(kind){
@@ -35423,6 +35427,8 @@ async function sretLoad(){
   // badge
   setBadgeEl('nav-sret-badge', pending.length);
 
+  const sretRouteMap = new Map();                 // v5.11: خريطة واحدة بدل بحث خطّي لكل صف
+  sretRows().forEach(x=>{ if(!sretRouteMap.has(x.branch_name)) sretRouteMap.set(x.branch_name, x); });
   tbody.innerHTML = dedupData.map((r,i)=>{
     const isPulled    = !!r.pulled;
     const isConfirmed = !!r.confirmed;
@@ -35430,8 +35436,8 @@ async function sretLoad(){
     const isLate = !isPulled && days>=3;
     const grpInfo = GROUPS[r.grp]||{label:r.grp,color:'#888'};
 
-    // خط السير من ADMIN_ROUTES_DATA
-    const rdRow  = ADMIN_ROUTES_DATA.find(x=>x.branch_name===r.branch);
+    // خط السير من sretRouteMap (v5.11)
+    const rdRow  = sretRouteMap.get(r.branch);
     const routeN = rdRow?.route || r.route || '—';
 
     // ✅ هل المندوب زار الفرع فعليًا بعد بلاغ المرتجع؟ (فاتورة توريد أو مرتجع رسمية بعد created_at) —
@@ -35774,7 +35780,7 @@ async function smissLoad(){
   tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;padding:20px"><div class="spinner" style="margin:0 auto"></div></td></tr>';
 
   const grpStr = grp==='all' ? Object.keys(GROUPS).join(',') : grp;
-  let url = `${SUPABASE_URL}/rest/v1/missing?grp=in.(${grpStr})&select=*&order=created_at.desc`;
+  let url = `${SUPABASE_URL}/rest/v1/missing?grp=in.(${grpStr})&select=id,branch,snf,grp,route,reason,created_at,delivered,delivered_by,confirmed,confirmed_at,confirmed_by,status&order=created_at.desc`;
   url += `&created_at=gte.${from}T00:00:00&created_at=lte.${to}T23:59:59`;
   if(branch!=='all') url += `&branch=eq.${encodeURIComponent(branch)}`;
   if(status==='pending') url += `&delivered=eq.false`;
@@ -35819,13 +35825,15 @@ async function smissLoad(){
     transferred: {label:'📤 محوّل لمشرف البيع',       color:'#7C3AED'}
   };
 
-  tbody.innerHTML = data.map((m,i)=>{
+  const smissRouteMap = new Map();                // v5.11: خريطة واحدة بدل بحث خطّي لكل صف
+  (Array.isArray(ADMIN_ROUTES_DATA)?ADMIN_ROUTES_DATA:[]).forEach(x=>{ if(!smissRouteMap.has(x.branch_name)) smissRouteMap.set(x.branch_name, x); });
+  const smissRowsHtml = data.map((m,i)=>{
     const isDelivered = !!m.delivered;
     const isConfirmed = !!m.confirmed;
     const days = Math.floor((Date.now()-new Date(m.created_at).getTime())/864e5);
     const isLate = !isDelivered && days>=3;
     const grpInfo = GROUPS[m.grp]||{label:m.grp,color:'#888'};
-    const rdRow  = ADMIN_ROUTES_DATA.find(x=>x.branch_name===m.branch);
+    const rdRow  = smissRouteMap.get(m.branch);
     const routeN = rdRow?.route || m.route || '—';
 
     // مراحل الحركة: جديد → اطّلع عليه المشرف → محوّل لمشرف البيع (status) ثم رفع المندوب (delivered) ثم تأكيد الإدارة (confirmed)
@@ -35857,7 +35865,31 @@ async function smissLoad(){
       <td>${confirmCell}</td>
       <td style="font-size:11px;color:#888">${dt}</td>
     </tr>`;
-  }).join('') || '<tr><td colspan="9" style="text-align:center;padding:20px;color:#888">لا توجد نواقص</td></tr>';
+  });
+  smissRenderRows(tbody, smissRowsHtml, 9);
+}
+
+// v5.13 — رسم جدول النواقص على دفعات: نفس صفوف الـHTML بالحرف، بس أول دفعة تظهر على طول
+// بدل ما نستنى بناء 2721 صف في innerHTML واحد. الجدول النهائي مطابق حرف بحرف.
+function smissRenderRows(tbody, rowsHtml, cols){
+  if(!tbody) return;
+  const EMPTY = '<tr><td colspan="9" style="text-align:center;padding:20px;color:#888">لا توجد نواقص</td></tr>';
+  if(!rowsHtml || !rowsHtml.length){ tbody.innerHTML = EMPTY; return; }
+  const CHUNK = 400;
+  if(rowsHtml.length <= CHUNK){ tbody.innerHTML = rowsHtml.join(''); return; }
+  const tok = (tbody._smissTok = (tbody._smissTok||0) + 1);
+  tbody.dataset.rendering = '1';
+  tbody.innerHTML = '';
+  let i = 0;
+  const step = ()=>{
+    if(tbody._smissTok !== tok) return;             // رسمة أحدث بدأت — اوقف دي
+    const part = rowsHtml.slice(i, i + CHUNK);
+    i += part.length;
+    tbody.insertAdjacentHTML('beforeend', part.join(''));
+    if(i < rowsHtml.length) requestAnimationFrame(step);
+    else { delete tbody.dataset.rendering; window.__smissRenderDoneAt = performance.now(); }
+  };
+  step();
 }
 
 async function smissConfirmDelivery(id, branch, snf){
