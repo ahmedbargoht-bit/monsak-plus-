@@ -3,6 +3,7 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.14 | 2026-12-11 | شاشة مرتجعات المبيعات: فحص الزيارة بقى من دالة السيرفر mt_sret_visit_match بدل تنزيل كل التوريدات والمرتجعات — الطلبات 6 → 2، وفحص الزيارة 695ms → 210ms، ومن الكليك للأرقام 1,198ms → 772ms (أكتوبر، 3 تشغيلات، نفس الجهاز)، ورد الدالة 42,089 بايت بدل 308,761. الدلالة بقت أول زيارة >= تاريخ البلاغ زي ما اختار: 461 صف من 511 اتغير تاريخ الزيارة المعروض في أكتوبر و29 من 78 في نوفمبر، ونص الحالة والـKPI زي ما هم (0 اختلاف صف بصف على الشهرين). ولو النداء فشل بقى يظهر على الشاشة بـmtFault بدل ما كان صامت.
   v5.13 | 2026-12-11 | شاشة نواقص المبيعات: الجدول بيترسم على دفعات 400 صف بدل innerHTML واحد لكل الصفوف — أول صفوف تظهر بدل ما الشاشة تتجمد لحد ما 2721 صف يخلصوا. الجدول النهائي مطابق حرف بحرف (البصمة زي ما هي)، وفيه حماية إن رسمة أقدم تتوقف لو واحدة أحدث بدأت.
   v5.12 | 2026-12-11 | شاشة نواقص المبيعات بقت مستثناة من التحديث الخلفي زي المرتجعات: وهي مفتوحة كان refreshAll بيعيد تنزيل missing كاملة (~6000 صف / 3.4 ميجا) + visits/attendance/location/messages كل 5 دقايق وعند الـfocus، ومن غير أي فايدة لأن الشاشة بتقرا بنفسها. اتأكدت إن مفيش أي حاجة بتعيد رسم الشاشة من refreshAll (renderCurrentPanel ملهاش case ليها، وsmissLoad مابتنشاش من أي مؤقّت) — ده توفير بايتات بس، والأرقام زي ما هي.
   v5.11 | 2026-12-11 | الشاشتين (مرتجعات/نواقص المبيعات): اسم خط السير لكل صف بقى من Map واحد بيتبني مرة في التحميل بدل بحث خطّي على ADMIN_ROUTES_DATA لكل صف — نفس النتيجة بالحرف (أول تطابق محفوظ)، البصمة زي ما هي.
@@ -35374,38 +35375,32 @@ async function sretLoad(){
   // فاتورة (توريد أو مرتجع) لنفس الفرع بتاريخ >= تاريخ بلاغ المرتجع نفسه (created_at) — يعني
   // "زيارة حصلت بعد ما المرتجع اتبلّغ عنه"، مش أي زيارة قديمة قبل كده.
   const branchesInView = new Set(dedupData.map(r=>(r.branch||'').trim()).filter(Boolean));
-  const visitMap = {}; // branch -> [تواريخ فواتير]
+  const visitById = {}; // return_id -> تاريخ أول زيارة >= تاريخ البلاغ
   if(branchesInView.size){
     try{
       const H2 = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-      const [delData, retInvData] = await Promise.all([
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=branch_name,delivery_date${mtLiveQS('sales_deliveries')}&delivery_date=gte.${from}`, H2),
-        fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_returns?select=branch_name,return_date${mtLiveQS('sales_returns')}&return_date=gte.${from}`, H2),
-      ]);
-      (Array.isArray(delData)?delData:[]).forEach(d=>{
-        const b=(d.branch_name||'').trim(); if(!b || !branchesInView.has(b) || !d.delivery_date) return;
-        (visitMap[b] ||= []).push(d.delivery_date);
+      // v5.14: الزيارة بقت من دالة السيرفر mt_sret_visit_match (صف لكل مرتجع + أول زيارة >= تاريخ البلاغ)
+      // بدل تنزيل كل التوريدات والمرتجعات من أول الشهر. نفس منطق lastVisitAfter بالحرف: نفس المرشحين
+      // (توريد + مرتجع رسمي + pulled_at)، أول زيارة بدل آخر زيارة.
+      const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_sret_visit_match`, {
+        method:'POST',
+        headers:{'Content-Type':'application/json', ...H2},
+        body: JSON.stringify({ p_from: from, p_to: to })
       });
-      (Array.isArray(retInvData)?retInvData:[]).forEach(d=>{
-        const b=(d.branch_name||'').trim(); if(!b || !branchesInView.has(b) || !d.return_date) return;
-        (visitMap[b] ||= []).push(d.return_date);
+      if(!rpcRes.ok) throw new Error('HTTP ' + rpcRes.status);
+      const matchRows = await rpcRes.json();
+      (Array.isArray(matchRows)?matchRows:[]).forEach(m=>{
+        if(m && m.return_id != null && m.visit_date != null) visitById[m.return_id] = m.visit_date;
       });
-    }catch(e){ console.error('[sretLoad visitMap]', e); }
+    }catch(e){ mtFault('شاشة المرتجعات','فحص الزيارة (mt_sret_visit_match)',e); }
   }
   // بيرجع أحدث دليل زيارة للفرع ده بتاريخ >= تاريخ بلاغ المرتجع، أو null لو مفيش.
   // المصادر: (1) فواتير التوريد/المرتجع الرسمية لنفس الفرع (visitMap)، (2) تاريخ تعامل المندوب
   // مع المرتجع ده نفسه (pulled_at) — ده بيتسجل لما يضغط "تم الرفع" أو حتى "مش موجود/جزء/سبب
   // آخر"، وهو دليل زيارة مباشر أقوى من الفواتير، ومش لازم يكون معاه فاتورة توريد/مرتجع رسمية في
   // نفس الزيارة (ممكن يكون راح يسحب المرتجع بس من غير ما يعمل فاتورة تانية في نفس الوقفة).
-  const lastVisitAfter = (branch, createdAt, ownPulledAt) => {
-    const dates = [...(visitMap[(branch||'').trim()]||[])];
-    if(ownPulledAt) dates.push(ownPulledAt);
-    if(!dates.length) return null;
-    const createdDateOnly = String(createdAt||'').slice(0,10);
-    const after = dates.filter(d => String(d).slice(0,10) >= createdDateOnly);
-    if(!after.length) return null;
-    return after.sort().slice(-1)[0];
-  };
+  const lastVisitAfter = (id) => (visitById[id] != null ? visitById[id] : null);
+
 
   const pending  = dedupData.filter(r=>!r.pulled);
   const done     = dedupData.filter(r=>r.pulled);
@@ -35442,7 +35437,7 @@ async function sretLoad(){
 
     // ✅ هل المندوب زار الفرع فعليًا بعد بلاغ المرتجع؟ (فاتورة توريد أو مرتجع رسمية بعد created_at) —
     // ده مؤشر منفصل عن "تم الرفع": ممكن المندوب يزور الفرع (فاتورة عادية) من غير ما يسحب المرتجع.
-    const lastVisit = lastVisitAfter(r.branch, r.created_at, r.pulled_at);
+    const lastVisit = lastVisitAfter(r.id);
     const visitLine = lastVisit
       ? `<div style="font-size:9px;color:#1A7A4A;margin-top:2px">✅ تمت الزيارة يوم ${fmtDate(lastVisit)}</div>`
       : `<div style="font-size:9px;color:#B91C1C;margin-top:2px">⚠️ مفيش زيارة مسجلة بعد</div>`;
