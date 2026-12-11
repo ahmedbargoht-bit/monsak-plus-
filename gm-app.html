@@ -3,6 +3,7 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.15 | 2026-12-11 | حد الأرشيف بقى مقروء من السيرفر (mtArchiveBoundary: مفيش 60 ولا 90 مكتوبين في الكود) + شاشة أرشيف البيانات القديمة بتعرض جداول MT المؤرشفة (2025) وبتفتح على مدى الأرشيف نفسه
   v5.14 | 2026-12-11 | شاشة مرتجعات المبيعات: فحص الزيارة بقى من دالة السيرفر mt_sret_visit_match بدل تنزيل كل التوريدات والمرتجعات — الطلبات 6 → 2، وفحص الزيارة 695ms → 210ms، ومن الكليك للأرقام 1,198ms → 772ms (أكتوبر، 3 تشغيلات، نفس الجهاز)، ورد الدالة 42,089 بايت بدل 308,761. الدلالة بقت أول زيارة >= تاريخ البلاغ زي ما اختار: 461 صف من 511 اتغير تاريخ الزيارة المعروض في أكتوبر و29 من 78 في نوفمبر، ونص الحالة والـKPI زي ما هم (0 اختلاف صف بصف على الشهرين). ولو النداء فشل بقى يظهر على الشاشة بـmtFault بدل ما كان صامت.
   v5.13 | 2026-12-11 | شاشة نواقص المبيعات: الجدول بيترسم على دفعات 400 صف بدل innerHTML واحد لكل الصفوف — أول صفوف تظهر بدل ما الشاشة تتجمد لحد ما 2721 صف يخلصوا. الجدول النهائي مطابق حرف بحرف (البصمة زي ما هي)، وفيه حماية إن رسمة أقدم تتوقف لو واحدة أحدث بدأت.
   v5.12 | 2026-12-11 | شاشة نواقص المبيعات بقت مستثناة من التحديث الخلفي زي المرتجعات: وهي مفتوحة كان refreshAll بيعيد تنزيل missing كاملة (~6000 صف / 3.4 ميجا) + visits/attendance/location/messages كل 5 دقايق وعند الـfocus، ومن غير أي فايدة لأن الشاشة بتقرا بنفسها. اتأكدت إن مفيش أي حاجة بتعيد رسم الشاشة من refreshAll (renderCurrentPanel ملهاش case ليها، وsmissLoad مابتنشاش من أي مؤقّت) — ده توفير بايتات بس، والأرقام زي ما هي.
@@ -8621,8 +8622,8 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
             <div>
               <h2><i class="ti ti-archive" style="color:var(--gold)"></i> أرشيف البيانات القديمة</h2>
               <p style="font-size:11px;color:var(--text2)">
-                البيانات اللي عمرها أكتر من 90 يوم بتتنقل تلقائيًا كل ليلة لجداول أرشيف منفصلة عشان تفضل لوحة التحكم سريعة.
-                البيانات مش بتتمسح خالص — تقدر تدوّر عليها هنا في أي وقت بتحديد فترة تاريخ.
+                البيانات اللي بتعدّي حد الأرشيف بتتنقل تلقائيًا كل ليلة لجداول أرشيف منفصلة عشان تفضل لوحة التحكم سريعة.
+                الحد بيتقرا من السيرفر (أول صف حي في كل جدول) — مش رقم ثابت في الكود. البيانات مش بتتمسح خالص.
               </p>
             </div>
           </div>
@@ -8631,10 +8632,13 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:end">
               <div style="flex:1;min-width:180px">
                 <label style="font-size:11px;color:var(--text2);display:block;margin-bottom:4px">الجدول</label>
-                <select id="sarc-table" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;font-family:Cairo,sans-serif;font-size:12px">
+                <select id="sarc-table" onchange="salesArchiveInitDates(true)" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;font-family:Cairo,sans-serif;font-size:12px">
                   <option value="products">الأصناف (products)</option>
                   <option value="sales_deliveries">فواتير التوريد</option>
                   <option value="sales_returns">فواتير المرتجع</option>
+                  <option value="tamr_sales_invoices">فواتير MT (tamr_sales_invoices)</option>
+                  <option value="tamr_sales_items">أصناف فواتير MT (tamr_sales_items)</option>
+                  <option value="tamr_sales_returns">مرتجعات MT (tamr_sales_returns)</option>
                 </select>
               </div>
               <div style="min-width:150px">
@@ -16959,6 +16963,49 @@ function mtLiveParams(table){
 }
 
 // ════════════════════════════════════════════════════════════════════
+// v5.15 — حد الأرشيف: مصدر واحد لأول تاريخ موجود فعلاً في الجدول الحي.
+// مفيش رقم مكتوب بالإيد (لا 60 ولا 90): الحد بيتقرا من السيرفر (min dateField
+// في الجدول الحي)، وأي شاشة عايزة تعرف "الفترة دي جوه الأرشيف؟" بتسأل الدالة دي.
+// السبب: الجدول الحي اتقص عند 2026-10-12 والكود كان لسه بيقول 90،
+// فأي شاشة كانت هتحسب الحد غلط.
+// ════════════════════════════════════════════════════════════════════
+const MT_BOUNDARY_TTL = 10*60*1000;   // 10 دقايق — الحد بيتغيّر مرة كل ليلة
+const _mtBoundaryCache = {};
+function mtBoundaryH(){ return {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}; }
+// أول تاريخ موجود فعلاً في الجدول الحي (YYYY-MM-DD)، أو null لو الجدول فاضي أو القراءة فشلت
+async function mtArchiveBoundary(table, dateField){
+  const key = String(table||'')+'|'+String(dateField||'');
+  const hit = _mtBoundaryCache[key];
+  if(hit && (Date.now()-hit.at) < MT_BOUNDARY_TTL) return hit.v;
+  let v = null;
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}?select=${encodeURIComponent(dateField)}&order=${encodeURIComponent(dateField)}.asc.nullslast&limit=1`,{headers:mtBoundaryH()});
+    if(r.ok){ const j = await r.json(); const s = (j && j[0] && j[0][dateField]) ? String(j[0][dateField]) : ''; v = s ? s.slice(0,10) : null; }
+  }catch(e){ v = null; }
+  _mtBoundaryCache[key] = {at:Date.now(), v};
+  return v;
+}
+// هل الفترة دي بتبدأ قبل حد الأرشيف؟ (يعني جزء منها في الأرشيف ومش في الجدول الحي)
+function mtPeriodInArchive(from, boundary){
+  if(!from || !boundary) return false;
+  return String(from).slice(0,10) < String(boundary).slice(0,10);
+}
+// مدى الأرشيف الفعلي لجدول — لشاشة الأرشيف بس (مش مدى الجدول الحي)
+async function mtArchiveRange(table, dateField){
+  const out = {min:null, max:null};
+  try{
+    const f = encodeURIComponent(dateField);
+    const [a,b] = await Promise.all([
+      fetch(`${SUPABASE_URL}/rest/v1/${table}?select=${f}&order=${f}.asc.nullslast&limit=1`,{headers:mtBoundaryH()}),
+      fetch(`${SUPABASE_URL}/rest/v1/${table}?select=${f}&order=${f}.desc.nullslast&limit=1`,{headers:mtBoundaryH()})
+    ]);
+    if(a.ok){ const j=await a.json(); out.min = (j && j[0] && j[0][dateField]) ? String(j[0][dateField]).slice(0,10) : null; }
+    if(b.ok){ const j=await b.json(); out.max = (j && j[0] && j[0][dateField]) ? String(j[0][dateField]).slice(0,10) : null; }
+  }catch(e){ console.warn('[mtArchiveRange]', e); }
+  return out;
+}
+
+// ════════════════════════════════════════════════════════════════════
 // v5.4 — مصدر واحد لفشل القراءات (mtFault): أي قراءة بتفشل لازم تبان
 // على الشاشة، مش تتحول لصفر أو لجدول فاضي بيقول "مفيش بيانات".
 // السبب: catch فاضي كان بيخلي الشاشة تعرض رقم واثق وهو غلط.
@@ -17408,9 +17455,10 @@ async function loadStaticData(){
   // products جدول بيكبر يوميًا (كل فحص صنف في كل زيارة = صف) — تحميله كامل بترتيب تصاعدي
   // كان بيوصل لحد أقصى 50000 صف ويوقف، وبما إن الترتيب تصاعدي كان بيقطع بالظبط أحدث الصفوف
   // (أحدث فحوصات الأصناف) من الكاش، فتاب الأصناف/انتهاء الصلاحية/راكد كانوا بيفتقدوا بيانات
-  // حديثة بصمت. الحل: نحمّل بس آخر 90 يوم بترتيب تنازلي (الأحدث أول) — أسرع وبيضمن وصول
+  // حديثة بصمت. الحل: نحمّل بس نافذة زمنية بترتيب تنازلي (الأحدث أول) — أسرع وبيضمن وصول
   // أحدث البيانات دايمًا حتى لو الجدول كبر أكتر من الحد الأقصى.
-  // 11/12/2026: products اتشال من التحميل التلقائي. كل صفوف الجدول (73,009) جوه آخر 90 يوم،
+  // 11/12/2026: products اتشال من التحميل التلقائي. الجدول الحي مافيهوش غير صفوف آخر حد الأرشيف —
+  // والحد ده بيتقرا من mtArchiveBoundary، مش رقم ثابت في الكود،
   // والحمولة الكاملة كانت ~34 ميجا على كل تحديث — مش مقبول على موبايل في الميدان. كل شاشة
   // بتحتاجه بقت تجيب اللي تحتاجه بس: عدّ من السيرفر (mtCount) أو تحميل بالفلتر عند الطلب.
   const [branches,coord_route_assignments] = await Promise.all([
@@ -17424,7 +17472,7 @@ async function loadStaticData(){
 
 // ══════════════════════════════════════════════════════════════
 // أرشيف البيانات القديمة — بيانات products/sales_deliveries/sales_returns
-// اللي عمرها أكتر من 90 يوم بتتنقل تلقائيًا كل ليلة (job في Supabase) لجداول
+// اللي بتعدّي حد الأرشيف بتتنقل تلقائيًا كل ليلة (job في Supabase) لجداول
 // *_archive منفصلة بدل ما تفضل متراكمة في الجداول الحية اللي التطبيق بيحملها
 // يوميًا. الشاشة دي بس للاطّلاع عند الحاجة — بتجيب البيانات مباشرة عند الطلب
 // بفترة تاريخ إجبارية، ومش محملة تلقائي مع باقي بيانات لوحة التحكم.
@@ -17447,16 +17495,44 @@ const SARC_CONFIG = {
     cols:[['invoice_number','رقم الفاتورة'],['rep_name','المندوب'],['branch_name','الفرع'],
           ['client_name','العميل'],['invoice_type','النوع'],['total_net','الصافي'],
           ['return_date','تاريخ المرتجع'],['status','الحالة']]
+  },
+  // v5.15: جداول MT المؤرشفة — 2025 كله هنا ومفيش صف واحد منه في الجدول الحي (الأرقام في تقرير الخريطة)
+  tamr_sales_invoices:{
+    table:'tamr_sales_invoices_archive', dateField:'invoice_date',
+    cols:[['invoice_no','رقم الفاتورة'],['invoice_date','التاريخ'],['customer','العميل'],['branch','الفرع'],
+          ['rep','المندوب'],['gross','الإجمالي'],['discount','الخصم'],['tax','الضريبة'],['net','الصافي']]
+  },
+  tamr_sales_items:{
+    table:'tamr_sales_items_archive', dateField:'invoice_date',
+    cols:[['invoice_no','رقم الفاتورة'],['invoice_date','التاريخ'],['customer','العميل'],['branch','الفرع'],
+          ['item','الصنف'],['qty_carton','كرتونة'],['qty_piece','قطعة'],['price_piece','سعر القطعة'],['total','الإجمالي']]
+  },
+  tamr_sales_returns:{
+    table:'tamr_sales_returns_archive', dateField:'invoice_date',
+    cols:[['invoice_no','رقم الفاتورة'],['invoice_date','التاريخ'],['customer','العميل'],['branch','الفرع'],
+          ['item','الصنف'],['qty_carton','كرتونة'],['qty_piece','قطعة'],['total','الإجمالي']]
   }
 };
 
-function salesArchiveInitDates(){
+// v5.15: التاريخ الافتراضي بقى مدى الأرشيف نفسه (مقروء من السيرفر) بدل 91/180 يوم مكتوبين بالإيد.
+// force=true بيتنادى لما المستخدم يغيّر الجدول — عشان الفترة تتظبط على الجدول الجديد بدل ما تفضل فاضية.
+async function salesArchiveInitDates(force){
   const fromEl=document.getElementById('sarc-from'), toEl=document.getElementById('sarc-to');
-  if(!fromEl || fromEl.value) return; // متعمل مرة واحدة بس لو الحقول فاضية
-  const to = new Date(Date.now() - 91*24*60*60*1000);
-  const from = new Date(to.getTime() - 180*24*60*60*1000);
-  toEl.value = to.toISOString().slice(0,10);
-  fromEl.value = from.toISOString().slice(0,10);
+  if(!fromEl || !toEl) return;
+  if(!force && fromEl.value && toEl.value) return; // متعمل مرة واحدة بس لو الحقول فاضية
+  const key = document.getElementById('sarc-table')?.value;
+  const cfg = SARC_CONFIG[key];
+  if(!cfg) return;
+  const range = await mtArchiveRange(cfg.table, cfg.dateField);
+  const msgEl = document.getElementById('sarc-msg');
+  if(range.min && range.max){
+    fromEl.value = range.min;
+    toEl.value   = range.max;
+    if(msgEl){ msgEl.textContent = 'مدى الأرشيف في ' + cfg.table + ': ' + range.min + ' → ' + range.max; msgEl.style.color='var(--text2)'; }
+  } else {
+    fromEl.value=''; toEl.value='';
+    if(msgEl){ msgEl.textContent = 'مفيش صفوف في ' + cfg.table + ' لسه — الأرشيف ده فاضي.'; msgEl.style.color='#8A6D2F'; }
+  }
 }
 
 function salesArchiveClear(){
