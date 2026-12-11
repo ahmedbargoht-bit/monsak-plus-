@@ -1,4 +1,12 @@
-<!-- mansek-app.html v7.3 — 2026-12-11 -->
+<!-- mansek-app.html v7.4 — 2026-12-11 -->
+<!--
+  v7.4 — base md5 19f14ff8a0cddcffaaaef91ffb367f03 (v7.3)
+  1) قراءة الصلاحية: الأندبوينت بيرجّع 500 صف كحد أقصى للفرع وبيتجاهل offset (اتأكد بنداء
+     حقيقي: offset=500 رجّع نفس الـ500 صف). القراءة بقت بتحاول تكمّل بعد السقف، ولو
+     ماقدرتش بترجّع capped:true — وبعدها شريط تحذير فوق الشاشة وسطر جوه البوب-أب نفسه.
+     قبل كده كانت 500 صف بتتقرا كأنها القايمة الكاملة، والحماية العامة (1000 صف) مابتنطقش.
+  مفيش أي تغيير تاني. التنبيهات لسه مقفولة بـEXPIRY_ALERTS_ON=false زي v7.1.
+-->
 <!--
   v7.3 — base md5 26ce5b9de59ffa0b50d4f321b287e989 (v7.2)
   1) استثناء الموقع: قراءة حكم المشرف بقت تقبل الشكلين — لو الـaction رجّع مصفوفة بناخد
@@ -1438,6 +1446,46 @@ const mtApi = (() => {
     }
     return {rows: all, capped: true};
   }
+  // ── v7.4: قراءة الصلاحية على صفحات — السقف الحقيقي 500 صف للفرع ──
+  const EXPIRY_CAP = 500;
+  async function _expiryProductsAll(route, branch){
+    const base = new URL(`${_baseUrl}/api-visits`);
+    base.searchParams.set('action', 'expiry-products');
+    if(route)  base.searchParams.set('route', route);
+    if(branch) base.searchParams.set('branch', branch);
+
+    async function fetchPage(offset){
+      const u = new URL(base.toString());
+      if(offset){
+        u.searchParams.set('limit', String(PAGE_ROWS));
+        u.searchParams.set('offset', String(offset));
+      }
+      const r = await fetch(u.toString(), {headers:{'x-app-key':_appKey,'Content-Type':'application/json'}});
+      if(!r.ok) throw new MtApiError('HTTP ' + r.status, r.status, 'api-visits', 'expiry-products');
+      const j = await r.json();
+      return Array.isArray(j) ? j : [];
+    }
+
+    const first = await fetchPage(0);
+    const seen = new Set(first.map(x => JSON.stringify(x)));
+    const rows = first.slice();
+    let capped = false;
+
+    // بنحاول نكمّل بس لو الصفحة الأولى وصلت للسقف — أقل من كده مش ممكن تكون مقصوصة
+    if(rows.length >= EXPIRY_CAP){
+      for(let page = 0; page < 20; page++){
+        let part;
+        try{ part = await fetchPage(rows.length); }
+        catch(e){ capped = true; break; }
+        if(!part.length) break;                                  // خلصت خلاص
+        const fresh = part.filter(x => !seen.has(JSON.stringify(x)));
+        if(!fresh.length){ capped = true; break; }               // الأندبوينت بيتجاهل offset
+        fresh.forEach(x => { seen.add(JSON.stringify(x)); rows.push(x); });
+        if(part.length < EXPIRY_CAP) break;                      // صفحة ناقصة = آخر صفحة
+      }
+    }
+    return {rows, capped, cap: EXPIRY_CAP};
+  }
   function _warnCut(){
     const msg = 'البيانات راجعة مقصوصة عند ' + PAGE_ROWS + ' صف — الأرقام اللي على الشاشة مش كاملة';
     try{ if(typeof window.sbGuardWarn === 'function') window.sbGuardWarn(msg); }
@@ -1631,7 +1679,9 @@ const mtApi = (() => {
     },
     /** أصناف صلاحية */
     expiryProducts(route, branch) {
-      return call('api-visits', 'expiry-products', { route, branch });
+      // v7.4: الأندبوينت بيرجّع 500 صف كحد أقصى وبيتجاهل offset (اتأكد بنداء حقيقي).
+      // بنجرّب نكمّل بعد السقف، ولو ماقدرناش بنرجّع capped:true بدل ما الشاشة تفترض إنها كاملة.
+      return _expiryProductsAll(route, branch);
     },
     /** حفظ ناقص — POST */
     saveMissing(data) {
@@ -8380,7 +8430,11 @@ async function checkExpiryAlerts(branch){
     // جيب أحدث تسجيل لكل صنف في نفس الفرع المختار بس (مش خط السير كله)
     // v7: الشاشة كانت ميتة — sbSelect('products') مالوش مسار. النداء الموجود في الملف:
     const _expRows = await mtApi.visits.expiryProducts(cu.route, branch);
-    const all = Array.isArray(_expRows) ? _expRows : [];
+    const all = Array.isArray(_expRows) ? _expRows : (_expRows && Array.isArray(_expRows.rows) ? _expRows.rows : []);
+    // v7.4: السقف 500 صف للفرع — لو وصلناه ومقدرناش نكمّل، بنقولها بدل ما نعرض قايمة ناقصة كأنها كاملة
+    const _expCapped = !!(_expRows && _expRows.capped);
+    const _expCap    = (_expRows && _expRows.cap) || 0;
+    if(_expCapped) _warnExpiryCut(all.length, _expCap);
     if(!all.length) return;
 
     // نجيب أحدث تسجيل لكل صنف — الأحدث بالتاريخ، مش أول صف في الرد
@@ -8406,19 +8460,33 @@ async function checkExpiryAlerts(branch){
     alerts.sort((a,b) => a.status.diff - b.status.diff);
 
     // عرض التنبيه
-    showExpPopup(alerts);
+    showExpPopup(alerts, _expCapped, _expCap);
   }catch(e){
     console.warn('expiry check error:', e);
   }
 }
 
-function showExpPopup(alerts){
+function _warnExpiryCut(n, cap){
+  const msg = 'قايمة الصلاحية راجعة ' + n + ' صف بس (سقف السيرفر ' + (cap || 500) + ' للفرع) — ممكن أصناف تكون ناقصة من التنبيه';
+  try{ if(typeof window.sbGuardWarn === 'function') window.sbGuardWarn(msg); }
+  catch(e){ console.warn('sbGuardWarn failed:', e); }
+  console.warn('[expiry] ' + msg);
+}
+
+function showExpPopup(alerts, capped, cap){
   const body = document.getElementById('exp-popup-body');
   const urgent  = alerts.filter(a => a.status.diff <= 0);
   const warning = alerts.filter(a => a.status.diff > 0 && a.status.diff <= 2);
   const watch   = alerts.filter(a => a.status.diff > 2);
 
   let html = '';
+
+  // v7.4: لو القايمة مقصوصة، التنبيه نفسه بيقولها — مش بس الكونسول
+  if(capped){
+    html += `<div style="background:#FFF3E0;border:1px solid #E65100;border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:11px;line-height:1.7;color:#8B4020">
+      ⚠️ <b>القايمة مقصوصة</b> — السيرفر بيرجّع أول ${cap || 500} تسجيل بس للفرع، فممكن أصناف تكون ناقصة من التنبيه ده.
+    </div>`;
+  }
 
   if(urgent.length){
     html += `<div style="font-size:11px;font-weight:700;color:#B71C1C;margin-bottom:6px;margin-top:4px">🔴 منتهية أو تنتهي هذا الشهر (${urgent.length})</div>`;
@@ -9738,7 +9806,7 @@ function checkWeeklyMotivationalPopup(){
   font-family:monospace;pointer-events:none;z-index:9999;
   letter-spacing:1px;user-select:none;
   border:1px solid #F0A50040;backdrop-filter:blur(4px)">
-  v7.3
+  v7.4
 </div>
 <!-- Modal checklist الانصراف -->
 <div id="modal-checkout-check" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;align-items:center;justify-content:center;padding:20px">
