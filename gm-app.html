@@ -3,6 +3,7 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.2 | 2026-12-11 | تصحيح أرقام المرتجعات: استبعاد الصفوف الملغية في كل قراءة بتغذي رقم معروض + فلتر الحذف الناعم في رصيد المندوبين
   v5.1 | 2026-12-11 | sbGuard v3: مفيش قراءة بتقف عند 1000 صف (تصحيح sb() + شيل السقوف) + العدّ من السيرفر بدل تنزيل 73 ألف صف + فحص ذاتي
   v5.0 | 2026-12-11 | MT-AUTH: توكن المستخدم في الهيدر (SB_TOKEN) + دالة دخول Supabase Auth مقفولة بـ MT_USE_AUTH
   v4.9 | 2026-07-01 | صيانة: حذف دوال مكررة، إصلاح badge interval
@@ -15223,12 +15224,13 @@ function exportReturnsPDF(onlySelected){
 // تحديث badge عند تحميل الإدارة
 async function adminCheckReturnsBadge(){
   try{
-    const res=await fetch(`${SUPABASE_URL}/rest/v1/returns?status=eq.new&select=id&limit=1`,
+    // 11/12/2026: استبعاد الملغي — كان بيعدّ 443 بدل 352
+    const res=await fetch(`${SUPABASE_URL}/rest/v1/returns?status=eq.new&superseded_at=is.null&select=id&limit=1`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'count=exact'}});
     const cr=(res.headers.get('content-range')||'').split('/')[1];
     let count;
     if(res.ok && cr && cr!=='*') count=+cr||0;
-    else { const r2=await fetch(`${SUPABASE_URL}/rest/v1/returns?status=eq.new&select=id`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}); const d=await r2.json(); count=Array.isArray(d)?d.length:0; }
+    else { const r2=await fetch(`${SUPABASE_URL}/rest/v1/returns?status=eq.new&superseded_at=is.null&select=id`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}); const d=await r2.json(); count=Array.isArray(d)?d.length:0; }
     const badge=document.getElementById('nav-ret-badge');
     if(badge){badge.textContent=count;badge.style.display=count?'':'none';}
   }catch(e){}
@@ -19880,7 +19882,7 @@ async function lbFetchExtra(forceRefresh){
   // lbBalanceAccuracyCriterion) تتم في نفس مدى البيانات المتاحة فعليًا.
   const deliveriesFrom = new Date(Date.now() - 90*24*60*60*1000).toISOString().slice(0,10);
   const [ret, rat, del, prod] = await Promise.all([
-    sb('returns', {}, {limit:1000, allPages:true}).catch(()=>[]),
+    sb('returns', {superseded_at:'is.null'}, {limit:1000, allPages:true}).catch(()=>[]),
     sb('coordinator_weekly_ratings', {}, {limit:1000, allPages:true}).catch(()=>[]),
     sb('sales_deliveries', {delivery_date:'gte.'+deliveriesFrom, deleted_at:'is.null'}, {limit:2000, allPages:true}).catch(()=>[]),
     // 11/12/2026: مبنزّلش products هنا خلاص — 73,009 صف (~34 ميجا) على موبايل في الميدان غير
@@ -20665,7 +20667,9 @@ async function filterLocations(){
     window._locReturnsRangeKey = rangeKey;
     try{
       const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-      window._locReturnsCache = await fetchAllRows(`${SUPABASE_URL}/rest/v1/returns?select=name,created_at`, H).catch(()=>[]);
+      // 11/12/2026: superseded_at=is.null — الصفوف الملغية (النسخ اللي اتعوّضت) كانت بتتعدّ
+      // مرتجعات، فعمود "المرتجعات" كان بيطلع أضعاف الرقم الحقيقي (نوفمبر: 1,605 بدل 78).
+      window._locReturnsCache = await fetchAllRows(`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&select=name,created_at`, H).catch(()=>[]);
     }catch(e){ window._locReturnsCache = []; }
   }
   const returnsCountByName = countByName(window._locReturnsCache);
@@ -45817,7 +45821,9 @@ async function repbalLoad(){
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&resolved=eq.false&diff=neq.0&order=created_at.desc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&archived_at=is.null&select=*&order=created_at.desc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${encList})&deleted_at=is.null&select=id,rep_name,items,delivery_date,created_at,branch_name,invoice_number`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encList})&select=rep_name,items,return_date,receipt_status,created_at`),
+    // 11/12/2026: deleted_at=is.null — كانت القراءة الوحيدة في اللوحة اللي بتقرا sales_returns
+    // من غير فلتر الحذف الناعم، فمرتجعات محذوفة (22 صف لسه "معلّق" = 625 وحدة) كانت بتزوّد رصيد العربية.
+    fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encList})&deleted_at=is.null&select=rep_name,items,return_date,receipt_status,created_at`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.approved&select=id,rep_name,items,decided_at,created_at,issued_items,received_items,receipt_status,received_at`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_balance_adjustments?rep_name=in.(${encList})&select=rep_name,snf,qty_delta,created_at,reason,adjusted_by`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&select=rep_name,created_at&order=created_at.asc`),
@@ -54609,7 +54615,7 @@ async function sevLoadContext(){
   // النقص/سحب المرتجع بيتسجلوا فعليًا من تطبيقات فريق المبيعات، بس بنتابعهم هنا كمؤشر متابعة)
   const missingRows = await fetch(`${SUPABASE_URL}/rest/v1/missing?select=id,name,grp,created_at,status&created_at=gte.${start}T00:00:00&created_at=lte.${end}T23:59:59&limit=10000`,{headers:H})
     .then(r=>r.ok?r.json():[]).catch(()=>[]);
-  const returnsRows = await fetch(`${SUPABASE_URL}/rest/v1/returns?select=id,name,grp,created_at,status&created_at=gte.${start}T00:00:00&created_at=lte.${end}T23:59:59&limit=10000`,{headers:H})
+  const returnsRows = await fetch(`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&select=id,name,grp,created_at,status&created_at=gte.${start}T00:00:00&created_at=lte.${end}T23:59:59&limit=10000`,{headers:H})
     .then(r=>r.ok?r.json():[]).catch(()=>[]);
 
   return {
