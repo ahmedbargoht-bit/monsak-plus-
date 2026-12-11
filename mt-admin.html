@@ -3,6 +3,7 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.1 | 2026-12-11 | sbGuard v3: مفيش قراءة بتقف عند 1000 صف (تصحيح sb() + شيل السقوف) + العدّ من السيرفر بدل تنزيل 73 ألف صف + فحص ذاتي
   v5.0 | 2026-12-11 | MT-AUTH: توكن المستخدم في الهيدر (SB_TOKEN) + دالة دخول Supabase Auth مقفولة بـ MT_USE_AUTH
   v4.9 | 2026-07-01 | صيانة: حذف دوال مكررة، إصلاح badge interval
   v4.8 | 2026-06-30 | يومية المندوب: عكس ترتيب اسم الفرع / الإدارة الأم
@@ -164,16 +165,23 @@ span.spinner::after{display:none}
 <meta charset="UTF-8"/>
 
 <script id="sb-guard">
-/* ══ حماية من حد الـ 1000 صف بتاع Supabase (sbGuard v2) ══
-   Supabase بيقص أي رد عند 1000 صف من غير أي رسالة — ده بيخلي التقارير تطلع ناقصة.
-   الحماية دي بتشتغل على كل طلبات القراءة (جداول + دوال RPC):
-   • لو الطلب مفيهوش limit، أو فيه limit ≥ 1000، والرد رجع 1000 صف بالظبط
-     → بنجيب الباقي صفحة صفحة (بترتيب ثابت) ونرجّع الكل في رد واحد.
-   • الطلبات اللي فيها offset أو Range (بتقسّم لوحدها) أو limit أصغر من 1000 (مقصود) بتعدّي زي ما هي.
-   • لو أي صفحة فشلت → بنرجّع الرد الأصلي ونكتب تحذير في الكونسول. */
+/* ══ sbGuard v3 (2026-12-11) — كل قراءة بترجع كل صفوفها ══
+   Supabase بيقص أي رد عند 1000 صف من غير أي رسالة.
+   v2 كانت بتكمّل بس لو الرد رجع 1000 صف بالظبط، فكانت بتعدّي أي قراءة حدّها أقل من كده
+   (limit=500 / 200 / 50) وتقطعها في السكوت — ودي كانت الثغرة.
+   v3: أي رد بيرجع صفوف بعدد يساوي حدّ الطلب → بنسأل السيرفر عن العدد الحقيقي، ولو أكبر
+   بنكمّل صفحة صفحة لحد آخر صف. مفيش قراءة بتقف عند حدّها.
+   الاستثناء الوحيد المقصود: هيدر 'x-mt-slice: 1' (عينة زي مساعد AI) أو limit=1 (آخر صف).
+   الفحص الذاتي: window.sbGuardReport() — وأي قراءة تفضل ناقصة بتظهر في الكونسول وعلى الشاشة. */
 (function(){
   if(window.__sbGuard) return; window.__sbGuard = true;
-  var PAGE = 1000, MAX_ROWS = 1000000, _f = window.fetch.bind(window);
+  var VERSION = 'v3', PAGE = 1000, MAX_ROWS = 2000000, MAX_CALLS = 3000;
+  var _f = window.fetch.bind(window);
+  var stats = window.sbGuardStats = {
+    version: VERSION, reads: 0, complete: 0, paged: 0, slices: 0, incomplete: 0, errors: 0,
+    issues: [], sliceUrls: [], startedAt: new Date().toISOString()
+  };
+
   function hget(h, name){
     if(!h) return null; name = name.toLowerCase();
     try{
@@ -183,7 +191,7 @@ span.spinner::after{display:none}
     }catch(e){}
     return null;
   }
-  function withHeader(init, name, val){
+  function hset(init, name, val){
     var src = (init && init.headers) || {}, out = {};
     try{
       if(typeof Headers !== 'undefined' && src instanceof Headers) src.forEach(function(v,k){ out[k]=v; });
@@ -193,6 +201,10 @@ span.spinner::after{display:none}
     out[name] = val;
     var o = {}; for(var k2 in (init||{})) o[k2]=init[k2]; o.headers = out; return o;
   }
+  function getParam(url, key){
+    var m = url.match(new RegExp('[?&]'+key+'=([^&]*)'));
+    return m ? decodeURIComponent(m[1]) : null;
+  }
   function setParam(url, key, val){
     var re = new RegExp('([?&])'+key+'=[^&]*');
     if(re.test(url)) return url.replace(re, '$1'+key+'='+val);
@@ -201,7 +213,8 @@ span.spinner::after{display:none}
   function delParam(url, key){
     return url.replace(new RegExp('([?&])'+key+'=[^&]*&?'), '$1').replace(/[?&]$/, '');
   }
-  // تنبيه ظاهر لو أي طلب قراءة فشل — عشان محدش يفتكر إن البيانات كاملة وهي ناقصة
+  function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+
   var _lastWarn = 0;
   function warnIncomplete(msg){
     try{
@@ -219,9 +232,13 @@ span.spinner::after{display:none}
     }catch(e){}
   }
   window.sbGuardWarn = warnIncomplete;
-  function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+  function noteIssue(url, reason){
+    stats.incomplete++;
+    if(stats.issues.length < 200) stats.issues.push({path: String(url).split('?')[0], reason: reason, at: new Date().toISOString()});
+    console.warn('[sbGuard] قراءة ناقصة:', reason, url);
+  }
+
   async function fRetry(u, i){
-    // 14/11/2026: السيرفر بيتأخر وقت رفع المبيعات فبيقطع الاستعلام (خطأ 500/57014) — نعيد المحاولة مرتين بانتظار أطول قبل ما نطلّع التحذير
     var waits = [1500, 4000];
     for(var k=0;;k++){
       try{
@@ -234,6 +251,57 @@ span.spinner::after{display:none}
       }
     }
   }
+
+  // ترتيب ثابت للصفحات — عشان offset ما يكررش أو يسيب صفوف
+  function stableOrder(url, sample){
+    var base = delParam(url, 'limit');
+    var om = base.match(/[?&]order=([^&]*)/);
+    var have = om ? decodeURIComponent(om[1]).split(',').map(function(s){ return s.split('.')[0].trim(); }) : [];
+    var row = sample || {};
+    var keys = Object.keys(row).filter(function(k){ var v = row[k]; return v === null || typeof v !== 'object'; });
+    var tie = (keys.indexOf('id') >= 0 ? ['id'] : keys).filter(function(k){ return have.indexOf(k) < 0; });
+    if(!tie.length) return base;
+    return setParam(base, 'order', (om ? om[1]+',' : '') + tie.map(encodeURIComponent).join(','));
+  }
+
+  // العدد الحقيقي للصفوف المطابقة للفلتر — طلب صغير جدًا (صف واحد + الهيدر)
+  async function trueTotal(url, init){
+    var u = setParam(delParam(url, 'limit'), 'limit', '1');
+    var i2 = hset(hset(init || {}, 'Prefer', 'count=exact'), 'Range', '0-0');
+    try{
+      var r = await fRetry(u, i2);
+      if(!r.ok) return -1;
+      var cr = r.headers.get('Content-Range') || '';
+      var m = cr.match(/\/(\d+)\s*$/);
+      return m ? +m[1] : -1;
+    }catch(e){ return -1; }
+  }
+
+  async function pullAll(url, init, sample, total){
+    var base = stableOrder(url, sample);
+    var all = [], off = 0, calls = 0;
+    while(off < MAX_ROWS && calls < MAX_CALLS){
+      calls++;
+      var r = await fRetry(setParam(setParam(base, 'limit', PAGE), 'offset', off), init);
+      if(!r.ok) return null;
+      var part = await r.json();
+      if(!Array.isArray(part)) return null;
+      all = all.concat(part);
+      if(part.length < PAGE) break;
+      off += PAGE;
+      if(total > 0 && all.length >= total) break;
+    }
+    if(total > 0 && all.length > total){
+      var seen = {}, uniq = [];
+      for(var i=0;i<all.length;i++){
+        var k = JSON.stringify(all[i]);
+        if(!seen[k]){ seen[k] = 1; uniq.push(all[i]); }
+      }
+      all = uniq;
+    }
+    return all;
+  }
+
   window.fetch = async function(input, init){
     if(typeof input !== 'string' && !(input instanceof URL)) return _f(input, init);
     var url = String(input);
@@ -241,52 +309,62 @@ span.spinner::after{display:none}
     if(!m) return _f(input, init);
     var isRpc = !!m[1], method = String((init && init.method) || 'GET').toUpperCase();
     if(isRpc ? method !== 'POST' : method !== 'GET') return _f(input, init);
-    async function pass(){
-      var r;
-      try{ r = await fRetry(input, init); }catch(e){ if(navigator.onLine !== false) warnIncomplete('الاتصال بالسيرفر اتقطع — في بيانات ماتحملتش'); throw e; }
-      if(!r.ok && (r.status >= 500 || r.status === 400 || r.status === 404)) warnIncomplete('في بيانات ماتحملتش من السيرفر (خطأ '+r.status+')');
-      return r;
-    }
+    stats.reads++;
+
     var h = init && init.headers;
-    if(hget(h,'range') || /[?&]offset=/.test(url)) return pass();
-    var lm = url.match(/[?&]limit=(\d+)/), lim = lm ? +lm[1] : 0;
-    if(lim && lim < PAGE) return pass();
-    var acc = String(hget(h,'accept')||'');
-    if(/vnd\.pgrst\.object|text\/csv/.test(acc)) return pass();
+    var limRaw = getParam(url, 'limit');
+    var lim = limRaw !== null ? (+limRaw || 0) : 0;
+
+    // استثناءات مقصودة: عينة معلَّمة، أو آخر صف واحد
+    if(hget(h, 'x-mt-slice') === '1' || lim === 1){
+      stats.slices++;
+      if(stats.sliceUrls.length < 80) stats.sliceUrls.push(String(url).split('?')[0]);
+      return _f(input, init);
+    }
+    if(hget(h, 'range') || /[?&]offset=/.test(url)) return _f(input, init);
+    var acc = String(hget(h, 'accept') || '');
+    if(/vnd\.pgrst\.object|text\/csv/.test(acc)) return _f(input, init);
+
     var res;
     try{ res = await fRetry(input, init); }
     catch(e){ if(navigator.onLine !== false) warnIncomplete('الاتصال بالسيرفر اتقطع — في بيانات ماتحملتش'); throw e; }
+    if(!res.ok){ if(res.status >= 500 || res.status === 400 || res.status === 404) warnIncomplete('في بيانات ماتحملتش من السيرفر (خطأ '+res.status+')'); return res; }
+
+    var data;
+    try{ data = await res.clone().json(); }catch(e){ return res; }
+    if(!Array.isArray(data) || !data.length){ stats.complete++; return res; }
+
+    var cap = Math.min(lim || PAGE, PAGE);
+    if(data.length < cap){ stats.complete++; return res; }   // الرد أقصر من حدّه = كامل
+
+    // الرد مالي حدّه — نسأل عن العدد الحقيقي قبل ما نحكم
+    var total = await trueTotal(url, init);
+    if(total >= 0 && total <= data.length){ stats.complete++; return res; }
+
+    var all = await pullAll(url, init, data[0], total);
+    if(!all || all.length < data.length){
+      stats.errors++;
+      noteIssue(url, 'تعذّر تحميل باقي الصفوف');
+      warnIncomplete('البيانات ماتحملتش كاملة');
+      return res;
+    }
+    if(total >= 0 && all.length < total){
+      noteIssue(url, 'ناقص ' + (total - all.length) + ' من ' + total);
+      warnIncomplete('البيانات ماتحملتش كاملة');
+    } else {
+      stats.paged++;
+    }
+    return new Response(JSON.stringify(all), {status:200, headers:{'Content-Type':'application/json'}});
+  };
+
+  window.sbGuardReport = function(){
+    var s = window.sbGuardStats;
     try{
-      if(!res.ok){ if(res.status >= 500 || res.status === 400 || res.status === 404) warnIncomplete('في بيانات ماتحملتش من السيرفر (خطأ '+res.status+')'); return res; }
-      var data = await res.clone().json();
-      if(!Array.isArray(data) || data.length !== PAGE) return res;
-      var want = lim || MAX_ROWS;
-      var row = data[0] || {};
-      var keys = Object.keys(row).filter(function(k){ var v=row[k]; return v===null || typeof v!=='object'; });
-      var base = delParam(url, 'limit');
-      var om = base.match(/[?&]order=([^&]*)/);
-      var have = om ? decodeURIComponent(om[1]).split(',').map(function(s){ return s.split('.')[0].trim(); }) : [];
-      var tie = (keys.indexOf('id')>=0 ? ['id'] : keys).filter(function(k){ return have.indexOf(k)<0; });
-      var ordered = base;
-      if(tie.length) ordered = setParam(base, 'order', (om ? om[1]+',' : '') + tie.map(encodeURIComponent).join(','));
-      async function pull(mode){
-        var all = [];
-        for(var off = 0; off < want; off += PAGE){
-          var n = Math.min(PAGE, want-off), r;
-          if(mode === 'order') r = await fRetry(setParam(setParam(ordered,'limit',n),'offset',off), init);
-          else r = await fRetry(base, withHeader(init, 'Range', off+'-'+(off+n-1)));
-          if(!r.ok) return null;
-          var part = await r.json(); if(!Array.isArray(part)) return null;
-          all.push.apply(all, part);
-          if(part.length < n) break;
-        }
-        return all;
-      }
-      var all = await pull('order');
-      if(!all) all = await pull('range');
-      if(!all){ console.warn('[sbGuard] تعذّر تحميل باقي الصفوف — البيانات ممكن تكون ناقصة:', url); warnIncomplete('البيانات ماتحملتش كاملة'); return new Response(JSON.stringify({message:'incomplete: rows beyond the first page could not be loaded'}), {status:503, headers:{'Content-Type':'application/json'}}); }
-      return new Response(JSON.stringify(all), {status:200, headers:{'Content-Type':'application/json'}});
-    }catch(e){ console.warn('[sbGuard]', e); return res; }
+      console.log('%c[sbGuard '+s.version+']', 'color:#731E2E;font-weight:bold',
+        'قراءات: '+s.reads+' | كاملة: '+s.complete+' | اكتملت بالتحميل: '+s.paged+' | عينات مقصودة: '+s.slices+' | ناقصة: '+s.incomplete);
+      if(s.incomplete) console.warn('[sbGuard] قراءات ناقصة:', s.issues);
+    }catch(e){}
+    return s;
   };
 })();
 </script>
@@ -14293,7 +14371,7 @@ function _filterExportRows(rows, dateField, fromVal, toVal, grpVal){
   return out;
 }
 
-function exportAdvanced(type){
+async function exportAdvanced(type){
   let data, cols, name, dateField, fromId, toId, grpId;
   if(type==='visits'){
     data = cachedData.visits;
@@ -14304,7 +14382,8 @@ function exportAdvanced(type){
     cols = ['name','route','date','time_in','time_out','hours','lat_in','lng_in'];
     name = 'الحضور'; dateField='date'; fromId='ex-a-from'; toId='ex-a-to'; grpId='ex-a-group';
   } else if(type==='products'){
-    data = cachedData.products;
+    // تحميل عند الطلب — cachedData.products مبقاش بيتحمّل تلقائي (73,009 صف)
+    data = await mtFetchAll('products',{}, {select:'name,route,branch,fea,cat,snf,shelf_qty,stock_qty,date_shelf,months_shelf,date_stock,months_stock,grp,created_at', order:'created_at.desc'});
     cols = ['name','route','branch','fea','cat','snf','shelf_qty','stock_qty','date_shelf','months_shelf'];
     name = 'الأصناف'; dateField='created_at'; fromId=null; toId=null; grpId='ex-p-group';
   } else if(type==='missing'){
@@ -16815,8 +16894,10 @@ async function sb(table, params={}, opts={}){
     // اليوم من عمود "النشاط" في شاشة الموقع الحالي، ومن شاشة الأصناف نفسها كمان، لأن الاتنين
     // بيقروا من نفس الكاش العام المحدود.
     if(opts.allPages){
-      const pageSize = opts.limit || 1000;
-      const hardCap  = opts.hardCap || 50000;
+      // 11/12/2026: حجم الصفحة ما يعدّيش 1000 (سقف السيرفر) — لو عدّى، أول صفحة بترجع 1000
+      // والشرط (page.length < pageSize) كان بيوقف التحميل بعد أول صفحة. والسقف الرقمي اتشال.
+      const pageSize = Math.min(1000, opts.limit || 1000);
+      const hardCap  = opts.hardCap || 2000000;
       let all = [], offset = 0;
       while(offset < hardCap){
         const pageUrl = `${url}&limit=${pageSize}&offset=${offset}`;
@@ -16834,6 +16915,72 @@ async function sb(table, params={}, opts={}){
     const r=await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
     return await r.json();
   }catch(e){return[];}
+}
+
+
+// ════════════════════════════════════════════════════════════════════
+// عدّ وتحميل على السيرفر — 11/12/2026
+// الجداول الكبيرة (products = 73,009 صف) مينفعش تتنزّل كاملة للمتصفح: الحمولة الكاملة
+// ~34 ميجا وبتعطّل الموبايل في الميدان. فبقى فيه مسارين:
+//   • mtCount()    — العدد الحقيقي من السيرفر في طلب واحد صغير (Prefer: count=exact + Range 0-0)
+//   • mtFetchAll() — تحميل عند الطلب بالفلتر (مجموعة/فرع/تاريخ/صنف) بصفحات 1000 صف
+// PostgREST بيرفض دوال التجميع (select=count()) على المشروع ده، فـ count=exact هو الطريق
+// الوحيد للعدد الدقيق من غير ما ننزّل الصفوف.
+// ════════════════════════════════════════════════════════════════════
+async function mtCount(table, params={}, andExpr=null){
+  try{
+    let url = `${SUPABASE_URL}/rest/v1/${table}?select=*`;
+    Object.entries(params||{}).forEach(([k,v])=>{
+      const str=String(v);
+      const m=str.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is|in)\.(.*)$/s);
+      url += m ? `&${k}=${m[1]}.${encodeURIComponent(m[2])}` : `&${k}=eq.${encodeURIComponent(v)}`;
+    });
+    if(andExpr) url += `&and=${encodeURIComponent(andExpr)}`;
+    url += '&limit=1';
+    const r = await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN||SUPABASE_KEY}`,'Prefer':'count=exact','Range':'0-0','x-mt-slice':'1'}});
+    const cr = r.headers.get('content-range') || '';
+    const m = cr.match(/\/(\d+)\s*$/);
+    if(!r.ok || !m) return null;
+    return parseInt(m[1],10);
+  }catch(e){ return null; }
+}
+// نداء دالة (RPC) على السيرفر — بيرجع null بهدوء لو الدالة لسه مش موجودة، عشان اللوحة
+// تفضل شغالة بنفس الشكل الحالي لحد ما الدالة تتعمل.
+async function sbRpc(fn, args){
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN||SUPABASE_KEY}`},
+      body: JSON.stringify(args||{})
+    });
+    if(!r.ok) return null;
+    return await r.json();
+  }catch(e){ return null; }
+}
+async function mtFetchAll(table, params={}, opts={}){
+  try{
+    let base = `${SUPABASE_URL}/rest/v1/${table}?select=${encodeURIComponent(opts.select||'*')}`;
+    Object.entries(params||{}).forEach(([k,v])=>{
+      const str=String(v);
+      const m=str.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is|in)\.(.*)$/s);
+      base += m ? `&${k}=${m[1]}.${encodeURIComponent(m[2])}` : `&${k}=eq.${encodeURIComponent(v)}`;
+    });
+    if(opts.and) base += `&and=${encodeURIComponent(opts.and)}`;
+    if(opts.order) base += `&order=${opts.order}`;
+    const pageSize = Math.min(1000, opts.pageSize || 1000);
+    const cap = opts.cap || 2000000;
+    const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN||SUPABASE_KEY}`};
+    let all=[], offset=0;
+    while(offset < cap){
+      const r = await fetch(`${base}&limit=${pageSize}&offset=${offset}`,{headers:H});
+      const page = r.ok ? await r.json().catch(()=>[]) : [];
+      if(!Array.isArray(page) || !page.length) break;
+      all = all.concat(page);
+      if(page.length < pageSize) break;
+      offset += pageSize;
+    }
+    return all;
+  }catch(e){ return []; }
 }
 
 async function sbInsert(table,data){
@@ -17120,13 +17267,14 @@ async function loadStaticData(){
   // (أحدث فحوصات الأصناف) من الكاش، فتاب الأصناف/انتهاء الصلاحية/راكد كانوا بيفتقدوا بيانات
   // حديثة بصمت. الحل: نحمّل بس آخر 90 يوم بترتيب تنازلي (الأحدث أول) — أسرع وبيضمن وصول
   // أحدث البيانات دايمًا حتى لو الجدول كبر أكتر من الحد الأقصى.
-  const productsFrom = new Date(Date.now() - 90*24*60*60*1000).toISOString();
-  const [products,branches,coord_route_assignments] = await Promise.all([
-    sb('products',{created_at:'gte.'+productsFrom},{order:'created_at.desc', allPages:true, limit:1000, hardCap:30000}),
+  // 11/12/2026: products اتشال من التحميل التلقائي. كل صفوف الجدول (73,009) جوه آخر 90 يوم،
+  // والحمولة الكاملة كانت ~34 ميجا على كل تحديث — مش مقبول على موبايل في الميدان. كل شاشة
+  // بتحتاجه بقت تجيب اللي تحتاجه بس: عدّ من السيرفر (mtCount) أو تحميل بالفلتر عند الطلب.
+  const [branches,coord_route_assignments] = await Promise.all([
     sb('branches',{status:'active'},{limit:1000}),
     sb('coord_route_assignments',{},{limit:1000}),
   ]);
-  cachedData.products             = Array.isArray(products)             ? products             : (cachedData.products||[]);
+  cachedData.products             = cachedData.products || [];
   cachedData.branches             = Array.isArray(branches)             ? branches             : (cachedData.branches||[]);
   cachedData.coord_route_assignments = Array.isArray(coord_route_assignments) ? coord_route_assignments : (cachedData.coord_route_assignments||[]);
 }
@@ -17194,17 +17342,15 @@ async function salesArchiveLoad(){
   tbodyEl.innerHTML = '<tr><td style="padding:20px;text-align:center;color:var(--text2)">جاري التحميل...</td></tr>';
 
   const toEnd = to + (cfg.dateField==='created_at' ? 'T23:59:59' : '');
-  const rows = await sb(cfg.table,
-    { [cfg.dateField]: 'gte.'+from, }, // نضيف lte يدويًا تحت لأن sb() بيدعم مفتاح واحد بس لكل عمود
-    { order: cfg.dateField+'.desc', allPages:true, limit:1000, hardCap:20000 }
-  ).then(async list=>{
-    // فلترة "إلى تاريخ" هنا لأن sb() مبيدعمش شرطين على نفس العمود في نفس الاستدعاء
-    return (list||[]).filter(r=>{
-      const v = r[cfg.dateField];
-      if(!v) return false;
-      return String(v).slice(0,10) <= to;
-    });
-  });
+  // 11/12/2026: الشرطين على نفس العمود بقوا في طلب واحد (and)، والعدد بييجي من السيرفر
+  // (count=exact) بدل ما نستنتجه من الصفوف اللي وصلت. بنجيب الأعمدة المعروضة بس.
+  const sarcAnd = `(${cfg.dateField}.gte.${from},${cfg.dateField}.lte.${toEnd})`;
+  const sarcSel = cfg.cols.map(c=>c[0]).join(',');
+  const [sarcTotal, rows] = await Promise.all([
+    mtCount(cfg.table, {}, sarcAnd),
+    mtFetchAll(cfg.table, {}, {select:sarcSel, and:sarcAnd, order:cfg.dateField+'.desc'})
+  ]);
+  const total = sarcTotal;
 
   if(!rows.length){
     msgEl.textContent = 'مفيش بيانات مؤرشفة في الفترة والجدول ده.';
@@ -17214,12 +17360,29 @@ async function salesArchiveLoad(){
     return;
   }
 
-  msgEl.textContent = `${rows.length} صف — ${SARC_CONFIG[key].table}`;
+  // 11/12/2026: العدد المعروض بقى العدد الحقيقي من السيرفر، والصفوف بتترسم على دفعات 300
+  // بدل ما 45 ألف صف تتحقن في الصفحة مرة واحدة وتعلّق الموبايل.
+  const sarcShown = Math.min(300, rows.length);
+  msgEl.textContent = `${(total===null||total===undefined ? rows.length : total)} صف — ${SARC_CONFIG[key].table}` + (rows.length>sarcShown?` (معروض أول ${sarcShown})`:'');
   msgEl.style.color = 'var(--text2)';
   theadEl.innerHTML = '<tr>' + cfg.cols.map(c=>`<th>${c[1]}</th>`).join('') + '</tr>';
-  tbodyEl.innerHTML = rows.map(r=>
-    '<tr>' + cfg.cols.map(c=>`<td>${r[c[0]] ?? '—'}</td>`).join('') + '</tr>'
-  ).join('');
+  const sarcRow = r => '<tr>' + cfg.cols.map(c=>`<td>${r[c[0]] ?? '—'}</td>`).join('') + '</tr>';
+  tbodyEl.innerHTML = rows.slice(0,sarcShown).map(sarcRow).join('');
+  if(rows.length > sarcShown){
+    const moreTr = document.createElement('tr');
+    moreTr.innerHTML = `<td colspan="${cfg.cols.length}" style="padding:10px;text-align:center"><button id="sarc-more" style="padding:6px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;cursor:pointer;font-family:Cairo,sans-serif">عرض ${Math.min(300, rows.length-sarcShown)} صف كمان</button></td>`;
+    tbodyEl.appendChild(moreTr);
+    let sarcPos = sarcShown;
+    moreTr.querySelector('#sarc-more').onclick = () => {
+      const next = rows.slice(sarcPos, sarcPos+300);
+      sarcPos += next.length;
+      const tmp = document.createElement('tbody');
+      tmp.innerHTML = next.map(sarcRow).join('');
+      while(tmp.firstChild) tbodyEl.insertBefore(tmp.firstChild, moreTr);
+      if(sarcPos >= rows.length) moreTr.remove();
+      else moreTr.querySelector('#sarc-more').textContent = `عرض ${Math.min(300, rows.length-sarcPos)} صف كمان`;
+    };
+  }
 }
 
 // تابات تقارير المبيعات/MT — بتجيب بياناتها بنفسها من السيرفر ومابتستخدمش بيانات المنسقين اللحظية
@@ -19551,6 +19714,9 @@ let _lbActiveType = 'متحرك';
 let _lbReturns    = null;   // كاش returns — بيتحمّل مرة، يتحدّث بزرار "تحديث" بس
 let _lbRatings    = null;   // كاش coordinator_weekly_ratings
 let _lbDeliveries = null;   // كاش sales_deliveries (آخر 90 يوم) — لمطابقة زيادة رصيد الصنف بتوريد فعلي
+let _lbPeriodKey    = null;  // الفترة اللي بيانات لوحة الشرف محسوبة عليها — عشان تغيير الفترة يعيد التحميل
+let _lbQualityByRep = null;  // معايير جودة التنفيذ من السيرفر (دالة mt_lb_quality) — {اسم المنسق: {avail,fifo,completion}}
+let _lbBalanceByRep = null;  // دقة تسجيل الأرصدة من السيرفر (دالة mt_lb_balance) — {اسم المنسق: {accuracy,...}}
 let _lbProducts   = null;   // كاش products مخصص للوحة الشرف (آخر 90 يوم، allPages) — بعيد عن كاش الـ500 صف العام
 let _lbLastResults = null;  // آخر نتيجة محسوبة — تُستخدم في تصدير PDF
 let _lbLastWeights = null;
@@ -19698,7 +19864,13 @@ function lbHaversine(lat1,lng1,lat2,lng2){
 
 // جلب returns + coordinator_weekly_ratings + sales_deliveries (مش موجودين في cachedData العام) — مرة واحدة إلا لو forceRefresh
 async function lbFetchExtra(forceRefresh){
-  if(_lbReturns && _lbRatings && _lbDeliveries && _lbProducts && !forceRefresh) return;
+  // فترة لوحة الشرف المختارة (نفس اللي renderLB بيقراها) — الدالتين لازم يتحسبوا على نفس الفترة،
+  // وإلا اختيار فترة مخصصة كان هيعرض أرقام فترة تانية بصمت.
+  const lbFromSel = document.getElementById('lb-from')?.value || '';
+  const lbToSel   = document.getElementById('lb-to')?.value || '';
+  const lbPeriodKey = lbFromSel+'|'+lbToSel;
+  if(_lbReturns && _lbRatings && _lbDeliveries && _lbProducts && _lbPeriodKey===lbPeriodKey && !forceRefresh) return;
+  _lbPeriodKey = lbPeriodKey;
   // نفس نافذة الـ90 يوم اللي products بتتحمّل بيها في loadStaticData — عشان مقارنة الأرصدة (شوف
   // lbBalanceAccuracyCriterion) تتم في نفس مدى البيانات المتاحة فعليًا.
   const deliveriesFrom = new Date(Date.now() - 90*24*60*60*1000).toISOString().slice(0,10);
@@ -19706,17 +19878,65 @@ async function lbFetchExtra(forceRefresh){
     sb('returns', {}, {limit:1000, allPages:true}).catch(()=>[]),
     sb('coordinator_weekly_ratings', {}, {limit:1000, allPages:true}).catch(()=>[]),
     sb('sales_deliveries', {delivery_date:'gte.'+deliveriesFrom, deleted_at:'is.null'}, {limit:2000, allPages:true}).catch(()=>[]),
-    // ملحوظة مهمة: ماينفعش نستخدم cachedData.products هنا — ده كاش عام محدود بآخر 500 صف بس على
-    // مستوى الشركة كلها (كل الأنواع مجتمعة)، فمعيار "دقة تسجيل الأرصدة" كان بيوصله بيانات قليلة
-    // جدًا أو صفر لمعظم المنسقين رغم إن الأصناف مسجّلة فعلاً في القاعدة. هنا بنجيب نسخة مخصصة
-    // للوحة الشرف بحد أعلى مفتوح (allPages) على مدى نفس نافذة الـ90 يوم بس، بعيدًا عن الكاش العام.
-    sb('products', {created_at:'gte.'+deliveriesFrom}, {limit:2000, allPages:true}).catch(()=>[]),
+    // 11/12/2026: مبنزّلش products هنا خلاص — 73,009 صف (~34 ميجا) على موبايل في الميدان غير
+    // مقبول. معايير الأصناف بتتحسب لما تُطلب صراحة لمجموعة محددة من lbLoadQualityData().
+    Promise.resolve([]),
   ]);
   _lbReturns    = Array.isArray(ret) ? ret : [];
   _lbRatings    = Array.isArray(rat) ? rat : [];
   _lbDeliveries = Array.isArray(del) ? del : [];
   _lbProducts   = Array.isArray(prod) ? prod : [];
+  // 11/12/2026: معايير الأصناف بقت تتحسب على السيرفر (دالتين للقراءة فقط) بدل تنزيل 73,009 صف.
+  // لو الدوال لسه مش موجودة بترجع null والمعيار يفضل "غير مقاس" زي دلوقتي بالظبط.
+  // نفس قاعدة العميل بالحرف: جودة التنفيذ على آخر 58 يوم (الأقدم بياناته في الأرشيف)،
+  // ولو المستخدم اختار فترة تبدأ بعد كده نستخدم بدايته؛ والأرصدة على الفترة المختارة زي ما هي.
+  const qFloor = new Date(Date.now() - 58*864e5).toISOString().slice(0,10);
+  const qArgs = {};
+  if(lbFromSel) qArgs.p_from = (lbFromSel > qFloor ? lbFromSel : qFloor);
+  if(lbToSel)   qArgs.p_to   = lbToSel;
+  const bArgs = {};
+  if(lbFromSel) bArgs.p_from = lbFromSel;
+  if(lbToSel)   bArgs.p_to   = lbToSel;
+  const rpcPair = await Promise.all([
+    sbRpc('mt_lb_quality', qArgs),
+    sbRpc('mt_lb_balance', bArgs)
+  ]);
+  _lbQualityByRep = {};
+  (Array.isArray(rpcPair[0]) ? rpcPair[0] : []).forEach(r=>{ if(r && r.rep_name) _lbQualityByRep[r.rep_name] = r; });
+  _lbBalanceByRep = {};
+  (Array.isArray(rpcPair[1]) ? rpcPair[1] : []).forEach(r=>{ if(r && r.rep_name) _lbBalanceByRep[r.rep_name] = r; });
 }
+
+
+// ── تركيب معيار جودة التنفيذ من أجزاء السيرفر (دالة mt_lb_quality) ──
+// نفس الأوزان اللي في lbQualityCriterion بالحرف: ثابت/كبار عملاء 40/35/25 — متحرك 55/45.
+function lbQualityFromParts(type, row){
+  if(!row) return null;
+  const num = v => (v===null || v===undefined || isNaN(+v)) ? null : +v;
+  const parts = type==='متحرك'
+    ? [[num(row.avail),55],[num(row.fifo),45]]
+    : [[num(row.avail),40],[num(row.fifo),35],[num(row.completion),25]];
+  let sum=0, w=0;
+  parts.forEach(p=>{ if(p[0]!==null){ sum+=p[0]*p[1]; w+=p[1]; } });
+  return w ? Math.round(sum/w) : null;
+}
+
+// ── تحميل بيانات الأصناف لمعايير لوحة الشرف — عند الطلب وبمجموعة محددة بس ──
+// (73,009 صف؛ مينفعش تتنزّل تلقائي على الموبايل. اختار مجموعة واحدة أو أكتر وشغّلها.)
+async function lbLoadQualityData(){
+  const grps = (_lbSelectedGrps||[]).filter(Boolean);
+  if(!grps.length){
+    alert('اختار مجموعة واحدة على الأقل الأول — بيانات الأصناف 73,009 صف، مينفعش تتحمّل لكل المجموعات على الموبايل.');
+    return;
+  }
+  try{
+    _lbProducts = await mtFetchAll('products',
+      {grp:'in.('+grps.map(g=>'"'+String(g).replace(/"/g,'')+'"').join(',')+')'},
+      {select:'name,branch,snf,created_at,visit_id', order:'created_at.desc'});
+  }catch(e){ _lbProducts = []; }
+  renderLB();
+}
+window.lbLoadQualityData = lbLoadQualityData;
 
 // ── جودة التنفيذ (محسوبة تلقائيًا من بيانات النظام — بدون قايمة تعليم أو صور) ──
 // (1) توفر الأصناف: الأصناف الموجودة فعليًا على الرف ÷ الأصناف اللي اتورّدت للفرع (من فواتير التسليم، آخر 90 يوم) — الحساب على آخر 60 يوم (الأقدم متأرشف)
@@ -19910,7 +20130,9 @@ async function renderLB(forceRefresh){
     const crit = {};
 
     // ── جودة التنفيذ: محسوبة تلقائيًا (توفر الأصناف + FIFO/الصلاحيات + اكتمال التسجيل) — شوف lbQualityCriterion ──
-    crit.quality = lbQualityCriterion(name, _lbActiveType, myVisits, _lbProducts, _lbDeliveries, _lbReturns);
+    crit.quality = (_lbProducts && _lbProducts.length)
+      ? lbQualityCriterion(name, _lbActiveType, myVisits, _lbProducts, _lbDeliveries, _lbReturns)
+      : lbQualityFromParts(_lbActiveType, _lbQualityByRep && _lbQualityByRep[name]);   // من السيرفر، وnull لو الدالة مش موجودة
 
     // ── الانتظام والحضور: نسبة أيام الحضور اللي فيها وقت حضور فعلي مسجل ──
     crit.attendance = myAtt.length ? Math.round(myAtt.filter(a=>a.time_in).length/myAtt.length*100) : 0;
@@ -19979,7 +20201,10 @@ async function renderLB(forceRefresh){
     },0)/myRatings.length*100) : 0;
 
     // ── دقة تسجيل الأرصدة: زيادة رصيد صنف بين زيارتين من غير توريد فعلي = تسجيل غلط ──
-    crit.balanceAccuracy = lbBalanceAccuracyCriterion(name, _lbProducts, _lbDeliveries, hasPeriod, lbFrom, lbTo);
+    crit.balanceAccuracy = (_lbProducts && _lbProducts.length)
+      ? lbBalanceAccuracyCriterion(name, _lbProducts, _lbDeliveries, hasPeriod, lbFrom, lbTo)
+      : ((_lbBalanceByRep && _lbBalanceByRep[name] && _lbBalanceByRep[name].accuracy !== null && _lbBalanceByRep[name].accuracy !== undefined)
+          ? Math.round(+_lbBalanceByRep[name].accuracy) : null);
 
     // ── المجموع المرجّح — معيار قيمته null (غير مقاس، زي quality لمنسق مفيش عنده بيانات أصناف
     // خالص) بيُستبعد من الحساب تمامًا وبيتوزّع وزنه على باقي المعايير المقاسة، بدل ما يجيبله صفر
@@ -20310,6 +20535,37 @@ function renderLocations(){
   filterLocations();
 }
 
+
+// ── عدّ أصناف كل منسق على السيرفر (بدل تحميل جدول الأصناف كامل) ──
+// طلب count=exact صغير لكل منسق، 6 بالتوازي، والنتيجة متخزّنة لكل فترة تاريخ عشان
+// ما تتكررش مع كل ريفريش.
+let _locProdCountCache = {};
+async function locProductCounts(reps, range){
+  const key = JSON.stringify(range);
+  if(_locProdCountCache[key]) return _locProdCountCache[key];
+  const names = [...new Set((reps||[]).map(r=>r.name).filter(Boolean))];
+  let andExpr = null;
+  if(range && range.single){
+    const d = range.single;
+    // حساب اليوم اللي بعده بـ UTC — الحساب بالتوقيت المحلي كان بيطلع اليوم السابق على القاهرة (UTC+2)
+    const next = new Date(Date.parse(d+'T00:00:00Z') + 86400000).toISOString().slice(0,10);
+    andExpr = `(created_at.gte.${d},created_at.lt.${next})`;
+  } else if(range && range.from){
+    andExpr = `(created_at.gte.${range.from},created_at.lte.${range.to}T23:59:59)`;
+  }
+  const out = {};
+  let failed = 0;
+  const CONC = 6;
+  for(let i=0;i<names.length;i+=CONC){
+    const batch = names.slice(i,i+CONC);
+    const res = await Promise.all(batch.map(n=>mtCount('products',{name:n},andExpr).then(c=>[n,c])));
+    res.forEach(([n,c])=>{ if(c===null){ failed++; } else { out[n]=c; } });
+  }
+  if(failed) console.warn('[locProductCounts] تعذّر عدّ أصناف', failed, 'منسق');
+  _locProdCountCache[key] = out;
+  return out;
+}
+
 async function filterLocations(){
   const visible=CU.level==='gm' ? Object.keys(GROUPS) : CU.groups;
   const grp=document.getElementById('loc-filter-group')?.value||'all';
@@ -20393,7 +20649,9 @@ async function filterLocations(){
     return map;
   };
   const visitsCountByName   = countByName(cachedData.visits);
-  const productsCountByName = countByName(cachedData.products);
+  // 11/12/2026: عدّ الأصناف لكل منسق بقى من السيرفر (طلب صغير لكل منسق، متخزّن لكل فترة)
+  // بدل تحميل 73,009 صف في المتصفح.
+  const productsCountByName = await locProductCounts(reps, range);
   const missingCountByName  = countByName(cachedData.missing);
 
   // المرتجعات مش موجودة في cachedData — جيبها لايف مرة واحدة لكل تاريخ مختار وكاشها محليًا
@@ -22894,10 +23152,11 @@ function prBuildBranchOptions(){
   const grps = prGetSelectedGrps();
   const myGroupsP = CU.level==='gm' ? Object.keys(GROUPS) : CU.groups;
   const effectiveGrps = grps.length ? grps : myGroupsP;
+  // 11/12/2026: الفروع بقت من جدول branches (1,037 صف محمّل أصلاً) بدل ما تتجمّع من 73 ألف صف أصناف
   let branches = [...new Set(
-    (cachedData.products||[])
-      .filter(p=>effectiveGrps.includes(p.grp||p.group||''))
-      .map(p=>(p.branch||'').trim())
+    (cachedData.branches||[])
+      .filter(b=>!effectiveGrps.length || effectiveGrps.includes(b.grp||b.group||''))
+      .map(b=>(b.branch_name||b.branch||b.name||'').trim())
       .filter(Boolean)
   )];
   const client = document.getElementById('pr-client')?.value||'';
@@ -22928,10 +23187,13 @@ function prUpdateGrpLabel(){
 // الدروب داون يتفتح، فلو اعتمدنا على "checked" في الـ DOM بس كان ممكن الاختيار يتفقد بصمت ويرجع
 // الفلتر يتصرف كإنه "كل الأصناف" حتى لو الليبل لسه شكليًا بيقول "كذا صنف محدد".
 let _prSelectedItemNames = new Set();
-function prBuildItemOptions(){
+async function prBuildItemOptions(){
   const box = document.getElementById('pr-item-options');
   if(!box) return;
-  const names = [...new Set((cachedData.products||[]).map(p=>p.snf||'').filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
+  // 11/12/2026: أسماء الأصناف بقت من sales_prices (كل أسماء الأصناف) بدل ما تتجمّع من 73 ألف
+  // صف أصناف كان بيتحمّل كل مرة.
+  if(!(_splPrices && _splPrices.length)){ try{ await ensureSplPrices(); }catch(e){} }
+  const names = [...new Set((_splPrices||[]).map(x=>x.snf_name||'').filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
   box.innerHTML = names.map(n=>{
     const esc = n.replace(/"/g,'&quot;');
     const checked = _prSelectedItemNames.has(n) ? 'checked' : '';
@@ -22995,7 +23257,8 @@ function prUpdateItemLabel(){
 }
 // ════════════════════════════════════════════════════════════════════════
 
-function loadProducts(){
+let _prFetchCache = {};   // كاش تحميل الأصناف لكل فلتر (دقيقتين) — عشان الريفريش ما يعيدش نفس التحميل
+async function loadProducts(){
   const grps=prGetSelectedGrps();
   const branch=document.getElementById('pr-branch')?.value||'';
   const fea=document.getElementById('pr-fea').value;
@@ -23004,7 +23267,36 @@ function loadProducts(){
   const dateFrom=document.getElementById('pr-date-from')?.value||'';
   const dateTo=document.getElementById('pr-date-to')?.value||'';
   const myGroupsP = CU.level==='gm' ? Object.keys(GROUPS) : CU.groups;
-  let data=cachedData.products.filter(p=>myGroupsP.includes(p.grp||p.group||''));
+  // 11/12/2026: الأصناف بقت تتحمّل من السيرفر عند الطلب بالفلتر المختار بس، مش 73,009 صف كل مرة.
+  const effGrps = grps.length ? grps : myGroupsP;
+  const qp = {};
+  if(effGrps.length) qp.grp = 'in.('+effGrps.map(g=>'"'+String(g).replace(/"/g,'')+'"').join(',')+')';
+  if(branch) qp.branch = branch;
+  if(fea!=='all') qp.fea = fea;
+  if(itemsSet.size) qp.snf = 'in.('+[...itemsSet].map(x=>'"'+String(x).replace(/"/g,'')+'"').join(',')+')';
+  const andParts = [];
+  if(dateFrom) andParts.push('created_at.gte.'+dateFrom);
+  if(dateTo)   andParts.push('created_at.lte.'+dateTo+'T23:59:59');
+  const andExpr = andParts.length?('('+andParts.join(',')+')'):null;
+  const fetchKey = JSON.stringify([qp,andExpr]);
+  // 11/12/2026: سقف تحميل للعرض + العدد الحقيقي من السيرفر. التاب ده كان بينزّل 73,009 صف
+  // (~34 ميجا) ويعيدها مع كل تغيير فلتر. بقى بيحمّل 5,000 صف كحد أقصى، والعدد الحقيقي بييجي
+  // من mtCount، وأي رقم تفصيلي مابيتحسبش من مجموعة ناقصة.
+  const PR_CAP = 5000;
+  let prTotal = null, data;
+  const cached = _prFetchCache[fetchKey];
+  if(cached && (Date.now()-cached.at) < 120000){
+    data = cached.rows; prTotal = cached.total;
+  } else {
+    const pair = await Promise.all([
+      mtFetchAll('products', qp, {and: andExpr, order:'created_at.desc', cap:PR_CAP}),
+      mtCount('products', qp, andExpr)
+    ]);
+    data = pair[0]; prTotal = pair[1];
+    _prFetchCache[fetchKey] = {rows:data, total:prTotal, at:Date.now()};
+  }
+  const prTruncated = (prTotal!==null && data.length < prTotal);
+  data = data.filter(p=>myGroupsP.includes(p.grp||p.group||''));
   if(dateFrom) data=data.filter(p=>p.created_at && p.created_at>=dateFrom);
   if(dateTo)   data=data.filter(p=>p.created_at && p.created_at<=dateTo+'T23:59:59');
   if(grps.length) data=data.filter(p=>grps.includes(p.grp||p.group));
@@ -23034,9 +23326,27 @@ function loadProducts(){
   });
   data = [...latestByBranchItem.values()];
 
-  renderProductGroupSummary(data, myGroupsP);
+  // العدد الحقيقي من السيرفر — لو التحميل اتحده بسقف بنقولها صريح بدل ما نعرض مجموعة ناقصة كإنها الكل
+  let prNote = document.getElementById('pr-count-note');
+  if(!prNote){
+    prNote = document.createElement('div');
+    prNote.id = 'pr-count-note';
+    prNote.style.cssText = 'font-size:12px;padding:6px 10px;margin:4px 0;border-radius:8px;background:#F3F4F6;color:#374151';
+    const tblEl0 = document.getElementById('products-table');
+    if(tblEl0 && tblEl0.parentElement) tblEl0.parentElement.insertBefore(prNote, tblEl0);
+  }
+  if(prNote) prNote.textContent = (prTotal===null)
+    ? `معروض ${data.length} صف — تعذّر جلب العدد الكلي من السيرفر`
+    : (prTruncated
+        ? `الإجمالي في القاعدة ${prTotal} — معروض ${data.length} فقط. ضيّق الفلتر (فرع/تاريخ/صنف) لعرض الباقي.`
+        : `الإجمالي ${prTotal} صف — معروض ${data.length}`);
 
-  document.getElementById('products-table').innerHTML=data.map(p=>{
+  // الأرقام التفصيلية بتتحسب من الصفوف المحمّلة — لو التحميل ناقص مانعرضهاش (مش هنعرض رقم غلط)
+  if(prTruncated){ const gs=document.getElementById('pr-group-summary'); if(gs) gs.style.display='none'; }
+  else { renderProductGroupSummary(data, myGroupsP); }
+
+  const prRender = Math.min(300, data.length);
+  const prRowHtml = p=>{
     const sh=calcExpMonths(p.date_shelf,p.months_shelf);
     const st=calcExpMonths(p.date_stock,p.months_stock);
     const rafa3=sh?sh.rafa3Diff:null;
@@ -23055,7 +23365,24 @@ function loadProducts(){
       <td>${sh&&sh.diff<=2||st&&st.diff<=2?'<span class="badge b-red">تحذير</span>':'<span class="badge b-green">سليم</span>'}</td>
 
       <td><button onclick="deleteRecord('products',${p.id},'products')" style="background:#FFEBEE;color:#B71C1C;border:none;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:12px">🗑</button></td></tr>`;
-  }).join('')||'<tr><td colspan="11" style="text-align:center;padding:1rem;color:var(--text2)">لا توجد بيانات</td></tr>';
+  };
+  const prTbl = document.getElementById('products-table');
+  prTbl.innerHTML = data.slice(0,prRender).map(prRowHtml).join('')||'<tr><td colspan="11" style="text-align:center;padding:1rem;color:var(--text2)">لا توجد بيانات</td></tr>';
+  if(data.length > prRender){
+    const moreTr = document.createElement('tr');
+    moreTr.innerHTML = '<td colspan="11" style="padding:10px;text-align:center"><button id="pr-more" style="padding:6px 14px;border-radius:8px;border:1px solid var(--border);background:#fff;cursor:pointer;font-family:Cairo,sans-serif">عرض '+Math.min(300,data.length-prRender)+' صف كمان</button></td>';
+    prTbl.appendChild(moreTr);
+    let prPos = prRender;
+    moreTr.querySelector('#pr-more').onclick = () => {
+      const next = data.slice(prPos, prPos+300);
+      prPos += next.length;
+      const tmp = document.createElement('tbody');
+      tmp.innerHTML = next.map(prRowHtml).join('');
+      while(tmp.firstChild) prTbl.insertBefore(tmp.firstChild, moreTr);
+      if(prPos >= data.length) moreTr.remove();
+      else moreTr.querySelector('#pr-more').textContent = 'عرض '+Math.min(300,data.length-prPos)+' صف كمان';
+    };
+  }
 
   window._prodLastData = data;
   renderProductsValueSummary();
