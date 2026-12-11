@@ -1,4 +1,23 @@
-<!-- mansek-app.html v7.7 — 2026-12-11 -->
+<!-- mansek-app.html v7.9 — 2026-12-11 -->
+<!--
+  v7.9 — base md5 59d95e0621a95290a01918d943a81bde (v7.8)
+  1) النقاط: الرقم اللي بيتعرض (توست الحفظ + cu.score + صف الزيارة) بقى بييجي من صف الزيارة
+     على السيرفر بعد الحفظ — بالـ id بتاع الصف اللي رجع من الحفظ (api-table id=eq)، ولو مفيش id
+     بيقرا زيارات اليوم بحد 100 صف وياخد أحدث صف للفرع بوقت الدخول. الحساب المحلي calcPts لسه
+     بيتبعت مع الطلب بس مابقاش بيتعرض. لو القراءة فشلت، مبنعرضش رقم خالص ونقول إن النقاط
+     بتتحسب على السيرفر.
+  2) الانصراف: openCheckoutModal كان بياخد الفرع من f-branch بس، وsaveVisit بيفضّيه للمنسق
+     المتحرك — فكان لازم يختار الفرع تاني. بقى بيرجع لآخر فرع اتزار في نفس الجلسة.
+  3) زرار "تسجيل الانصراف" في لوحتي بيرجع لحالته الافتراضية كل مرة الكارت بيتعرض، فمابيفضلش
+     مكتوب عليه "تم الإرسال ✅" بعد تغيير الحساب. و_lastVisitedBranch بيتصفّر عند الخروج.
+-->
+<!--
+  v7.8 — base md5 e37c6157145a0d048860aa99fc6204f1 (v7.7)
+  1) كارت "مرتجعات فيها مشكلة": أضفنا pulled = "اترفع" — ده اللي الجدول فيه فعلاً (2,085 صف
+     إما null أو "pulled"). التلاتة القديمة زي ما هي، وأي قيمة تانية بتتعرض زي ما هي.
+  2) null أو فاضي: مفيش حاجة بتتعرض في جزء النتيجة. المقارنة بالحرف زي ما هي، ومفيش
+     case-insensitive. قاعدة إخفاء pull_note ماتغيرتش.
+-->
 <!--
   v7.7 — base md5 8d7a9180bcf8218e4fe4aae832d125f3 (v7.6)
   1) كارت "مرتجعات فيها مشكلة": pull_result بيتعرض بالعربي — not_found = "مش موجود في
@@ -5533,6 +5552,39 @@ function calcKpiScore(){ checkEntryReady(); }
 function getKpiPoints(){ return 0; }
 function getKpiTasks(){ return ''; }
 
+// v7.9: النقاط اللي بتتعرض بتيجي من صف الزيارة على السيرفر — مش حساب محلي.
+// بيرجّع رقم، أو null لو القراءة فشلت أو مفيش صف (وساعتها مبنعرضش رقم من عندنا).
+async function _serverPointsForVisit(branch, visitId){
+  const _num = v => { const p = parseFloat(v); return isNaN(p) ? null : p; };
+  const _apiTable = async qs => {
+    const r = await fetch(`${MT_API_BASE}/api-table?${qs}`, {headers:{'x-app-key':MT_APP_KEY}});
+    if(!r.ok) return null;
+    const j = await r.json().catch(()=>null);
+    if(Array.isArray(j)) return j;
+    return (j && Array.isArray(j.rows)) ? j.rows : null;
+  };
+  try{
+    // (1) الصف اللي اتسجل حالاً بالـ id بتاعه — مفيش اعتماد على ترتيب ولا على حد أقصى للصفوف
+    if(visitId){
+      const rows = await _apiTable('table=visits&id=eq.'+encodeURIComponent(visitId)+'&select=id,points');
+      if(rows && rows.length === 1) return _num(rows[0].points);
+      // مفيش صف بالـ id (id مش موجود أو الصف لسه مظهرش) — بنكمل لقراءة تاريخ اليوم بدل ما نرجّع فاضي
+    }
+    // (2) مفيش id (زيارة راجعة من طابور الأوفلاين) — نقرا زيارات اليوم وناخد أحدث صف للفرع
+    //     بوقت الدخول نفسه، مش بترتيب المصفوفة، وبحد صفوف صريح
+    const q = 'table=visits&name=eq.'+encodeURIComponent(cu.name)+'&date=eq.'+localDateStr()
+            + '&select=branch,time_in,points&order=time_in.asc&limit=100';
+    const rows = await _apiTable(q);
+    if(!rows) return null;
+    const want = String(branch||'').trim();
+    const mine = rows.filter(r => r && String(r.branch||'').trim() === want && r.time_in);
+    if(!mine.length) return null;
+    let best = mine[0];
+    for(const r of mine){ if(String(r.time_in) > String(best.time_in)) best = r; }
+    return _num(best.points);
+  }catch(e){ console.warn('server points read failed:', e); return null; }
+}
+
 function calcPts(e){
   // نفس نظام النقاط لكل الأنواع (قايمة الـ KPI اتشالت)
   let s=10;
@@ -5713,6 +5765,7 @@ async function _saveVisitInner(){
     note: document.getElementById('fx-notes')?.value||''
   };
   e.points=calcPts(e);
+  const _vIdBefore = window._currentVisitId || null;  // v7.9: id الزيارة قبل الحفظ — بنقارن بيه بعده
   showOverlay(true);
   // ── حاول الحفظ، ولو فشل جرّب مرة كمان (مشكلة شبكة مؤقتة) — عشان الزيارة متضيعش بصمت ──
   window._lastSbError = '';
@@ -5747,8 +5800,12 @@ async function _saveVisitInner(){
   }
 
   // نجح فعلاً — دلوقتي بس حدّث الحالة المحلية
-  cu.score=(cu.score||0)+e.points;
-  visits.push({...e,branch});
+  // v7.9: بنقرا النقاط من السيرفر. الحساب المحلي (calcPts) لسه بيتبعت مع الطلب،
+  // بس مابقاش هو الرقم اللي بيتعرض ولا اللي بيتجمع في cu.score.
+  const _vIdNew = (window._currentVisitId && window._currentVisitId !== _vIdBefore) ? window._currentVisitId : null;
+  const srvPts = await _serverPointsForVisit(branch, _vIdNew);
+  cu.score = (cu.score||0) + (srvPts == null ? 0 : srvPts);
+  visits.push({...e, branch, points: srvPts});
   window._lastVisitedBranch = branch;
   // حدّث جدول location بالفرع الفعلي اللي اتزار + الموقع اللحظي — عشان "اللوكيشن المباشر" يعكس آخر فرع حقيقي
   try{
@@ -5763,7 +5820,9 @@ async function _saveVisitInner(){
   // حدّث تاب الزيارة بالبيانات الجديدة
   loadVisitTab();
   const ok=document.getElementById('entry-ok');
-  ok.textContent='✓ تم حفظ "'+branch+'" وإضافة '+e.points+' نقطة!';
+  ok.textContent = (srvPts == null)
+    ? '✓ تم حفظ "'+branch+'" — النقاط بتتحسب على السيرفر وهتظهر في لوحة الأداء'
+    : '✓ تم حفظ "'+branch+'" وإضافة '+srvPts+' نقطة!';
   ok.style.background=''; ok.style.color='';
   ok.style.display='block';
   setTimeout(()=>ok.style.display='none',3000);
@@ -7161,7 +7220,8 @@ async function renderReturnsPendingAck(){
     issueList.innerHTML = issueItems.map(r => {
       // v7.7: pull_result بيتعرض بالعربي، وأي قيمة تانية بتتعرض زي ما هي
       const prRaw  = String(r.pull_result == null ? '' : r.pull_result).trim();
-      const prText = prRaw === 'not_found' ? 'مش موجود في الفرع'
+      const prText = prRaw === 'pulled'    ? 'اترفع'
+                   : prRaw === 'not_found' ? 'مش موجود في الفرع'
                    : prRaw === 'partial'   ? 'اترفع جزء بس'
                    : prRaw === 'other'     ? 'سبب تاني'
                    : prRaw;
@@ -7672,6 +7732,9 @@ function resetVisitState(){
       localStorage.removeItem('shift_date_'+cu.name);
     }
   }catch(e){}
+
+  // 9. v7.9: آخر فرع اتزار مايفضلش محفوظ بعد الخروج — عشان مايتسربش لحساب تاني على نفس الجهاز
+  window._lastVisitedBranch = null;
 }
 
 
@@ -7692,7 +7755,9 @@ async function openCheckoutModal(){
   if(!attIn){alert('سجّل الحضور أولاً من صفحة إدخال');return;}
   if(attOut){alert('سبق وسجّلت الانصراف الساعة '+attOut.time);return;}
 
-  const branch = document.getElementById('f-branch')?.value || '';
+  // v7.9: بعد حفظ الزيارة بنفضّي اختيار الفرع للمنسق المتحرك (عشان يختار اللي بعده)،
+  // فكان الانصراف بيطلب منه يختار الفرع تاني قبل ما يفتح. بنرجع لآخر فرع اتزار في نفس الجلسة.
+  const branch = document.getElementById('f-branch')?.value || window._lastVisitedBranch || '';
   const lbl = document.getElementById('chk-branch-label');
   if(lbl) lbl.textContent = branch ? 'فرع: '+branch : '';
 
@@ -8023,6 +8088,14 @@ function updateDash(){
   if(attIn && !attOut){
     checkCard.style.display='block';
     document.getElementById('dash-att-summary').textContent='سجّلت حضور الساعة '+attIn.time+' — اضغط لتسجيل الانصراف';
+    // v7.9: الزرار بيرجع لحالته الافتراضية كل مرة الكارت بيتعرض — النص "تم الإرسال" اللي
+    // بيتكتب بعد الانصراف كان بيفضل على الشاشة بعد تغيير الحساب على نفس الصفحة
+    const chkBtn = document.getElementById('dash-checkout-btn');
+    if(chkBtn){
+      chkBtn.innerHTML = '<i class="ti ti-logout"></i> تسجيل الانصراف الآن';
+      chkBtn.style.background = '';
+      chkBtn.disabled = false;
+    }
   } else {
     checkCard.style.display='none';
   }
@@ -8059,7 +8132,7 @@ function updateDash(){
         </div>
         <div style="font-size:10px;color:#aaa;margin-top:3px">${v.timeIn||'--'} → ${v.timeOut||'--'}</div>
       </div>
-      <div style="font-size:14px;font-weight:700;color:#005CBF;flex-shrink:0">+${v.points}</div>
+      <div style="font-size:14px;font-weight:700;color:#005CBF;flex-shrink:0">${v.points==null?'—':'+'+v.points}</div>
     </div>`;
   }).join('');
 
@@ -9961,7 +10034,7 @@ function checkWeeklyMotivationalPopup(){
   font-family:monospace;pointer-events:none;z-index:9999;
   letter-spacing:1px;user-select:none;
   border:1px solid #F0A50040;backdrop-filter:blur(4px)">
-  v7.7
+  v7.9
 </div>
 <!-- Modal checklist الانصراف -->
 <div id="modal-checkout-check" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;align-items:center;justify-content:center;padding:20px">
