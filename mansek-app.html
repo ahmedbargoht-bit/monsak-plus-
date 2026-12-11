@@ -1,4 +1,14 @@
-<!-- mansek-app.html v7.4 — 2026-12-11 -->
+<!-- mansek-app.html v7.5 — 2026-12-11 -->
+<!--
+  v7.5 — base md5 3a2c3d10fffb9e613cbcd43335e0da1b (v7.4)
+  1) كارت النواقص: بيتقرا من pending-receipts (نواقص المنسق). كل نواقص آخر 7 أيام اللي
+     confirmed مش true، حتى لو المندوب ماعلّمش إنه اتورّد. جنب كل صنف: "المندوب علّم إنه
+     اتورّد" لو delivered=true، و"لسه" لو مش كده. النافذة في ثابت واحد PENDING_CARDS_DAYS.
+  2) كارت المرتجعات: بيتقرا من pending-ret-acks (ack + issues)، والاتنين بنفس نافذة 7 أيام.
+  3) فشل أي قراءة: شريط تحذير وزرار إعادة محاولة، والمعروض القديم بيفضل زي ما هو.
+  الكتابة زي ما هي: update-missing و update-return، ومفيش "تم" إلا لو رد السيرفر ok.
+  مفيش أي كتابة على قاعدة البيانات من التطبيق في التغيير ده.
+-->
 <!--
   v7.4 — base md5 19f14ff8a0cddcffaaaef91ffb367f03 (v7.3)
   1) قراءة الصلاحية: الأندبوينت بيرجّع 500 صف كحد أقصى للفرع وبيتجاهل offset (اتأكد بنداء
@@ -1706,6 +1716,14 @@ const mtApi = (() => {
     /** تعديل مرتجع — POST */
     updateReturn(data) {
       return call('api-visits', 'update-return', null, { method: 'POST', body: data });
+    },
+    /** v7.5: نواقص بانتظار استلام التوريد — كل نواقص المنسق */
+    pendingReceipts(name) {
+      return call('api-visits', 'pending-receipts', { name });
+    },
+    /** v7.5: مرتجعات بانتظار تأكيد المنسق + اللي فيها مشكلة */
+    pendingRetAcks(name) {
+      return call('api-visits', 'pending-ret-acks', { name });
     },
   };
 
@@ -6959,6 +6977,29 @@ function updateMissBadge(){const b=document.getElementById('miss-badge');if(!b)r
 
 // ── دروب داون الفروع لتابي النواقص والمرتجعات (للتأكيد فرع فرع) ──
 let _missBrSel = '__all', _retBrSel = '__all';
+
+// ── v7.5: نافذة الكارتين — آخر 7 أيام بس. الرقم هنا وبس، والبيانات الأقدم في القاعدة ماتلمستش ──
+const PENDING_CARDS_DAYS = 7;
+function _pendingSince(){ return Date.now() - PENDING_CARDS_DAYS * 86400000; }
+function _pendingTs(v){
+  if(!v) return null;
+  const t = new Date(v).getTime();
+  return isNaN(t) ? null : t;
+}
+// صف مالوش تاريخ: منسيبوش يختفي من غير ما حد يعرف
+function _pendingWithin(v, since){
+  const t = _pendingTs(v);
+  return t === null ? true : t >= since;
+}
+function _pendingDay(v){
+  const t = _pendingTs(v);
+  if(t === null) return '';
+  const d = new Date(t);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function _pendingEsc(t){
+  return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
 async function _fillBranchFilter(selId, counts, current){
   const sel = document.getElementById(selId); if(!sel) return current;
   let names = [];
@@ -6976,9 +7017,47 @@ async function renderMissingPendingReceipts(){
   const wrap = document.getElementById('miss-pending-receipt-wrap');
   const list = document.getElementById('miss-pending-receipt-list');
   if(!wrap || !list || !cu?.name) return;
-  // v7.1: زي v6 بالحرف — مفيش قراءة على السيرفر لسه، فالكارت مخفي ومفيش أي حاجة بتتعرض للمنسق.
-  console.warn('renderMissingPendingReceipts: مفيش endpoint لقراءة النواقص المعلّقة — الكارت مخفي لحد ما يتوصل');
-  wrap.style.display = 'none';
+
+  let rows;
+  try{
+    rows = await mtApi.visits.pendingReceipts(cu.name);
+  }catch(e){
+    // v7.5: فشل القراءة — تحذير وزرار إعادة محاولة، والمعروض القديم بيفضل زي ما هو
+    console.warn('pending-receipts read failed:', e);
+    wrap.style.display = 'block';
+    v7Warn('miss-receipts', list, '⚠️ تعذر تحميل النواقص المعلّقة من السيرفر — اللي معروض تحت ممكن يكون ناقص أو قديم. <button class="btn btn-sm btn-blue" style="margin-top:6px" onclick="renderMissingPendingReceipts()">🔄 إعادة المحاولة</button>');
+    return;
+  }
+  v7Warn('miss-receipts', list, '');
+
+  const since = _pendingSince();
+  const all = (Array.isArray(rows) ? rows : []).filter(r => {
+    if(!r) return false;
+    // v7.5: confirmed مش في العقد الحالي — لو موجود بنفلتر بيه، ولو غايب بنثق إن السيرفر رجّع غير المؤكد بس
+    if(r.confirmed === true) return false;
+    return _pendingWithin(r.created_at, since);
+  });
+
+  const counts = {};
+  all.forEach(r => { const b = String(r.branch||''); counts[b] = (counts[b]||0) + 1; });
+  _missBrSel = await _fillBranchFilter('miss-branch-filter', counts, _missBrSel);
+  const items = all.filter(r => _missBrSel==='__all' || String(r.branch||'') === _missBrSel);
+
+  if(!items.length){ wrap.style.display = 'none'; return; }
+  wrap.style.display = 'block';
+  list.innerHTML = items.map(r => {
+    const rl = REASON_LABELS[r.reason] || { text: _pendingEsc(r.reason || '—'), cls: 'b-gray' };
+    const delivered = r.delivered === true;
+    return `<div class="miss-item">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:12px;font-weight:600">${_pendingEsc(r.snf)}</div>
+        <span class="badge ${rl.cls}">${rl.text}</span>
+        <div style="font-size:10px;color:#888;margin-top:3px">${_pendingEsc(r.branch)}${r.created_at ? ` · ${_pendingDay(r.created_at)}` : ''}</div>
+        <div style="font-size:10px;margin-top:3px;color:${delivered ? '#1A7A4A' : '#B45309'}">${delivered ? '✅ المندوب علّم إنه اتورّد' : '⏳ لسه'}</div>
+      </div>
+      <button class="btn btn-sm btn-blue" style="flex-shrink:0;white-space:nowrap;font-size:11px" onclick="confirmSupplyReceived('${_pendingEsc(String(r.id))}',this)">✅ استلمت التوريد</button>
+    </div>`;
+  }).join('');
 }
 
 async function confirmSupplyReceived(id, btn){
@@ -7017,12 +7096,58 @@ async function _retRefreshSel(){
 
 async function renderReturnsPendingAck(){
   const ackWrap   = document.getElementById('ret-pending-ack-wrap');
+  const ackList   = document.getElementById('ret-pending-ack-list');
   const issueWrap = document.getElementById('ret-pending-issue-wrap');
-  if(!ackWrap || !cu?.name) return;
-  // v7.1: زي v6 بالحرف — مفيش قراءة على السيرفر لسه، فالكارتين مخفيين.
-  console.warn('renderReturnsPendingAck: مفيش endpoint لقراءة المرتجعات المعلّقة — الكارتين مخفيين لحد ما يتوصل');
-  ackWrap.style.display = 'none';
-  if(issueWrap) issueWrap.style.display = 'none';
+  const issueList = document.getElementById('ret-pending-issue-list');
+  if(!ackWrap || !ackList || !cu?.name) return;
+
+  let res;
+  try{
+    res = await mtApi.visits.pendingRetAcks(cu.name);
+  }catch(e){
+    // v7.5: فشل القراءة — تحذير وزرار إعادة محاولة، والمعروض القديم بيفضل زي ما هو
+    console.warn('pending-ret-acks read failed:', e);
+    ackWrap.style.display = 'block';
+    v7Warn('ret-acks', ackList, '⚠️ تعذر تحميل المرتجعات المعلّقة من السيرفر — اللي معروض تحت ممكن يكون ناقص أو قديم. <button class="btn btn-sm btn-blue" style="margin-top:6px" onclick="renderReturnsPendingAck()">🔄 إعادة المحاولة</button>');
+    return;
+  }
+  v7Warn('ret-acks', ackList, '');
+
+  const since = _pendingSince();
+  const ack    = (Array.isArray(res && res.ack)    ? res.ack    : []).filter(r => r && _pendingWithin(r.pulled_at, since));
+  const issues = (Array.isArray(res && res.issues) ? res.issues : []).filter(r => r && _pendingWithin(r.pulled_at, since));
+
+  _retAckCnt = {}; _retInvCnt = {};
+  ack.forEach(r => { const b = String(r.branch||''); _retAckCnt[b] = (_retAckCnt[b]||0) + 1; });
+  issues.forEach(r => { const b = String(r.branch||''); _retInvCnt[b] = (_retInvCnt[b]||0) + 1; });
+  await _retRefreshSel();
+
+  const ackItems   = ack.filter(r => _retBrSel==='__all'    || String(r.branch||'') === _retBrSel);
+  const issueItems = issues.filter(r => _retBrSel==='__all' || String(r.branch||'') === _retBrSel);
+
+  ackWrap.style.display = ackItems.length ? 'block' : 'none';
+  if(issueWrap) issueWrap.style.display = issueItems.length ? 'block' : 'none';
+
+  if(ackItems.length){
+    ackList.innerHTML = ackItems.map(r => `<div class="miss-item">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:12px;font-weight:600">${_pendingEsc(r.snf)}</div>
+        <div style="font-size:10px;color:#888;margin-top:3px">${_pendingEsc(r.branch)} · الكمية ${_pendingEsc(r.qty)}${r.pulled_at ? ` · ${_pendingDay(r.pulled_at)}` : ''}</div>
+        ${r.pulled_by ? `<div style="font-size:10px;color:#888">رفعه: ${_pendingEsc(r.pulled_by)}</div>` : ''}
+      </div>
+      <button class="btn btn-sm btn-blue" style="flex-shrink:0;white-space:nowrap;font-size:11px" onclick="confirmReturnPickedUp('${_pendingEsc(String(r.id))}',this)">✅ أكّد الرفع</button>
+    </div>`).join('');
+  }
+
+  if(issueItems.length && issueList){
+    issueList.innerHTML = issueItems.map(r => `<div class="miss-item">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:12px;font-weight:600">${_pendingEsc(r.snf)}</div>
+        <div style="font-size:11px;color:#B45309;margin-top:2px">${_pendingEsc(r.pull_result || '')}${r.pull_note ? ` — ${_pendingEsc(r.pull_note)}` : ''}</div>
+        <div style="font-size:10px;color:#888;margin-top:2px">${_pendingEsc(r.branch)} · الكمية ${_pendingEsc(r.qty)}${r.pulled_by ? ` · ${_pendingEsc(r.pulled_by)}` : ''}${r.pulled_at ? ` · ${_pendingDay(r.pulled_at)}` : ''}</div>
+      </div>
+    </div>`).join('');
+  }
 }
 
 // تأكيد المنسق على فاتورة مرتجع رفعها المندوب من الفرع
@@ -9806,7 +9931,7 @@ function checkWeeklyMotivationalPopup(){
   font-family:monospace;pointer-events:none;z-index:9999;
   letter-spacing:1px;user-select:none;
   border:1px solid #F0A50040;backdrop-filter:blur(4px)">
-  v7.4
+  v7.5
 </div>
 <!-- Modal checklist الانصراف -->
 <div id="modal-checkout-check" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;align-items:center;justify-content:center;padding:20px">
