@@ -3,6 +3,7 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.18 | 2026-12-11 | الحذف الناعم في فواتير المناديب والمرتجعات بقى بيتأكد إن الصف اتلاقى فعلاً (return=representation) — PATCH بيرجع 204 حتى لو ماطابقش ولا صف، فكان بيقول "تم حذف N" وهو مالمسش حاجة. الصف المش موجود بقى فشل ظاهر بـmtFault
   v5.16 | 2026-12-11 | سمات اللوحة — الميكانيزم: المنتقي اللي في «تعديلات جوهرية» (#lgs-grid) بقى فيه كارت «شكل اللوحة بعد الدخول» بنفس شكل كارت واجهة الدخول (شريط ألوان + الاسم + وصف + معاينة/اعتماد). معاينة بتطبّق السمة على اللوحة الحقيقية وتفتح الداشبورد وشريط تحت بيرجّع كل حاجة زي ما كانت؛ اعتماد بيتحفظ على الجهاز (localStorage mt_panel_theme) — مفيش أي كتابة على app_brand_settings وlogin_skin زي ما هو؛ والافتراضي بيتحدد من الدور (CU.level أو ?app=) من جدول APP_DEFAULTS اللي بيتعدل من نفس الكارت. عرض بس: مفيش رقم ولا قراءة اتغيرت.
   v5.17 | 2026-12-11 | سمة «التمر»: بني تمر #3B2A14 + ذهبي #C79A3C على ورق #FFFBF1، سايدبار بني غامق، هيدر جداول بني بخط كريمي، ملمس ورق خفيف، وأرقام الكروت ذهبي #8A5A12.
   v5.17-1 | 2026-12-11 | سمة «ليل المخزن»: خلفية #14120F وكروت #1E1B16 ونص #F2EDE3 وأرقام ذهبي #F5D48A، مع خريطة تحويل لألوان الـinline المكتوبة جوه style (42 قاعدة) عشان مايفضلش نص غامق على خلفية غامقة.
@@ -42679,27 +42680,59 @@ function sinvToggleAll(cb){
 
 // ملحوظة أمان: الحذف بقى "ناعم" (soft delete) — بيتم تحديث deleted_at بدل حذف الصف فعلياً من القاعدة،
 // وده عشان أي فاتورة تتحذف بالغلط تفضل موجودة فعلياً وممكن نرجّعها، وكل حذف بيتسجل تلقائي في invoice_audit_log.
+// v5.18 — الحذف الناعم بقى بيتأكد إن الصف اتلاقى فعلاً قبل ما يقول "تم".
+// PATCH بيرجع 204 حتى لو ماطابقش ولا صف، فالكود القديم كان بيقول "تم حذف N" وهو مالمسش حاجة
+// (أي فاتورة اتنقلت للأرشيف، أو id غلط، كانت بتظهر كإنها اتحذفت). بقى بنطلب الصف المحدَّث
+// بـreturn=representation وselect=id، و[] معناها "مش موجود في الجدول الحي" = فشل ظاهر.
+async function sinvSoftDelete(table, id){
+  const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=representation'};
+  const r=await fetch(`${SUPABASE_URL}/rest/v1/${table}?id=eq.${encodeURIComponent(id)}&select=id`,{method:'PATCH',headers:H,body:JSON.stringify({deleted_at:new Date().toISOString()})});
+  if(!r.ok) return {ok:false, missing:false, why:'HTTP '+r.status};
+  let rows=null;
+  try{ rows=await r.json(); }catch(e){ console.warn('[sinvSoftDelete] رد مش JSON', e); }
+  if(!Array.isArray(rows)) return {ok:false, missing:false, why:'رد غير متوقع من السيرفر'};
+  if(!rows.length) return {ok:false, missing:true, why:'الصف مش موجود في الجدول الحي'};
+  return {ok:true, missing:false};
+}
+// بيجمّع نتايج الحذف ويطلع رسالة واحدة صادقة + يسجّل الفشل في mtFault
+function sinvDeleteReport(scope, label, out){
+  const okN=out.filter(o=>o.ok).length;
+  const missN=out.filter(o=>o.missing).length;
+  const errN=out.length-okN-missN;
+  if(!missN && !errN) return {ok:true, msg:`✅ تم حذف ${okN} ${label}`};
+  const parts=[];
+  if(okN) parts.push(`اتحذف ${okN}`);
+  if(missN) parts.push(`${missN} ${label} مش موجودة في الجدول الحي (ممكن تكون في الأرشيف) — ماتحذفتش`);
+  if(errN) parts.push(`${errN} فشلت`);
+  const msg=`⚠️ ${parts.join(' — ')} من ${out.length}`;
+  try{ mtFault(scope, `حذف ${label}: ${missN} مش موجود و${errN} فشل`, new Error(msg)); }catch(e){ console.warn('[sinvDeleteReport]', e); }
+  return {ok:false, msg};
+}
+
 async function sinvDeleteSelected(){
   const ids=[...document.querySelectorAll('.sinv-cb:checked')].map(c=>c.dataset.id);
   if(!ids.length){alert('اختر فواتير أولاً');return;}
   if(!confirm(`حذف ${ids.length} فاتورة؟`))return;
-  const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   try{
-    const results=await Promise.all(ids.map(id=>fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?id=eq.${id}`,{method:'PATCH',headers:H,body:JSON.stringify({deleted_at:new Date().toISOString()})})));
-    if(results.some(r=>!r.ok)){ showToast('❌ فشل حذف بعض الفواتير — حاول تاني'); return; }
-    showToast(`✅ تم حذف ${ids.length} فاتورة`);
-    sinvLoad();
-  }catch(e){showToast('❌ خطأ في الحذف');}
+    const out=await Promise.all(ids.map(id=>sinvSoftDelete('sales_deliveries', id)));
+    const rep=sinvDeleteReport('فواتير المناديب','فاتورة',out);
+    showToast(rep.msg, rep.ok?3000:7000);
+    if(out.some(o=>o.ok)) sinvLoad();
+  }catch(e){ mtFault('فواتير المناديب','حذف فواتير',e); showToast('❌ خطأ في الحذف'); }
 }
 
 async function sinvDeleteOne(id,invNo,idx){
   if(!confirm(`حذف الفاتورة ${invNo}؟`))return;
-  const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   try{
-    const r=await fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?id=eq.${id}`,{method:'PATCH',headers:H,body:JSON.stringify({deleted_at:new Date().toISOString()})});
-    if(r.ok||r.status===204){showToast('✅ تم حذف الفاتورة');sinvLoad();}
-    else throw new Error(await r.text());
-  }catch(e){showToast('❌ خطأ: '+e.message);}
+    const res=await sinvSoftDelete('sales_deliveries', id);
+    if(res.ok){ showToast('✅ تم حذف الفاتورة'); sinvLoad(); return; }
+    if(res.missing){
+      mtFault('فواتير المناديب','حذف فاتورة — الصف مش موجود في الجدول الحي ('+(invNo||id)+')', new Error('0 rows matched'));
+      showToast(`⚠️ الفاتورة ${invNo||id} مش موجودة في الجدول الحي — ماتحذفتش (ممكن تكون في الأرشيف)`,7000);
+      return;
+    }
+    throw new Error(res.why||'فشل');
+  }catch(e){ mtFault('فواتير المناديب','حذف فاتورة',e); showToast('❌ خطأ: '+e.message); }
 }
 
 // ══ تعديل تاريخ فاتورة/مرتجع موجود — بيتسجل تلقائي في invoice_audit_log عبر الـ trigger ══
@@ -42817,24 +42850,26 @@ async function sinvRetDeleteSelected(){
   const ids=[...document.querySelectorAll('.sinvret-cb:checked')].map(c=>c.dataset.id);
   if(!ids.length){alert('اختر مرتجعات أولاً');return;}
   if(!confirm(`حذف ${ids.length} مرتجع؟`))return;
-  const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   try{
-    const results=await Promise.all(ids.map(id=>fetch(`${SUPABASE_URL}/rest/v1/sales_returns?id=eq.${id}`,{method:'PATCH',headers:H,body:JSON.stringify({deleted_at:new Date().toISOString()})})));
-    if(results.some(r=>!r.ok)){ showToast('❌ فشل حذف بعض المرتجعات — حاول تاني'); return; }
-    showToast(`✅ تم حذف ${ids.length} مرتجع`);
-    sinvRetLoad();
-    sinvSummaryLoad();
-  }catch(e){showToast('❌ خطأ في الحذف');}
+    const out=await Promise.all(ids.map(id=>sinvSoftDelete('sales_returns', id)));
+    const rep=sinvDeleteReport('مرتجعات المبيعات','مرتجع',out);
+    showToast(rep.msg, rep.ok?3000:7000);
+    if(out.some(o=>o.ok)){ sinvRetLoad(); sinvSummaryLoad(); }
+  }catch(e){ mtFault('مرتجعات المبيعات','حذف مرتجعات',e); showToast('❌ خطأ في الحذف'); }
 }
 
 async function sinvRetDeleteOne(id,invNo){
   if(!confirm(`حذف المرتجع ${invNo}؟`))return;
-  const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   try{
-    const r=await fetch(`${SUPABASE_URL}/rest/v1/sales_returns?id=eq.${id}`,{method:'PATCH',headers:H,body:JSON.stringify({deleted_at:new Date().toISOString()})});
-    if(r.ok||r.status===204){showToast('✅ تم حذف المرتجع');sinvRetLoad();sinvSummaryLoad();}
-    else throw new Error(await r.text());
-  }catch(e){showToast('❌ خطأ: '+e.message);}
+    const res=await sinvSoftDelete('sales_returns', id);
+    if(res.ok){ showToast('✅ تم حذف المرتجع'); sinvRetLoad(); sinvSummaryLoad(); return; }
+    if(res.missing){
+      mtFault('مرتجعات المبيعات','حذف مرتجع — الصف مش موجود في الجدول الحي ('+(invNo||id)+')', new Error('0 rows matched'));
+      showToast(`⚠️ المرتجع ${invNo||id} مش موجود في الجدول الحي — ماتحذفش (ممكن يكون في الأرشيف)`,7000);
+      return;
+    }
+    throw new Error(res.why||'فشل');
+  }catch(e){ mtFault('مرتجعات المبيعات','حذف مرتجع',e); showToast('❌ خطأ: '+e.message); }
 }
 
 // ══ فلتر "الصنف" (مربع اختيار متعدد) في فواتير المناديب - بيشتغل على تابي التسليم والمرتجع مع بعض ══
