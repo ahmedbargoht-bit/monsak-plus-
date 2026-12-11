@@ -3,6 +3,7 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.9 | 2026-12-11 | شاشة العمولات: بعد "فتح الشهر للتعديل" بقت تجيب مصدر الشهر الحي من السيرفر (commReloadLive) بدل ما تعتمد على مصدر جاي مع رد الشهر المعتمد — ولو الفتح نجح والتحميل فشل بتظهر رسالة حمرا واضحة + mtFault بدل شهر فاضي. مفيش أي رقم أو قاعدة اتغيرت (البصمات زي ما هي على 11 و10 و12).
   v5.8 | 2026-12-11 | شاشة رصيد مخزن المندوب: الرصيد كله بقى يتحسب في السيرفر (دالة mt_rep_balance في mt-rep-balance-rpc.sql) بدل تنزيل ~8,500 صف / 11.35 ميجا وتجميع الـJSON في المتصفح — ولو الدالة لسه ماتعملتش الشاشة شغالة زي ما هي بنفس الأرقام وبتحذّر إن الدالة ناقصة
   v5.7 | 2026-12-11 | إصلاحين في شاشة مبيعات اليوم: (1) قراءة فواتير الشهر (deliveries) كانت بتتخطى لما mt_rep_today ترجع بيانات، فـ"تصنيف المناديب" كان بيطلع كل المناديب 0% و"ضعيف" من غير تحذير — بقت دايمة (من الكاش). (2) مبيعات اليوم كانت بتتجمع مرتين (من الدالة ومن الفواتير) لما المصدرين موجودين — بقت من مصدر واحد بس
   v5.6 | 2026-12-11 | شاشة مبيعات اليوم: مبيعات اليوم لكل مندوب بقت تتحسب في السيرفر (دالة mt_rep_today في mt-rep-today-rpc.sql) بدل تنزيل كل فواتير الشهر — ولو الدالة لسه ماتعملتش الشاشة تقولها
@@ -71932,6 +71933,30 @@ async function commLoad(){
     if(commEvalCfg().on&&!commEvalData()){ const mm=COMM.month; commEvalLoad().then(()=>{ if(COMM.month===mm) commRender(); }); }
   }catch(e){ box.innerHTML=`<div style="color:#A32D2D;padding:16px">❌ تعذر التحميل: ${commE(e.message)}</div>`; }
 }
+// 11/12/2026 (أحمد): مصدر الشهر الحي بعد فك الاعتماد.
+// الشهر المعتمد بيجي من السيرفر بالنسخة المحفوظة، ومش لازم يبعت معاها المصدر الحي (توفير في حجم الرد).
+// فأول ما نفتح الشهر للتعديل لازم نجيب المصدر الحي من السيرفر. لو فشل: ممنوع نعرض شهر فاضي أو أرقام قديمة
+// مكانه — بنعلّم الخطأ بصوت عالي (mtFault + رسالة حمرا) ونسيب زر "تحديث الأرقام" في إيده.
+async function commReloadLive(){
+  const m=COMM.month, box=document.getElementById('comm-body');
+  if(!box) return false;
+  box.innerHTML='<div style="padding:30px;text-align:center;color:#8B7B60">جاري تحميل الأرقام الحية للشهر...</div>';
+  try{
+    const src=await srrRpc('comm_source',{p_month:m});
+    if(COMM.month!==m) return true; // اتغيّر الشهر وهو مستني — مانلمسش الشاشة
+    const saved=src.saved; delete src.saved;
+    COMM.src=src; COMM.meta=saved||COMM.meta||null;
+    if(saved&&saved.data&&Object.keys(saved.data).length) COMM.data=saved.data;
+    if(!COMM.data.roles) COMM.data.roles=JSON.parse(JSON.stringify(src.prev_roles||COMM_ROLES_DEF));
+    if(!COMM.data.p) COMM.data.p={}; if(!COMM.data.drivers) COMM.data.drivers=[];
+    commRender();
+    return true;
+  }catch(e){
+    mtFault('شاشة العمولات','مصدر الشهر الحي بعد فك الاعتماد (comm_source)',e);
+    box.innerHTML=`<div style="background:#FDECEA;border:2px solid #E9A9A2;color:#A32D2D;border-radius:12px;padding:14px;font:800 13px Cairo,Tahoma,sans-serif;line-height:1.9">❌ الشهر اتفتح للتعديل، بس أرقامه الحية ماتحمّلتش: ${commE(e.message||e)}<br><span style="font-weight:700">الشاشة مش هتعرض أرقام قديمة أو فاضية مكانها — اضغط "تحديث الأرقام" فوق عشان تحاول تاني.</span></div>`;
+    return false;
+  }
+}
 function commLocked(){ return COMM.status==='approved'; }
 function commSrc(){ return (commLocked()&&COMM.data.snap&&COMM.data.snap.src)?COMM.data.snap.src:COMM.src; }
 
@@ -72328,7 +72353,12 @@ async function commSave(status,quiet){
   COMM.saving=false; commRender();
 }
 async function commApprove(){
-  if(commLocked()){ if(!confirm('تفتح الشهر للتعديل؟ الأرقام هترجع تتحدّث من السيستم لحد ما تعتمده تاني.')) return; delete COMM.data.snap; await commSave('draft'); showToast('🔓 الشهر اتفتح للتعديل'); return; }
+  if(commLocked()){ if(!confirm('تفتح الشهر للتعديل؟ الأرقام هترجع تتحدّث من السيستم لحد ما تعتمده تاني.')) return;
+    delete COMM.data.snap; await commSave('draft');
+    // 11/12/2026 (أحمد): بعد فك الاعتماد مفيش نسخة محفوظة نعرض منها — لازم نجيب المصدر الحي من السيرفر
+    const ok=await commReloadLive();
+    showToast(ok?'🔓 الشهر اتفتح للتعديل':'⚠️ الشهر اتفتح، بس الأرقام الحية ماتحمّلتش — اضغط "تحديث الأرقام"');
+    return; }
   const md=COMM.model||commBuild(); const miss=[]; ['cairo','alex'].forEach(rg=>[...md.M[rg].sales,...md.M[rg].coord].forEach(sc=>sc.rows.forEach(r=>{ if(r.named&&r.job!==COMM_ADMIN&&!(r.target>0)) miss.push(r.name); })));
   if(!confirm(`تعتمد عمولة ${commMonthLabel(COMM.month)}؟\nإجمالي العمولة ${commN(md.tot.sales+md.tot.coord+md.tot.drivers)}${miss.length?`\n⚠️ ${miss.length} من غير هدف (مش هياخدوا): ${miss.slice(0,6).join('، ')}${miss.length>6?'...':''}`:''}\n\nالأرقام هتتحفظ زي ما هي ومش هتتغير بعد كده.`)) return;
   if(commEvalCfg().on&&!commEvalData()) await commEvalLoad();
