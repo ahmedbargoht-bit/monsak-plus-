@@ -3,6 +3,11 @@
   mansek-admin — لوحة تحكم مودرن تريد
   CHANGELOG — سجل التعديلات (أحدث أولاً)
 ════════════════════════════════════════════════════════════════
+  v5.8 | 2026-12-11 | شاشة رصيد مخزن المندوب: الرصيد كله بقى يتحسب في السيرفر (دالة mt_rep_balance في mt-rep-balance-rpc.sql) بدل تنزيل ~8,500 صف / 11.35 ميجا وتجميع الـJSON في المتصفح — ولو الدالة لسه ماتعملتش الشاشة شغالة زي ما هي بنفس الأرقام وبتحذّر إن الدالة ناقصة
+  v5.7 | 2026-12-11 | إصلاحين في شاشة مبيعات اليوم: (1) قراءة فواتير الشهر (deliveries) كانت بتتخطى لما mt_rep_today ترجع بيانات، فـ"تصنيف المناديب" كان بيطلع كل المناديب 0% و"ضعيف" من غير تحذير — بقت دايمة (من الكاش). (2) مبيعات اليوم كانت بتتجمع مرتين (من الدالة ومن الفواتير) لما المصدرين موجودين — بقت من مصدر واحد بس
+  v5.6 | 2026-12-11 | شاشة مبيعات اليوم: مبيعات اليوم لكل مندوب بقت تتحسب في السيرفر (دالة mt_rep_today في mt-rep-today-rpc.sql) بدل تنزيل كل فواتير الشهر — ولو الدالة لسه ماتعملتش الشاشة تقولها
+  v5.5 | 2026-12-11 | شاشة الأهداف الشهرية: صافي كل مندوب بقى يتحسب في السيرفر (دالة mt_rep_net في mt-rep-net-rpc.sql) بدل تنزيل الفواتير والمرتجعات — ولو الدالة لسه ماتعملتش الشاشة تقولها
+  v5.4 | 2026-12-11 | أسوأ 20 مكان كان الخطأ فيهم بيتخفي: كل قراءة فشلت بقت تظهر على الشاشة (mtFault) — رقم "—" أو تنبيه أحمر بدل صفر واثق + فحص آلي mt-silent-check.mjs
   v5.3 | 2026-12-11 | مصدر واحد لفلاتر الحذف والإلغاء (mtLiveQS / mtLiveParams) + فحص آلي mt-filter-check.mjs بيمنع أي قراءة تنساهم
   v5.2 | 2026-12-11 | تصحيح أرقام المرتجعات: استبعاد الصفوف الملغية في كل قراءة بتغذي رقم معروض + فلتر الحذف الناعم في رصيد المندوبين
   v5.1 | 2026-12-11 | sbGuard v3: مفيش قراءة بتقف عند 1000 صف (تصحيح sb() + شيل السقوف) + العدّ من السيرفر بدل تنزيل 73 ألف صف + فحص ذاتي
@@ -8054,9 +8059,9 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
             <div class="card-title"><i class="ti ti-calendar" style="color:#276749"></i> فلتر الفترة</div>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <span style="font-size:12px;color:var(--text2)">من</span>
-              <input type="date" id="repbal-from" onchange="repbalApplyPeriod()" style="padding:6px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:Cairo,sans-serif;background:#fff;color:#2C2C2A"/>
+              <input type="date" id="repbal-from" onchange="repbalPeriodChanged()" style="padding:6px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:Cairo,sans-serif;background:#fff;color:#2C2C2A"/>
               <span style="font-size:12px;color:var(--text2)">إلى</span>
-              <input type="date" id="repbal-to" onchange="repbalApplyPeriod()" style="padding:6px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:Cairo,sans-serif;background:#fff;color:#2C2C2A"/>
+              <input type="date" id="repbal-to" onchange="repbalPeriodChanged()" style="padding:6px 8px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:Cairo,sans-serif;background:#fff;color:#2C2C2A"/>
               <span onclick="repbalClearPeriod()" style="font-size:12px;color:#731E2E;cursor:pointer;text-decoration:underline">الكل</span>
             </div>
             <div id="repbal-period-note" style="font-size:11px;color:var(--text2);margin-top:6px">بدون تحديد فترة: الرصيد المعروض هو البضاعة الفعلية الموجودة في عربية كل مندوب دلوقتي (بعد كل حركات البيع والمرتجع من 21/9/2026 لحد النهاردة).</div>
@@ -11415,10 +11420,22 @@ async function sgLoad(){
     }
     // pagination كاملة (مش limit ثابت) — الرقم ده بيتحسب منه "المبيعات الفعلية"
     // ولازم يكون شامل 100% حتى لو عدد الفواتير في الشهر زاد عن 5000
-    const [salesData, retsData] = await Promise.all([
-      fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,total_net,total_tax,delivery_date&delivery_date=gte.${dateFrom}&delivery_date=lte.${dateTo}${mtLiveQS('sales_deliveries')}`, H),
-      fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_returns?select=rep_name,total_net,total_tax,return_date&return_date=gte.${dateFrom}&return_date=lte.${dateTo}${mtLiveQS('sales_returns')}`, H)
-    ]);
+    // v5.5: الصافي لكل مندوب بقى يتحسب في السيرفر (دالة mt_rep_net) — مفيش تنزيل فواتير ومرتجعات
+    // خام للمتصفح ولا جمع هنا. لو الدالة لسه ماتعملتش بنكمل بالطريقة القديمة وبنقولها على الشاشة.
+    let repNetRows = null, repNetMissing = false;
+    try{
+      const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_rep_net`,{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify({p_from:dateFrom,p_to:dateTo})});
+      if(rpcRes.ok){ const j = await rpcRes.json(); if(Array.isArray(j)) repNetRows = j; else repNetMissing = true; }
+      else repNetMissing = true;
+    }catch(e){ repNetMissing = true; }
+    let salesData = [], retsData = [];
+    if(!repNetRows){
+      [salesData, retsData] = await Promise.all([
+        fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,total_net,total_tax,delivery_date&delivery_date=gte.${dateFrom}&delivery_date=lte.${dateTo}${mtLiveQS('sales_deliveries')}`, H),
+        fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_returns?select=rep_name,total_net,total_tax,return_date&return_date=gte.${dateFrom}&return_date=lte.${dateTo}${mtLiveQS('sales_returns')}`, H)
+      ]);
+      mtFault('شاشة الأهداف','دالة mt_rep_net لسه ماتعملتش — الصافي بيتحسب في المتصفح (أبطأ)', new Error('RPC 404'));
+    }
 
     // بناء maps
     const tgtMap = {};
@@ -11432,8 +11449,12 @@ async function sgLoad(){
     // ── المحقق الرسمي: من الدالة الموحدة في السيرفر (تقرير الشركة + فواتير التطبيق بعده) ──
     // التعديل اليدوي اتلغى؛ لو الفترة مش بادئة من أول الشهر (عرض جزئي) بيتحسب من فواتير التطبيق للفترة دي بس.
     const rawSalesMap = {};
-    salesData.forEach(s=>{ rawSalesMap[s.rep_name] = (rawSalesMap[s.rep_name]||0) + ((s.total_net||0)-(s.total_tax||0)); });
-    retsData.forEach(r=>{  rawSalesMap[r.rep_name] = (rawSalesMap[r.rep_name]||0) - ((r.total_net||0)-(r.total_tax||0)); });
+    if(repNetRows){
+      repNetRows.forEach(x=>{ if(x && x.rep_name) rawSalesMap[x.rep_name] = +x.net || 0; });
+    } else {
+      salesData.forEach(s=>{ rawSalesMap[s.rep_name] = (rawSalesMap[s.rep_name]||0) + ((s.total_net||0)-(s.total_tax||0)); });
+      retsData.forEach(r=>{  rawSalesMap[r.rep_name] = (rawSalesMap[r.rep_name]||0) - ((r.total_net||0)-(r.total_tax||0)); });
+    }
     let salesMap = {...rawSalesMap};
     let overridesMap = {};
     if(dateFrom === monthFullFrom && dateTo.slice(0,7) === monthStr){
@@ -11443,12 +11464,13 @@ async function sgLoad(){
     }
 
     // خصومات العملاء المحفوظة للشهر
-    let discRow = null;
+    let discRow = null, sgDiscFault = false, sgSharesFault = false;
     try{
       const dr = await fetch(`${SUPABASE_URL}/rest/v1/sales_goal_discounts?select=*&month=eq.${monthStr}`,{headers:H});
-      const dj = dr.ok ? await dr.json() : [];
+      if(!dr.ok) throw new Error('HTTP '+dr.status);
+      const dj = await dr.json();
       discRow = dj[0]||null;
-    }catch(e){}
+    }catch(e){ sgDiscFault = true; mtFault('شاشة الأهداف','خصومات العملاء للشهر (sales_goal_discounts)',e); }
     const dcEl = document.getElementById('sg-disc-cairo'), daEl = document.getElementById('sg-disc-alex');
     if(dcEl) dcEl.value = discRow ? (+discRow.cairo_discount||0) : 0;
     if(daEl) daEl.value = discRow ? (+discRow.alex_discount||0) : 0;
@@ -11457,11 +11479,20 @@ async function sgLoad(){
     let discShares = null;
     try{
       const shr = await fetch(`${SUPABASE_URL}/rest/v1/rpc/rep_goal_discount_shares`,{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify({p_month:monthStr})});
-      if(shr.ok){ discShares = {}; (await shr.json()).forEach(x=>{ discShares[x.rep_name] = {region:x.region, share:+x.share||0}; }); }
-    }catch(e){}
+      if(!shr.ok) throw new Error('HTTP '+shr.status);
+      discShares = {}; (await shr.json()).forEach(x=>{ discShares[x.rep_name] = {region:x.region, share:+x.share||0}; });
+    }catch(e){ sgSharesFault = true; mtFault('شاشة الأهداف','توزيع الخصم على المناديب (rep_goal_discount_shares)',e); }
     _sgData = { supervisors: supData, reps: repData, targets: tgtMap, sales: salesMap, preDiscSales: {...salesMap}, rawSales: rawSalesMap, overrides: overridesMap, month: monthStr, branchCount: branchCountMap, supSourceTable, discShares, discTotals:{cairo:0,alex:0} };
     sgApplyDiscounts();
     sgRender();
+    // v5.5: لو الدالة مش موجودة، الشاشة شغالة بالأرقام الصحيحة بس أبطأ — وده بيبان على الشاشة
+    if(repNetMissing) mtFaultNote(details.querySelector('div') || details, 'repnet', '⚠️ دالة mt_rep_net لسه ماتعملتش في Supabase — الشاشة شغالة بالطريقة القديمة (بتنزّل الفواتير وتحسبها في المتصفح) فهي أبطأ. شغّل ملف mt-rep-net-rpc.sql مرة واحدة.');
+    else { const e0 = document.getElementById('mtfn-repnet'); if(e0) e0.style.display = 'none'; }
+    // v5.4: الخصم فشل يتحمل = مفيش خصم مطبّق، والرقم بيطلع أعلى من الحقيقة — لازم يبان
+    if(sgDiscFault) mtFaultNote(document.getElementById('sg-disc-cairo'), 'sgdisc', '⚠️ خصومات العملاء للشهر ماتحملتش — الخانات دي بتقول 0 وهي مش صفر. اضغط تحديث قبل ما تعتمد أي رقم');
+    else { const e0 = document.getElementById('mtfn-sgdisc'); if(e0) e0.style.display = 'none'; }
+    if(sgSharesFault) mtFaultNote(document.getElementById('sg-disc-alex') || document.getElementById('sg-disc-cairo'), 'sgshare', '⚠️ توزيع الخصم على المناديب ماتحملش — الخصم اتوزع بالطريقة القديمة (بنسبة بيع كل مندوب)، فممكن أرقام المشرفين تختلف عن المعتمد. اضغط تحديث');
+    else { const e1 = document.getElementById('mtfn-sgshare'); if(e1) e1.style.display = 'none'; }
     srrRefresh(monthStr);
   }catch(e){
     details.innerHTML = `<div style="text-align:center;padding:40px;color:#C55B48">تعذر التحميل: ${e.message}</div>`;
@@ -13344,15 +13375,17 @@ async function sgAchRefreshRaw(){
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
     const encName = encodeURIComponent(repName);
     const [dRows, rRows] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=total_net,total_tax&rep_name=eq.${encName}&delivery_date=gte.${from}&delivery_date=lte.${to}${mtLiveQS('sales_deliveries')}&limit=5000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
-      fetch(`${SUPABASE_URL}/rest/v1/sales_returns?select=total_net,total_tax&rep_name=eq.${encName}&return_date=gte.${from}&return_date=lte.${to}${mtLiveQS('sales_returns')}&limit=5000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[])
+      fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=total_net,total_tax&rep_name=eq.${encName}&delivery_date=gte.${from}&delivery_date=lte.${to}${mtLiveQS('sales_deliveries')}&limit=5000`,{headers:H}).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); }),
+      fetch(`${SUPABASE_URL}/rest/v1/sales_returns?select=total_net,total_tax&rep_name=eq.${encName}&return_date=gte.${from}&return_date=lte.${to}${mtLiveQS('sales_returns')}&limit=5000`,{headers:H}).then(r=>{ if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); })
     ]);
     let net = 0;
     (Array.isArray(dRows)?dRows:[]).forEach(d=>{ net += (d.total_net||0)-(d.total_tax||0); });
     (Array.isArray(rRows)?rRows:[]).forEach(r=>{ net -= (r.total_net||0)-(r.total_tax||0); });
     _sgAchEdit.rangeRaw = Math.round(net);
     if(rawEl) rawEl.textContent = Math.round(net).toLocaleString('en-US');
-  }catch(e){ if(rawEl) rawEl.textContent='—'; }
+  }catch(e){ if(rawEl) rawEl.textContent='—';
+    mtFault('شاشة الأهداف','صافي المندوب الخام للفترة (sales_deliveries / sales_returns)',e);
+    mtFaultNote(rawEl, 'sgraw', '⚠️ صافي الفترة ماتحملش — الرقم مش صفر، اتحط "—". اضغط تحديث قبل ما تحفظ تعديل يدوي'); }
 }
 
 function sgCloseAchievedModal(){
@@ -15229,7 +15262,7 @@ async function adminCheckReturnsBadge(){
     else { const r2=await fetch(`${SUPABASE_URL}/rest/v1/returns?status=eq.new${mtLiveQS('returns')}&select=id`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}); const d=await r2.json(); count=Array.isArray(d)?d.length:0; }
     const badge=document.getElementById('nav-ret-badge');
     if(badge){badge.textContent=count;badge.style.display=count?'':'none';}
-  }catch(e){}
+  }catch(e){ mtFault('بادج المرتجعات','عدد المرتجعات الجديدة',e); mtErrBadge('nav-ret-badge','قراءة العدد فشلت'); }
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -15502,7 +15535,7 @@ async function adminCheckExpiryBadge(){
     });
     const badge=document.getElementById('nav-expiry-badge');
     if(badge){ badge.textContent=count; badge.style.display=count?'':'none'; }
-  }catch(e){}
+  }catch(e){ mtFault('بادج الصلاحية','عدد الأصناف القريبة من الانتهاء',e); mtErrBadge('nav-expiry-badge','قراءة العدد فشلت'); }
 }
 
 // ══════════════════════════════════════════════════════════════
@@ -15622,7 +15655,9 @@ function startExcBadgePolling(){
       const count = Array.isArray(data)?data.length:0;
       const badge = document.getElementById('nav-exc-badge');
       if(badge){ badge.textContent=count; badge.style.display=count?'':'none'; }
-    }catch(e){}
+      window._excBadgeFault = 0;
+    }catch(e){ mtErrBadge('nav-exc-badge','قراءة العدد فشلت');
+      if(!window._excBadgeFault){ window._excBadgeFault = 1; mtFault('بادج استثناءات الكاشير','عدد الاستثناءات المستنية',e); } }
   }, 60000);
 }
 function stopExcBadgePolling(){
@@ -16910,6 +16945,67 @@ function mtLiveParams(table){
   if(MT_TABLES_SOFT_DELETED.has(t)) p.deleted_at = 'is.null';
   if(MT_TABLES_SUPERSEDED.has(t))   p.superseded_at = 'is.null';
   return p;
+}
+
+// ════════════════════════════════════════════════════════════════════
+// v5.4 — مصدر واحد لفشل القراءات (mtFault): أي قراءة بتفشل لازم تبان
+// على الشاشة، مش تتحول لصفر أو لجدول فاضي بيقول "مفيش بيانات".
+// السبب: catch فاضي كان بيخلي الشاشة تعرض رقم واثق وهو غلط.
+// ════════════════════════════════════════════════════════════════════
+const MT_DASH = '—';
+window.MT_FAULTS = [];
+function mtFault(scope, what, err){
+  try{
+    const rec = {scope:String(scope||''), what:String(what||''), at:new Date().toISOString(),
+                 msg:(err && (err.message || err.msg)) ? String(err.message||err.msg).slice(0,160) : String(err||'').slice(0,160)};
+    window.MT_FAULTS.push(rec);
+    if(window.MT_FAULTS.length > 80) window.MT_FAULTS.shift();
+    try{ console.warn('[mtFault]', rec.scope, '|', rec.what, '|', rec.msg); }catch(_){}
+    if(typeof warnIncomplete === 'function') warnIncomplete(rec.scope + ': ' + rec.what);
+    mtFaultChip();
+  }catch(_){}
+  return null;
+}
+// شريحة صغيرة ثابتة على الشاشة — عشان التحذير ميطيرش بعد 9 ثواني والأرقام تفضل ناقصة
+function mtFaultChip(){
+  try{
+    let el = document.getElementById('mt-fault-chip');
+    if(!el){ el = document.createElement('div'); el.id = 'mt-fault-chip';
+      el.style.cssText = 'position:fixed;bottom:10px;left:10px;z-index:2147483646;background:#8A1F17;color:#fff;font:800 11.5px Cairo,Tahoma,sans-serif;padding:6px 11px;border-radius:999px;box-shadow:0 4px 14px rgba(0,0,0,.28);direction:rtl;cursor:pointer;display:none';
+      el.onclick = function(){ try{ alert('قراءات فشلت — الأرقام اللي عليها "—" أو ⚠️ ناقصة:\n\n' + window.MT_FAULTS.map(function(f){ return '• ' + f.scope + ' — ' + f.what; }).join('\n')); }catch(_){} };
+      (document.body || document.documentElement).appendChild(el); }
+    const n = window.MT_FAULTS.length;
+    el.textContent = '⚠️ ' + n + ' قراءة فشلت — أرقام ناقصة';
+    el.style.display = n ? 'block' : 'none';
+  }catch(_){}
+}
+window.mtFaultCount = function(){ return window.MT_FAULTS.length; };
+window.mtFaultList  = function(){ return window.MT_FAULTS.slice(); };
+function mtDash(v){ return (v===null || v===undefined || (typeof v==='number' && !isFinite(v))) ? MT_DASH : v; }
+// صف جدول بيقول "ماتحملتش" بدل جدول فاضي معناه "مفيش بيانات"
+function mtErrRow(cols, what){
+  return '<tr><td colspan="' + (cols||8) + '" style="text-align:center;padding:18px;background:#FDECEA;color:#A32D2D;font:800 12.5px Cairo,Tahoma,sans-serif;line-height:1.8">⚠️ تعذر تحميل ' + (what||'البيانات') + ' — الجدول ده مش فاضي، البيانات ماتحملتش. اضغط تحديث</td></tr>';
+}
+function mtErrBox(what){
+  return '<div style="text-align:center;padding:18px;background:#FDECEA;border:1.5px solid #E9A9A2;border-radius:10px;color:#A32D2D;font:800 12.5px Cairo,Tahoma,sans-serif;line-height:1.8">⚠️ تعذر تحميل ' + (what||'البيانات') + ' — مش معناها إن مفيش بيانات. اضغط تحديث</div>';
+}
+// بادج العدد: لو العدد ماتحملش منعرضهوش صفر مخفي — بنعلمه "؟"
+function mtErrBadge(id, why){
+  const b = document.getElementById(id);
+  if(!b) return;
+  b.textContent = '؟';
+  b.title = 'تعذر تحميل العدد' + (why ? ' (' + why + ')' : '') + ' — مش معنى إنه صفر';
+  b.style.display = 'inline-block';
+}
+// ملاحظة حمراء تحت عنصر موجود على الشاشة (بترجع لنفس المكان كل مرة)
+function mtFaultNote(anchorEl, key, text){
+  if(!anchorEl) return null;
+  let el = document.getElementById('mtfn-' + key);
+  if(!el){ el = document.createElement('div'); el.id = 'mtfn-' + key;
+    el.style.cssText = 'margin:6px 0;background:#FDECEA;border:1.5px solid #E9A9A2;color:#A32D2D;border-radius:8px;padding:6px 10px;font:800 11.5px Cairo,Tahoma,sans-serif;line-height:1.7';
+    anchorEl.insertAdjacentElement('afterend', el); }
+  el.textContent = text; el.style.display = '';
+  return el;
 }
 
 async function sb(table, params={}, opts={}){
@@ -19969,8 +20065,10 @@ async function lbLoadQualityData(){
     _lbProducts = await mtFetchAll('products',
       {grp:'in.('+grps.map(g=>'"'+String(g).replace(/"/g,'')+'"').join(',')+')'},
       {select:'name,branch,snf,created_at,visit_id', order:'created_at.desc'});
-  }catch(e){ _lbProducts = []; }
+  }catch(e){ _lbProducts = []; mtFault('الليدربورد','أصناف المجموعات (products) — معايير جودة التنفيذ',e); }
   renderLB();
+  if(!_lbProducts.length){ try{ mtFaultNote(document.querySelector('#panel-leaderboard .page-header'), 'lb', '⚠️ أصناف المجموعات ماتحملتش — معايير جودة التنفيذ (التوفر / الصلاحية) هتطلع صفر أو مش مقاسة. اضغط تحديث'); }catch(_){ /* العنصر مش موجود — التنبيه العام لسه ظاهر */ } }
+  else { const _e0 = document.getElementById('mtfn-lb'); if(_e0) _e0.style.display = 'none'; }
 }
 window.lbLoadQualityData = lbLoadQualityData;
 
@@ -31953,8 +32051,11 @@ async function sppExportExcel(){
   try{
     const iRes = await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc&limit=5000`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    allItems = iRes.ok ? await iRes.json().catch(()=>[]) : [];
-  }catch(e){}
+    if(!iRes.ok) throw new Error('HTTP '+iRes.status);
+    allItems = await iRes.json();
+    if(!Array.isArray(allItems)) throw new Error('رد غير متوقع');
+  }catch(e){ mtFault('تصدير خطط المبيعات','بنود الخطط (sales_plan_items)',e);
+    showToast('❌ تعذر تحميل بنود الخطط — التصدير اتوقف عشان الملف ميبقاش ناقص','err'); return; }
 
   // ── Sheet 1: ملخص الخطط ───────────────────────────────────────
   const SUMCOLS = ['#','المشرف','القطاع','الأسبوع من','الأسبوع إلى','الهدف (ج)','المحقق (ج)','زيارات مخططة','زيارات فعلية','الحالة','ملاحظات'];
@@ -32082,8 +32183,11 @@ async function sppExportPDF(){
   try{
     const iRes = await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc&limit=5000`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    allItems = iRes.ok ? await iRes.json().catch(()=>[]) : [];
-  }catch(e){}
+    if(!iRes.ok) throw new Error('HTTP '+iRes.status);
+    allItems = await iRes.json();
+    if(!Array.isArray(allItems)) throw new Error('رد غير متوقع');
+  }catch(e){ mtFault('تصدير خطط المبيعات','بنود الخطط (sales_plan_items)',e);
+    showToast('❌ تعذر تحميل بنود الخطط — التصدير اتوقف عشان الملف ميبقاش ناقص','err'); return; }
 
   const rows = _sppPlans.map((p,i)=>{
     const st = SPP_STATUS[p.status]||{label:p.status,color:'#888',bg:'#f5f5f5'};
@@ -35211,7 +35315,8 @@ async function sretLoad(){
   try{
     data = await fetchAllRows(url, {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`});
     if(!Array.isArray(data)) data=[];
-  }catch(e){}
+  }catch(e){ mtFault('شاشة المرتجعات','قايمة المرتجعات',e);
+    tbody.innerHTML = mtErrRow(10, 'قايمة المرتجعات'); return; }
 
   if(SRET_SEL.route.size){
     const okB = new Set(sretScopeRows('branch').map(r=>r.branch_name));
@@ -35673,7 +35778,10 @@ async function smissLoad(){
   try{
     data = await fetchAllRows(url, {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`});
     if(!Array.isArray(data)) data=[];
-  }catch(e){}
+  }catch(e){ mtFault('شاشة النواقص','قايمة النواقص',e);
+    const k=document.getElementById('smiss-kpi'); if(k) k.innerHTML = mtErrBox('أرقام النواقص');
+    const w=document.getElementById('smiss-warning'); if(w){ w.style.display=''; w.textContent='⚠️ تعذر تحميل النواقص — مش معنى إن مفيش نواقص'; }
+    tbody.innerHTML = mtErrRow(9, 'قايمة النواقص'); return; }
 
   if(route!=='all'){
     const branches = adminGetBranches(grp, route);
@@ -41397,8 +41505,14 @@ async function fetchAllRows(baseUrl, headers, pageSize, strict){
       await new Promise(r=>setTimeout(r, 700*(attempt+1)));
     }
     if(!res || !res.ok){
-      if(strict) throw new Error('تعذّر تحميل كل البيانات ('+(res?('HTTP '+res.status):'اتصال')+') — اضغط عرض تاني');
+      const _why = res ? ('HTTP '+res.status) : 'اتصال';
+      if(strict) throw new Error('تعذّر تحميل كل البيانات ('+_why+') — اضغط عرض تاني');
       console.error('[fetchAllRows] بيانات ناقصة:', baseUrl, offset);
+      // v5.4: قبل كده كانت الفشل بيتكتب في الكونسول بس والشاشة تعرض صفر/جدول فاضي.
+      // دلوقتي: بيتسجل على الشاشة، ولو صفحة واحدة ماحملتش خالص بنرمي خطأ عشان الشاشة تقوله.
+      const _tbl = String(baseUrl).indexOf('/rest/v1/') >= 0 ? String(baseUrl).split('/rest/v1/')[1].split('?')[0] : 'fetchAllRows';
+      mtFault('قراءة بيانات', _tbl, new Error(_why));
+      if(!all.length) throw new Error('تعذّر تحميل البيانات ('+_why+')');
       break;
     }
     const page = await res.json();
@@ -45717,7 +45831,91 @@ function repbalInRange(dateStr, from, to){
 // التوريد/المرتجع (delivery_date/return_date) نوعهم "تاريخ" بس من غير وقت في القاعدة، فبنستخدم
 // created_at بتاعهم (اللي فيه وقت كامل) في مقارنة afterStart، وبنسيب delivery_date/return_date
 // للفلترة بالفترة (from/to) زي ما هي.
+// ══ v5.7: رصيد مخزن المندوب بقى يتحسب في السيرفر (دالة mt_rep_balance) ══
+// قبل كده: المتصفح كان بينزّل ~8,500 صف (11.35 ميجا) من 6 جداول (sales_deliveries,
+// sales_returns, rep_stock_requests, rep_car_inventory, rep_balance_adjustments,
+// rep_damaged_handovers) ويجمّع الـJSON بنفسه — 4.4 ثانية كل مرة.
+// دلوقتي: الدالة بترجع صف لكل (مندوب × صنف × طبقة) — ~600 صف / ~30 كيلو.
+// الحساب نفسه ما اتغيّرش: نفس الطبقات (صالح / مرتجع صالح / مرتجع تالف) بنفس الشروط،
+// ومجموعهم هو الرصيد اللي كان بيتعرض. ولو الدالة لسه ماتعملتش، الشاشة بترجع للطريقة
+// القديمة بالحرف (نفس الأرقام) وبتقولها في تنبيه أحمر — مش بتسكت ومش بتعرض صفر.
+let _repbalSrvFull   = null;   // نتيجة الدالة بدون فلتر فترة (الرصيد الفعلي الحالي)
+let _repbalSrvPeriod = null;   // نتيجة الدالة بالفترة المختارة فوق (لو فيه فترة)
+let _repbalFnMissing = false;  // الدالة مش موجودة → الشاشة شغالة بالطريقة القديمة
+const _repbalRepRaw  = {};     // حركة مندوب واحد بس — بتتحمّل عند الطلب (كارت الصنف/تحذير الرصيد)
+
+function repbalRpcH(){ return {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'}; }
+
+// بتنادي الدالة وترجّع نفس شكل الحساب القديم: balances[rep][snf] = كمية، وbreakdown للطبقات
+async function repbalRpcBalances(from, to){
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_rep_balance`,{
+    method:'POST', headers:repbalRpcH(),
+    body:JSON.stringify({p_reps:null, p_from:from||null, p_to:to||null})
+  });
+  if(!res.ok){
+    let m = ''; try{ m = (await res.json()).message || ''; }catch(e){ m = 'HTTP ' + res.status; }
+    const err = new Error(m || ('HTTP '+res.status));
+    err.status = res.status;
+    throw err;
+  }
+  const rows = await res.json();
+  if(!Array.isArray(rows)) throw new Error('رد غير متوقع من mt_rep_balance');
+  const balances = {}, breakdown = {valid:{}, retValid:{}, retDamaged:{}}, startDates = {};
+  const LAYER = {valid:'valid', ret_valid:'retValid', ret_damaged:'retDamaged'};
+  rows.forEach(row=>{
+    if(!row || !row.rep_name) return;
+    if(row.layer === 'start'){ startDates[row.rep_name] = row.start_at; return; }
+    const snf = row.snf, q = +row.qty || 0;
+    if(!snf) return;
+    balances[row.rep_name] = balances[row.rep_name] || {};
+    balances[row.rep_name][snf] = (balances[row.rep_name][snf] || 0) + q;
+    const key = LAYER[row.layer];
+    if(key){
+      breakdown[key][row.rep_name] = breakdown[key][row.rep_name] || {};
+      breakdown[key][row.rep_name][snf] = (breakdown[key][row.rep_name][snf] || 0) + q;
+    }
+  });
+  return {balances, breakdown, startDates, rowCount: rows.length};
+}
+
+// حركة مندوب واحد (كارت الصنف / تحذير الرصيد) — من دالة mt_rep_balance_ledger بدل ما كانت
+// حركة كل المناديب تتنزّل مع الشاشة. بترجع null في الوضع القديم (الداتا الخام موجودة أصلاً).
+async function repbalLedgerLoad(rep){
+  if(_repbalRepRaw[rep]) return _repbalRepRaw[rep];
+  if(_repbalFnMissing || !_repbalSrvFull) return null;
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_rep_balance_ledger`,{
+    method:'POST', headers:repbalRpcH(), body:JSON.stringify({p_rep:rep})
+  });
+  if(!res.ok){
+    let m = ''; try{ m = (await res.json()).message || ''; }catch(e){ m = 'HTTP ' + res.status; }
+    const err = new Error(m || ('HTTP '+res.status));
+    err.status = res.status;
+    throw err;
+  }
+  const rows = await res.json();
+  if(!Array.isArray(rows)) throw new Error('رد غير متوقع من mt_rep_balance_ledger');
+  _repbalRepRaw[rep] = {mv: rows.filter(r=>r && r.snf).map(r=>({
+    snf: r.snf,
+    t: r.at ? new Date(r.at).toISOString() : '',
+    qty: +r.qty || 0,
+    doc: r.doc || '',
+    kind: r.kind || 'adj'
+  }))};
+  return _repbalRepRaw[rep];
+}
+
+// فلتر الفترة: في وضع السيرفر لازم نعيد النداء؛ في الوضع القديم الفلترة محلية زي الأول بالظبط
+function repbalPeriodChanged(){
+  if(_repbalFnMissing && _repbalRawBalanceData && (_repbalRawBalanceData.dels||[]).length) repbalApplyPeriod();
+  else repbalLoad();
+}
+
 function repbalCalcBalances(raw, from, to, has){
+  // v5.7: الأرقام جاية جاهزة من الدالة (نفس المفاتيح ونفس الكسور) — بنرجعها زي ما هي
+  if(_repbalSrvFull && raw === _repbalRawBalanceData){
+    if(!has) return _repbalSrvFull.balances;
+    if(_repbalSrvPeriod) return _repbalSrvPeriod.balances;
+  }
   const bal = {};
   const startDates = raw.startDates || {};
   const add = (rep,item,qty)=>{ if(!rep||!item) return; bal[rep]=bal[rep]||{}; bal[rep][item]=(bal[rep][item]||0)+qty; };
@@ -45755,6 +45953,11 @@ function repbalCalcBalances(raw, from, to, has){
 // بنفصّل المرتجع المعلّق لصالح/تالف باستخدام valid_qty/damaged_qty المسجّلين وقت رفعه (لو
 // صنف قديم قبل ميزة الفصل ومفيهوش الحقلين دول، نحسبه "مرتجع صالح" بالكامل افتراضيًا).
 function repbalCalcBreakdown(raw, from, to, has){
+  // v5.7: نفس الحكاية — الطبقات جاية من الدالة
+  if(_repbalSrvFull && raw === _repbalRawBalanceData){
+    if(!has) return _repbalSrvFull.breakdown;
+    if(_repbalSrvPeriod) return _repbalSrvPeriod.breakdown;
+  }
   const valid = {}, retValid = {}, retDamaged = {};
   const startDates = raw.startDates || {};
   const addTo = (map,rep,item,qty)=>{ if(!rep||!item) return; map[rep]=map[rep]||{}; map[rep][item]=(map[rep][item]||0)+qty; };
@@ -45809,7 +46012,7 @@ function repbalApplyPeriod(){
 function repbalClearPeriod(){
   const f = document.getElementById('repbal-from'), t = document.getElementById('repbal-to');
   if(f) f.value=''; if(t) t.value='';
-  repbalApplyPeriod();
+  repbalPeriodChanged();
 }
 
 async function repbalLoad(){
@@ -45820,7 +46023,8 @@ async function repbalLoad(){
   });
 
   const visible = CU.level==='gm' ? Object.keys(GROUPS) : CU.groups;
-  let repsAll = await sb('users', {role:'eq.sales', level:'eq.rep'}, {limit:1000, allPages:true}).catch(()=>[]);
+  let repbalFault = false; // v5.4: فشل أي قراءة هنا = الأرصدة مش محسوبة، مش صفر
+  let repsAll = await sb('users', {role:'eq.sales', level:'eq.rep'}, {limit:1000, allPages:true}).catch(e=>{ repbalFault = true; mtFault('رصيد مخزن المندوب','قايمة المناديب (users)',e); return []; });
   repsAll = (repsAll||[]).filter(r=>r.name!=='تحت التعيين' && r.status!=='inactive');
   repsAll = repsAll.filter(r=>visible.includes(r.grp||''));
   if(_repbalSelectedGrps.length) repsAll = repsAll.filter(r=>_repbalSelectedGrps.includes(r.grp));
@@ -45832,7 +46036,9 @@ async function repbalLoad(){
   if(!repNames.length){
     ['rbadm-pending','rbadm-all-requests','rbadm-balances'].forEach(id=>{
       const el = document.getElementById(id);
-      if(el) el.innerHTML = '<div style="text-align:center;padding:14px;color:var(--text2);font-size:12px">مفيش مناديب في المجموعات المختارة</div>';
+      if(el) el.innerHTML = repbalFault
+        ? '<div style="text-align:center;padding:14px;background:#FDECEA;color:#A32D2D;font-weight:800;font-size:12px;line-height:1.8">⚠️ تعذر تحميل قايمة المناديب — مش معناها إن مفيش مناديب. اضغط تحديث</div>'
+        : '<div style="text-align:center;padding:14px;color:var(--text2);font-size:12px">مفيش مناديب في المجموعات المختارة</div>';
     });
     return;
   }
@@ -45844,22 +46050,38 @@ async function repbalLoad(){
   // تعدّى السقف ده، كان بيحصل قطع صامت لبعض الصفوف (زي فواتير تسليم مندوب معيّن) من غير أي error
   // ظاهر — وده كان بيخلي رصيد بعض المناديب يفضل منفوخ (توريد من غير خصم بيعه الفعلي). عشان كده
   // اتحول كل استعلام هنا لـ fetchAllJ اللي بيعمل صفحات (pagination) لحد ما يجيب كل الصفوف فعليًا.
-  const fetchAllJ = async (url)=>{ try{ return await fetchAllRows(url,H); }catch(e){ return []; } };
+  const _rbFails = [];
+  // v5.7: بنجرّب الدالة الأول (الحساب في السيرفر). لو مش موجودة أو فشلت، بنكمّل بالطريقة
+  // القديمة بالحرف (نفس القراءات) — وبنعلّم الفشل على الشاشة عشان محدش يفتكر الرقم ده محسوب.
+  const _per = repbalGetPeriod();
+  let _srv = null;
+  _repbalSrvFull = null; _repbalSrvPeriod = null; _repbalFnMissing = false;
+  try{
+    _srv = await repbalRpcBalances(null, null);
+    if(_per.has) _repbalSrvPeriod = await repbalRpcBalances(_per.from, _per.to);
+    _repbalSrvFull = _srv;
+  }catch(e){
+    _srv = null; _repbalFnMissing = true;
+    mtFault('رصيد مخزن المندوب','دالة mt_rep_balance (حساب الرصيد في السيرفر)', e);
+  }
+  const fetchAllJ = async (url)=>{ try{ return await fetchAllRows(url,H); }catch(e){
+    const _t = String(url).split('/rest/v1/')[1] ? String(url).split('/rest/v1/')[1].split('?')[0] : String(url);
+    _rbFails.push(_t); mtFault('رصيد مخزن المندوب','حركة: '+_t,e); return []; } };
   const [pending, diffs, allReqs, dels, rets, reqsApproved, adjs, invRows, fullInv, reqDateRows, resets, handovers] = await Promise.all([
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.pending&archived_at=is.null&select=*&order=created_at.asc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&resolved=eq.false&diff=neq.0&order=created_at.desc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&archived_at=is.null&select=*&order=created_at.desc`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${encList})${mtLiveQS('sales_deliveries')}&select=id,rep_name,items,delivery_date,created_at,branch_name,invoice_number`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${encList})${mtLiveQS('sales_deliveries')}&select=id,rep_name,items,delivery_date,created_at,branch_name,invoice_number`),
     // 11/12/2026: deleted_at=is.null — كانت القراءة الوحيدة في اللوحة اللي بتقرا sales_returns
     // من غير فلتر الحذف الناعم، فمرتجعات محذوفة (22 صف لسه "معلّق" = 625 وحدة) كانت بتزوّد رصيد العربية.
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encList})${mtLiveQS('sales_returns')}&select=rep_name,items,return_date,receipt_status,created_at`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.approved&select=id,rep_name,items,decided_at,created_at,issued_items,received_items,receipt_status,received_at`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_balance_adjustments?rep_name=in.(${encList})&select=rep_name,snf,qty_delta,created_at,reason,adjusted_by`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&select=rep_name,created_at&order=created_at.asc`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encList})${mtLiveQS('sales_returns')}&select=rep_name,items,return_date,receipt_status,created_at`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&status=eq.approved&select=id,rep_name,items,decided_at,created_at,issued_items,received_items,receipt_status,received_at`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_balance_adjustments?rep_name=in.(${encList})&select=rep_name,snf,qty_delta,created_at,reason,adjusted_by`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&select=rep_name,created_at&order=created_at.asc`),
     fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=in.(${encList})&order=created_at.desc&select=id,rep_name,snf,counted_qty,counted_valid_qty,counted_returned_qty,computed_qty,diff,resolved,created_at`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&select=rep_name,created_at&order=created_at.asc`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_balance_resets?rep_name=in.(${encList})&select=rep_name,reset_at`),
-    fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_damaged_handovers?rep_name=in.(${encList})&select=rep_name,snf,qty,created_at&order=created_at.desc`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_stock_requests?rep_name=in.(${encList})&select=rep_name,created_at&order=created_at.asc`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_balance_resets?rep_name=in.(${encList})&select=rep_name,reset_at`),
+    _srv ? [] : fetchAllJ(`${SUPABASE_URL}/rest/v1/rep_damaged_handovers?rep_name=in.(${encList})&select=rep_name,snf,qty,created_at&order=created_at.desc`),
   ]);
 
   // لو المندوب اتعمله "تصفير رصيد" (بسبب أخطاء إدخال)، نتجاهل أي عد يدوي أو طلب بضاعة حصل
@@ -45877,7 +46099,7 @@ async function repbalLoad(){
   // startDates[rep] بقى تاريخ+وقت كامل (مش تاريخ بس) — لو المندوب اتصفّر رصيده وعمل جرد
   // جديد في نفس اليوم، أي حركة قبل لحظة التصفير بالظبط (حتى لو في نفس اليوم) لازم تتجاهل، ومقارنة
   // "تاريخ بس" مكنتش تفرّق بين قبل/بعد التصفير لو حصلوا في نفس اليوم (سبب باج رصيد منفوخ فعليًا).
-  const startDates = {};
+  const startDates = _srv ? Object.assign({}, _srv.startDates || {}) : {};
   const considerStart = (rows)=>{
     (rows||[]).forEach(row=>{
       if(!row.rep_name || !row.created_at) return;
@@ -45887,7 +46109,7 @@ async function repbalLoad(){
       if(!startDates[row.rep_name] || d < startDates[row.rep_name]) startDates[row.rep_name] = d;
     });
   };
-  considerStart(invRows); considerStart(reqDateRows);
+  if(!_srv){ considerStart(invRows); considerStart(reqDateRows); }
 
   // سجل الجرد الكامل لكل مندوب (كل عمليات العد اليدوي، معتمدة أو لسه محتاجة مراجعة) — ده اللي
   // بيوريه المودال بتاع كل مندوب. تسليم التالف لإدارة التوالف (rep_damaged_handovers) اتقصد
@@ -45901,8 +46123,23 @@ async function repbalLoad(){
   _repbalRawDiffs   = diffs||[];
   _repbalRawAllReqs = allReqs||[];
   _repbalRawBalanceData = {dels:dels||[], rets:rets||[], reqsApproved:reqsApproved||[], adjs:adjs||[], handovers:handovers||[], startDates};
+  // v5.4: لو أي حركة من حركات المخزن ماتحملتش، الرصيد الناتج غلط بالكامل — بنقولها بدل ما نعرض رقم
+  if(_rbFails.length){
+    const _names = [...new Set(_rbFails)].join(' · ');
+    ['rbadm-pending','rbadm-all-requests','rbadm-balances'].forEach(id=>{
+      const el = document.getElementById(id);
+      if(el) el.innerHTML = mtErrBox('حركات المخزن (' + _names + ') — الأرصدة دي مش محسوبة');
+    });
+    return;
+  }
   await ensureSplPrices(); // لازم الأسعار متحمّلة عشان عمود "القيمة" في طلبات البضاعة يظهر صح من أول تحميل
   repbalApplyPeriod();
+  // v5.7: الدالة مش موجودة → الشاشة شغالة بالطريقة القديمة بنفس الأرقام، وده بيبان على الشاشة
+  if(_repbalFnMissing){
+    mtFaultNote(document.getElementById('repbal-period-note'), 'repbalfn', '⚠️ دالة mt_rep_balance لسه ماتعملتش في Supabase — الرصيد بيتحسب في المتصفح من ~8,500 صف (أبطأ). شغّل ملف mt-rep-balance-rpc.sql مرة واحدة في SQL Editor وبعدها اضغط تحديث.');
+  }else{
+    const _oldNote = document.getElementById('mtfn-repbalfn'); if(_oldNote) _oldNote.style.display = 'none';
+  }
   // تحديث سجل تحويلات البضاعة بين المناديب كمان مع كل تحديث للتاب — زرار "تحديث" كان بينادي
   // repbalLoad() بس من غير rstadmLoad()، فكانت عمليات التحويل الجديدة مش بتظهر إلا بعد
   // إعادة تحميل الصفحة بالكامل
@@ -46421,14 +46658,24 @@ function repbalPendDayPDF(rep, dayKey){
 
 // تحذير الرصيد السالب: تفصيل الصنف (استلم/تعديلات/اتفوتر/الرصيد) من نفس داتا رصيد المناديب + إرسال PDF
 function lkadmWarnCalc(w){
-  const raw = _repbalRawBalanceData || {};
-  const rep = w.rep_name, sd = (raw.startDates||{})[rep];
+  const rep = w.rep_name;
+  const sd = ((_repbalSrvFull && _repbalSrvFull.startDates) || (_repbalRawBalanceData && _repbalRawBalanceData.startDates) || {})[rep];
   const items = (w.details && Array.isArray(w.details.items)) ? w.details.items : [];
   const m = {}; items.forEach(it=>{ m[it.snf] = {snf:it.snf, snap:+it.qty||0, got:0, adj:0, sold:0}; });
-  const after = d => !!(sd && d && d>=sd);
-  (raw.reqsApproved||[]).forEach(d=>{ if(d.rep_name===rep && after(rqEffDate(d))) rqEffItems(d).forEach(it=>{ if(m[it.name]) m[it.name].got += +it.qty||0; }); });
-  (raw.adjs||[]).forEach(a=>{ if(a.rep_name===rep && after(a.created_at) && m[a.snf]) m[a.snf].adj += +a.qty_delta||0; });
-  (raw.dels||[]).forEach(d=>{ if(d.rep_name===rep && after(d.created_at)) (d.items||[]).forEach(it=>{ if(m[it.name]) m[it.name].sold += +it.qty||0; }); });
+  const srvRep = _repbalRepRaw[rep];
+  if(srvRep && srvRep.mv){
+    // v5.7: نفس الحركة اللي بتيجي من دالة mt_rep_balance_ledger (مندوب واحد)
+    srvRep.mv.forEach(x=>{ const t=m[x.snf]; if(!t) return;
+      if(x.kind==='in') t.got += x.qty;
+      else if(x.kind==='adj') t.adj += x.qty;
+      else if(x.kind==='out') t.sold += -x.qty; });
+  }else{
+    const raw = _repbalRawBalanceData || {};
+    const after = d => !!(sd && d && d>=sd);
+    (raw.reqsApproved||[]).forEach(d=>{ if(d.rep_name===rep && after(rqEffDate(d))) rqEffItems(d).forEach(it=>{ if(m[it.name]) m[it.name].got += +it.qty||0; }); });
+    (raw.adjs||[]).forEach(a=>{ if(a.rep_name===rep && after(a.created_at) && m[a.snf]) m[a.snf].adj += +a.qty_delta||0; });
+    (raw.dels||[]).forEach(d=>{ if(d.rep_name===rep && after(d.created_at)) (d.items||[]).forEach(it=>{ if(m[it.name]) m[it.name].sold += +it.qty||0; }); });
+  }
   const rows = Object.values(m).map(r=>({...r, bal: Math.round((r.got + r.adj - r.sold)*100)/100})).sort((a,b)=>a.bal-b.bal);
   return {rows, start: sd || (w.details && w.details.start) || null};
 }
@@ -46440,11 +46687,20 @@ function lkadmWarnTable(rows, forPdf){
     ${rows.map((r,k)=>`<tr style="background:${k%2?'#FCFAF6':'#fff'}"><td style="${c}">${E(r.snf)}</td><td style="${c};text-align:center">${f(r.got)}</td><td style="${c};text-align:center">${r.adj?f(r.adj):'—'}</td><td style="${c};text-align:center">${f(r.sold)}</td><td style="${c};text-align:center;font-weight:900;color:${r.bal<0?'#9E1B1B':'#276749'}">${f(r.bal)}</td></tr>`).join('')}
   </table>`;
 }
-function lkadmWarnOpen(id){
+async function lkadmWarnOpen(id){
   const box = document.getElementById('lkadm-warn-'+id); if(!box) return;
   if(box.innerHTML){ box.innerHTML=''; return; }
   const w = (_lkadmRows||[]).find(x=>x.id===id); if(!w) return;
-  if(!_repbalRawBalanceData || !(_repbalRawBalanceData.dels||[]).length){ showToast('استنى لحظة لحد ما أرصدة المناديب تتحمّل','err'); return; }
+  if(!_repbalFnMissing && !_repbalRepRaw[w.rep_name]){
+    box.innerHTML = '<div style="font-size:11px;color:var(--text2);padding:6px">جارٍ تحميل حركة المندوب...</div>';
+    try{ await repbalLedgerLoad(w.rep_name); }
+    catch(e){
+      mtFault('رصيد مخزن المندوب','حركة المندوب (تحذير الرصيد)', e);
+      box.innerHTML = '<div style="font-size:11px;color:#9E1B1B;padding:6px">تعذر تحميل حركة المندوب — مش معناها إن مفيش حركة. اضغط تاني.</div>';
+      return;
+    }
+  }
+  if(_repbalFnMissing && (!_repbalRawBalanceData || !(_repbalRawBalanceData.dels||[]).length)){ showToast('استنى لحظة لحد ما أرصدة المناديب تتحمّل','err'); return; }
   const {rows, start} = lkadmWarnCalc(w);
   const neg = rows.filter(r=>r.bal<0).length;
   box.innerHTML = `<div style="margin-top:8px;background:#fff;border:1px solid #EAD9A8;border-radius:8px;padding:8px">
@@ -46453,8 +46709,12 @@ function lkadmWarnOpen(id){
     <button onclick="lkadmWarnPDF(${Number(id)})" style="margin-top:8px;width:100%;min-height:42px;background:#731E2E;color:#fff;border:none;border-radius:8px;font-size:13px;font-weight:800;font-family:Cairo,sans-serif;cursor:pointer">📤 إرسال PDF</button>
   </div>`;
 }
-function lkadmWarnPDF(id){
+async function lkadmWarnPDF(id){
   const w = (_lkadmRows||[]).find(x=>x.id===id); if(!w) return;
+  if(!_repbalFnMissing && !_repbalRepRaw[w.rep_name]){
+    try{ await repbalLedgerLoad(w.rep_name); }
+    catch(e){ mtFault('رصيد مخزن المندوب','حركة المندوب (PDF تحذير الرصيد)', e); showToast('تعذر تحميل حركة المندوب — جرّب تاني','err'); return; }
+  }
   const E = lkadmEsc;
   const {rows, start} = lkadmWarnCalc(w);
   const neg = rows.filter(r=>r.bal<0);
@@ -47019,20 +47279,36 @@ function repbalRenderInventoryList(){
 // ══ كارت الصنف (28/11) — كشف حركة صنف لمندوب: كل حركة بتاريخها ومستندها والرصيد بعدها ══
 // نفس شروط repbalCalcBreakdown بالظبط (الصالح): طلبات معتمدة + تعديلات − فواتير، من نقطة البداية.
 function repbalLedgerRows(rep, item){
-  const raw = _repbalRawBalanceData || {}, sd = (raw.startDates||{})[rep];
+  const srvRep = _repbalRepRaw[rep];
+  const sd = ((_repbalSrvFull && _repbalSrvFull.startDates) || (_repbalRawBalanceData && _repbalRawBalanceData.startDates) || {})[rep];
   const after = d => !!(sd && d && d>=sd);
   const mv = [];
-  (raw.reqsApproved||[]).forEach(d=>{ const dt=rqEffDate(d); if(d.rep_name===rep && after(dt)) rqEffItems(d).forEach(it=>{ if(it.name===item) mv.push({t:dt, q:+it.qty||0, doc:`${Array.isArray(d.issued_items)?'صرف':'طلب بضاعة'} #${d.id||''}`, kind:'in'}); }); });
-  (raw.adjs||[]).forEach(a=>{ if(a.rep_name===rep && a.snf===item && after(a.created_at)) mv.push({t:a.created_at, q:+a.qty_delta||0, doc:a.reason||'تعديل', kind:'adj'}); });
-  (raw.dels||[]).forEach(d=>{ if(d.rep_name===rep && after(d.created_at)) (d.items||[]).forEach(it=>{ if(it.name===item) mv.push({t:d.created_at, q:-(+it.qty||0), doc:`فاتورة ${d.branch_name||''}${d.id?' #'+d.id:''}`, kind:'out'}); }); });
+  if(srvRep && srvRep.mv){
+    // v5.7: الحركة جاية من الدالة (مندوب واحد بس)
+    srvRep.mv.forEach(m=>{ if(m.snf===item) mv.push({t:m.t, q:m.qty, doc:m.doc, kind:m.kind}); });
+  }else{
+    const raw = _repbalRawBalanceData || {};
+    (raw.reqsApproved||[]).forEach(d=>{ const dt=rqEffDate(d); if(d.rep_name===rep && after(dt)) rqEffItems(d).forEach(it=>{ if(it.name===item) mv.push({t:dt, q:+it.qty||0, doc:`${Array.isArray(d.issued_items)?'صرف':'طلب بضاعة'} #${d.id||''}`, kind:'in'}); }); });
+    (raw.adjs||[]).forEach(a=>{ if(a.rep_name===rep && a.snf===item && after(a.created_at)) mv.push({t:a.created_at, q:+a.qty_delta||0, doc:a.reason||'تعديل', kind:'adj'}); });
+    (raw.dels||[]).forEach(d=>{ if(d.rep_name===rep && after(d.created_at)) (d.items||[]).forEach(it=>{ if(it.name===item) mv.push({t:d.created_at, q:-(+it.qty||0), doc:`فاتورة ${d.branch_name||''}${d.id?' #'+d.id:''}`, kind:'out'}); }); });
+  }
   mv.sort((a,b)=>a.t<b.t?-1:a.t>b.t?1:0);
   let bal = 0, firstNeg = -1;
   mv.forEach((m,i)=>{ bal = Math.round((bal+m.q)*100)/100; m.bal = bal; if(bal<0 && firstNeg<0) firstNeg = i; });
   return {mv, firstNeg, start: sd};
 }
-function repbalLedgerToggle(rep, item, boxId){
+async function repbalLedgerToggle(rep, item, boxId){
   const box = document.getElementById(boxId); if(!box) return;
   if(box.innerHTML){ box.innerHTML=''; return; }
+  if(!_repbalRepRaw[rep] && !_repbalFnMissing){
+    box.innerHTML = '<div style="font-size:11px;color:var(--text2);padding:6px">جارٍ تحميل حركات الصنف...</div>';
+    try{ await repbalLedgerLoad(rep); }
+    catch(e){
+      mtFault('رصيد مخزن المندوب','حركة الصنف (كارت الصنف)', e);
+      box.innerHTML = '<div style="font-size:11px;color:#9E1B1B;padding:6px">تعذر تحميل حركات الصنف — مش معناها إن مفيش حركات. اضغط على الصنف تاني.</div>';
+      return;
+    }
+  }
   const E = lkadmEsc, {mv, firstNeg, start} = repbalLedgerRows(rep, item);
   if(!mv.length){ box.innerHTML = '<div style="font-size:11px;color:var(--text2);padding:6px">مفيش حركات للصنف ده من نقطة البداية</div>'; return; }
   const f = ts => new Date(ts).toLocaleString('ar-EG',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
@@ -52098,8 +52374,12 @@ async function loadSalesPlans(){
   try{
     const ir=await fetch(`${SUPABASE_URL}/rest/v1/weekly_plan_items?plan_id=in.(${planIds.join(',')})&select=*&order=day_date.asc`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
+    if(!ir.ok) throw new Error('HTTP '+ir.status);
     allItems=await ir.json(); if(!Array.isArray(allItems)) allItems=[];
-  }catch(e){}
+  }catch(e){ mtFault('خطط المبيعات','بنود خطط الأسبوع (weekly_plan_items)',e);
+    if(statsEl) statsEl.innerHTML='';
+    listEl.innerHTML = mtErrBox('بنود الخطط — كل خطة كانت هتظهر بصفر زيارات');
+    return; }
   // cache
   _salesPlansCache={}; _salesPlansItemsCache={};
   plans.forEach(p=>{ _salesPlansCache[p.id]=p; _salesPlansItemsCache[p.id]=allItems.filter(i=>i.plan_id===p.id); });
@@ -52488,6 +52768,8 @@ async function sdLoad(){
   // الدخول على التطبيق بس، ومش المفروض يمسح هدفه/محققه من إجمالي الشهر اللي كان شغال فيه
   // المناديب ↔ مشرفيهم من users.supervisors (المصدر الحي بعد نقل المناديب للمجموعات/المشرفين الجدد).
   // عمود rep_targets.supervisor_name بيتسجل وقت إدخال الهدف وممكن يفضل على المشرف القديم.
+  // v5.4: أي قراءة من قراءات الشهر تفشل، بنعلمها على الشاشة بدل ما تتحول لصفر
+  const sdFault = {repMap:false, targets:false, targetsFill:false, discounts:false};
   const repSupCacheKey = `sd_rep_sup_map`;
   let repSupMap = sdCacheGet(repSupCacheKey) || {};
   if(!Object.keys(repSupMap).length){
@@ -52496,7 +52778,7 @@ async function sdLoad(){
       const reps = repsR.ok ? await repsR.json() : [];
       (Array.isArray(reps)?reps:[]).forEach(r=>{ repSupMap[r.name]=r.supervisors||''; });
       if(Object.keys(repSupMap).length) sdCacheSet(repSupCacheKey, repSupMap);
-    } catch(e){}
+    } catch(e){ sdFault.repMap = true; mtFault('شاشة مبيعات اليوم','ربط المناديب بالمشرفين (users.supervisors)',e); }
   }
   sdTargetsData = [];
   try{
@@ -52518,7 +52800,7 @@ async function sdLoad(){
         }));
       }
     }
-  }catch(e){ console.error('sdLoad rep_targets failed',e); }
+  }catch(e){ sdFault.targets = true; mtFault('شاشة مبيعات اليوم','أهداف المناديب (rep_targets)',e); }
 
   // ── fallback قديم: لو مفيش أهداف مُدخلة في rep_targets لهذا الشهر أصلاً، جرب جدول sales_targets القديم ──
   if(!sdTargetsData.length){
@@ -52556,12 +52838,24 @@ async function sdLoad(){
     } catch(e){}
   }
 
+  // ── v5.6: مبيعات "النهاردة" بس بقت تتحسب في السيرفر (mt_rep_today) ──
+  // قبل كده كنا بننزّل كل فواتير ومرتجعات الشهر (آلاف الصفوف) عشان نجمع منها يوم واحد.
+  const todayStr = `${y}-${String(m).padStart(2,'0')}-${String(selectedDay).padStart(2,'0')}`;
+  let todayRows = null;
+  try{
+    const tr = await fetch(`${SUPABASE_URL}/rest/v1/rpc/mt_rep_today`,{method:'POST',headers:{...H,'Content-Type':'application/json'},body:JSON.stringify({p_day:todayStr})});
+    if(tr.ok){ const j = await tr.json(); if(Array.isArray(j)) todayRows = j; }
+  }catch(e){ console.warn('[sd] mt_rep_today — بنكمل بالطريقة القديمة:', e && e.message); }
+
   // ── جيب مبيعات الفواتير من sales_deliveries (مع الضريبة عشان نحسب الصافي الصحيح) ──
   // ملحوظة مهمة: لازم صفحات كاملة (fetchAllRows) مش fetch بـ limit ثابت — الـ API بيحد النتيجة
   // بـ1000 صف كحد أقصى تلقائيًا حتى لو طلبنا limit أكبر، وشهر فيه أكتر من 1000 فاتورة كان بيتقطع
   // بصمت وده كان سبب فرق "المحقق" عن شاشة الأهداف (اللي بتستخدم fetchAllRows أصلاً)
   const deliveriesCacheKey = `sd_deliveries_${month}`;
   let deliveries = sdCacheGet(deliveriesCacheKey);
+  // ⚠️ ماتربطش ده بـ todayRows: نفس الـ deliveries بيغذّي "تصنيف المناديب" تحت (repAch) اللي بيقرأ
+  // محقق كل مندوب للشهر كله. لما كنا بنتخطى القراءة لما الدالة ترجع بيانات، التصنيف كان بيفضل فاضي
+  // وكل مندوب يطلع 0% و"ضعيف" من غير أي تحذير — خطأ صامت. القراءة مخزّنة (sdCacheSet) فبتتحمل مرة واحدة للشهر.
   if(!deliveries){
     deliveries = [];
     try {
@@ -52576,7 +52870,7 @@ async function sdLoad(){
   // ── جيب المرتجعات من sales_returns — المحقق لازم يطرح صافي المرتجع بالظبط زي شاشة الأهداف (sgLoad) ──
   const returnsCacheKey = `sd_returns_${month}`;
   let sdReturnsData = sdCacheGet(returnsCacheKey);
-  if(!sdReturnsData){
+  if(!todayRows && !sdReturnsData){
     sdReturnsData = [];
     try {
       sdReturnsData = await fetchAllRows(
@@ -52641,7 +52935,14 @@ async function sdLoad(){
 
   // تجميع البيع من daily_sales_entries + sales_deliveries
   const salesBySector = {}, todaySalesBySector = {};
-  const todayStr = `${y}-${String(m).padStart(2,'0')}-${String(selectedDay).padStart(2,'0')}`;
+  if(todayRows){
+    todayRows.forEach(x=>{
+      if(!x || !x.rep_name) return;
+      const sup = repSupMap[x.rep_name]||'';
+      const sec = supSectorMap[sup]||sup||'غير محدد';
+      todaySalesBySector[sec] = (todaySalesBySector[sec]||0) + ((+x.del_net||0) - (+x.ret_net||0));
+    });
+  }
 
   (Array.isArray(salesEntries)?salesEntries:[]).forEach(s=>{
     const sec = s.sector||supSectorMap[s.supervisor]||'غير محدد';
@@ -52656,7 +52957,8 @@ async function sdLoad(){
   (Array.isArray(deliveries)?deliveries:[]).forEach(d=>{
     sdRepNetMap[d.rep_name] = (sdRepNetMap[d.rep_name]||0) + ((+(d.total_net||0)) - (+(d.total_tax||0)));
     (sdDeliveriesByRep[d.rep_name] ||= []).push(d);
-    if(d.delivery_date===todayStr){
+    // ⚠️ لو الدالة رجّعت بيانات اليوم، الرقم جاي منها فوق — ماتجمعوش تاني من الفواتير وإلا بيتضاعف
+    if(!todayRows && d.delivery_date===todayStr){
       const sup = repSupMap[d.rep_name]||'';
       const sec = supSectorMap[sup]||sup||'غير محدد';
       todaySalesBySector[sec]=(todaySalesBySector[sec]||0)+((+(d.total_net||0))-(+(d.total_tax||0)));
@@ -52713,7 +53015,7 @@ async function sdLoad(){
         if(base[rg]>0 && disc[rg]>0){ const share = disc[rg]*v/base[rg]; sdRepNetMap[n] -= share; sdDiscApplied += share; }
       });
     }
-  }catch(e){ console.warn('sd discounts', e); }
+  }catch(e){ sdFault.discounts = true; mtFault('شاشة مبيعات اليوم','خصومات العملاء للشهر (sales_goal_discounts / rep_goal_discount_shares)',e); }
   // الإجمالي الصحيح لـ"المحقق حتى الآن" = مجموع صافي كل المناديب مباشرة (نفس مصدر ونفس صيغة "المبيعات
   // الفعلية" في شاشة الأهداف بالظبط) — بدل الاعتماد على تجميع القطاعات اللي ممكن يسقط مندوب لو اسمه
   // معندوش ربط مباشر بمشرف (مصدر الفرق اللي كان موجود قبل كده بين الشاشتين)
@@ -52740,7 +53042,7 @@ async function sdLoad(){
       const rtFillR = await fetch(`${SUPABASE_URL}/rest/v1/rep_targets?month=eq.${month}&select=rep_name,target_amount${mtLiveQS('rep_targets')}&limit=1000`,{headers:H});
       rtFillData = rtFillR.ok ? await rtFillR.json() : [];
       if(Array.isArray(rtFillData)&&rtFillData.length) sdCacheSet(rtFillCacheKey, rtFillData);
-    }catch(e){ rtFillData=[]; }
+    }catch(e){ rtFillData=[]; sdFault.targetsFill = true; mtFault('شاشة مبيعات اليوم','أهداف الشهر لتكملة قطاعات المشرفين (rep_targets)',e); }
   }
   (Array.isArray(rtFillData)?rtFillData:[]).forEach(r=>{
     if(!(+(r.target_amount||0))) return;
@@ -52813,6 +53115,22 @@ async function sdLoad(){
   const colorPct = p => p>=100?'#15803D':p>=70?'#D97706':'#DC2626';
   const bgPct = p => p>=100?'#F0FDF4':p>=70?'#FFFBEB':'#FEF2F2';
 
+  // v5.6: لو دالة mt_rep_today مش موجودة، الشاشة شغالة بالطريقة القديمة (بتنزّل الشهر كله) — وده بيبان
+  if(!todayRows) mtFaultNote(document.getElementById('sd-today-sale'), 'sdtoday', '⚠️ دالة mt_rep_today لسه ماتعملتش في Supabase — مبيعات اليوم بتتحسب في المتصفح من كل فواتير الشهر، فالشاشة أبطأ. شغّل ملف mt-rep-today-rpc.sql مرة واحدة.');
+  else { const e1 = document.getElementById('mtfn-sdtoday'); if(e1) e1.style.display = 'none'; }
+  // v5.4: تعليم الأرقام الناقصة — قبل ما أي رقم يظهر كأنه صحيح
+  {
+    const sdFN = [];
+    if(sdFault.repMap) sdFN.push('ربط المناديب بالمشرفين');
+    if(sdFault.targets) sdFN.push('أهداف المناديب');
+    if(sdFault.targetsFill) sdFN.push('أهداف الشهر');
+    if(sdFault.discounts) sdFN.push('خصومات العملاء');
+    const anchor = document.getElementById('sd-achieved-disc') || document.getElementById('sd-achieved');
+    if(sdFN.length){
+      mtFaultNote(anchor, 'sd', '⚠️ ' + sdFN.join(' · ') + ' ماتحملتش — الأرقام اللي عليها ⚠️ ناقصة مش صفر. اضغط تحديث');
+      const a = document.getElementById('sd-achieved'); if(a) a.textContent = a.textContent + ' ⚠️';
+    } else { const e0 = document.getElementById('mtfn-sd'); if(e0) e0.style.display = 'none'; }
+  }
   // ── KPI ──
   document.getElementById('sd-total-goal').textContent = fmt(totTarget);
   document.getElementById('sd-achieved').textContent = fmt(totAchieved);
@@ -53134,6 +53452,7 @@ function sdExport(){
 // SALES TARGETS — أهداف المبيعات (النظام الجديد)
 // ══════════════════════════════════════════════════════════════
 let _stTargets   = [];  // البيانات من sales_targets
+let _stTargetsFault = false; // v5.4: قراءة الأهداف فشلت (مش نفس "مفيش أهداف")
 let _stAchieved  = {};  // المحقق: key=supervisor|sector → amount
 let _stDailyInputs = {}; // إدخالات اليوم المؤقتة
 
@@ -53291,6 +53610,7 @@ async function stInitSupFilter(){
 
 async function stLoad(){
   stInitMonth();
+  let stFaultTargets = false, stFaultEntries = false, stFaultDeliveries = false; // v5.4
   await stInitSupFilter();
   const month   = document.getElementById('st-month')?.value || new Date().toISOString().slice(0,7);
   const days    = _stWorkDays.size || parseInt(document.getElementById('st-work-days')?.value||'26');
@@ -53301,11 +53621,14 @@ async function stLoad(){
   let url = `${SUPABASE_URL}/rest/v1/sales_targets?month=eq.${month}&select=*&order=supervisor_name.asc,sector.asc&limit=500`;
   if(supFilt!=='all') url += `&supervisor_name=eq.${encodeURIComponent(supFilt)}`;
 
+  // v5.4: فشل قراءة الأهداف مش معناه "مفيش أهداف" — بيتعلم على الشاشة
+  stFaultTargets = false;
   try{
     const r = await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    _stTargets = r.ok ? (await r.json()) : [];
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    _stTargets = await r.json();
     if(!Array.isArray(_stTargets)) _stTargets=[];
-  }catch(e){ _stTargets=[]; }
+  }catch(e){ _stTargets=[]; stFaultTargets = true; _stTargetsFault = true; mtFault('شاشة الأهداف','أهداف الشهر (sales_targets)',e); }
 
   // جيب المبيعات المحققة من daily_sales_entries + sales_deliveries
   _stAchieved = {};
@@ -53314,12 +53637,13 @@ async function stLoad(){
       `${SUPABASE_URL}/rest/v1/daily_sales_entries?month=eq.${month}&select=supervisor,sector,amount,entry_date&limit=5000`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}
     );
-    const entries = r2.ok ? (await r2.json()) : [];
+    if(!r2.ok) throw new Error('HTTP '+r2.status);
+    const entries = await r2.json();
     (Array.isArray(entries)?entries:[]).forEach(e=>{
       const key = `${e.supervisor}|${e.sector}`;
       _stAchieved[key] = (_stAchieved[key]||0) + (+e.amount||0);
     });
-  }catch(e){}
+  }catch(e){ stFaultEntries = true; mtFault('شاشة الأهداف','المبيعات المدخلة اليومية (daily_sales_entries)',e); }
 
   // أضف المحقق من فواتير المناديب (sales_deliveries)
   try{
@@ -53371,7 +53695,7 @@ async function stLoad(){
       const key = `${sup}|${target.sector||''}`;
       _stAchieved[key] = (_stAchieved[key]||0) + netAmt;
     });
-  }catch(e){ console.warn('sales_deliveries load error:', e); }
+  }catch(e){ stFaultDeliveries = true; mtFault('شاشة الأهداف','المحقق من فواتير المناديب (sales_deliveries)',e); }
 
   // اليوم الحالي
   const todayLabel = document.getElementById('st-today-label');
@@ -53382,6 +53706,11 @@ async function stLoad(){
   const daysLeft   = [..._stWorkDays].filter(d=>d > todayStr).length;
 
   // KPI
+  // v5.4: لو أي قراءة من التلاتة فشلت، الرقم بيتحط "—" + تنبيه أحمر بدل ما يطلع صفر واثق
+  const stFaultNames = [stFaultTargets?'أهداف الشهر':null, stFaultEntries?'المبيعات المدخلة':null, stFaultDeliveries?'فواتير المناديب':null].filter(Boolean);
+  const stWarnHtml = stFaultNames.length
+    ? `<div style="grid-column:1/-1;background:#FDECEA;border:1.5px solid #E9A9A2;color:#A32D2D;border-radius:10px;padding:8px 12px;font:800 12px Cairo,Tahoma,sans-serif;line-height:1.8">⚠️ ${stFaultNames.join(' · ')} ماتحملتش من السيرفر — الأرقام اللي عليها "—" مش صفر، دي ناقصة. اضغط تحديث</div>`
+    : '';
   const totalTarget   = _stTargets.reduce((s,t)=>s+(+t.target_amount||0),0);
   const totalAchieved = Object.values(_stAchieved).reduce((s,v)=>s+v,0);
   const dailyTarget   = days>0 ? totalTarget/days : 0;
@@ -53390,13 +53719,14 @@ async function stLoad(){
   const remaining     = totalTarget - totalAchieved;
   const projected     = daysWorked>0 ? (totalAchieved/daysWorked)*days : 0;
 
-  document.getElementById('st-kpi').innerHTML = `
-    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px">${Number(totalTarget).toLocaleString('en-US')}</div><div class="stat-l-admin">الهدف الكلي</div></div>
-    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#1A7A4A">${Number(totalAchieved).toLocaleString('en-US')}</div><div class="stat-l-admin">المحقق</div></div>
-    <div class="stat-card-admin"><div class="stat-n-admin" style="color:${pct>=1?'#1A7A4A':pct>=0.8?'#E65100':'#B71C1C'}">${Math.round(pct*100)}%</div><div class="stat-l-admin">% التحقيق</div></div>
-    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#005CBF">${Number(Math.round(dailyTarget)).toLocaleString('en-US')}</div><div class="stat-l-admin">الهدف اليومي</div></div>
-    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#005CBF">${Number(Math.round(projected)).toLocaleString('en-US')}</div><div class="stat-l-admin">المتوقع للشهر</div></div>
-    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#B71C1C">${Number(remaining).toLocaleString('en-US')}</div><div class="stat-l-admin">الباقي</div></div>`;
+  const stNA = stFaultTargets || stFaultEntries || stFaultDeliveries;
+  document.getElementById('st-kpi').innerHTML = `${stWarnHtml}
+    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px">${stFaultTargets?MT_DASH:Number(totalTarget).toLocaleString('en-US')}</div><div class="stat-l-admin">الهدف الكلي</div></div>
+    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#1A7A4A">${stNA?MT_DASH:Number(totalAchieved).toLocaleString('en-US')}</div><div class="stat-l-admin">المحقق</div></div>
+    <div class="stat-card-admin"><div class="stat-n-admin" style="color:${pct>=1?'#1A7A4A':pct>=0.8?'#E65100':'#B71C1C'}">${stNA?MT_DASH:Math.round(pct*100)+'%'}</div><div class="stat-l-admin">% التحقيق</div></div>
+    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#005CBF">${stFaultTargets?MT_DASH:Number(Math.round(dailyTarget)).toLocaleString('en-US')}</div><div class="stat-l-admin">الهدف اليومي</div></div>
+    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#005CBF">${stNA?MT_DASH:Number(Math.round(projected)).toLocaleString('en-US')}</div><div class="stat-l-admin">المتوقع للشهر</div></div>
+    <div class="stat-card-admin"><div class="stat-n-admin" style="font-size:13px;color:#B71C1C">${stNA?MT_DASH:Number(remaining).toLocaleString('en-US')}</div><div class="stat-l-admin">الباقي</div></div>`;
 
   // بناء إدخالات اليوم
   stBuildDailyInputs(days, today);
@@ -53411,7 +53741,9 @@ function stBuildDailyInputs(days, today){
   const todayStr = localISO();
 
   if(!_stTargets.length){
-    container.innerHTML = '<div style="text-align:center;padding:12px;color:#888;font-size:12px">لا توجد أهداف محددة لهذا الشهر</div>';
+    container.innerHTML = _stTargetsFault
+      ? '<div style="text-align:center;padding:12px;color:#A32D2D;background:#FDECEA;border:1.5px solid #E9A9A2;border-radius:8px;font-weight:800;font-size:12px;line-height:1.8">⚠️ تعذر تحميل أهداف الشهر — مش معناها إن مفيش أهداف. اضغط تحديث</div>'
+      : '<div style="text-align:center;padding:12px;color:#888;font-size:12px">لا توجد أهداف محددة لهذا الشهر</div>';
     return;
   }
 
@@ -53966,12 +54298,16 @@ async function stCalcWorkDays(){
   if(!monthVal) return;
   const [y,m] = monthVal.split('-').map(Number);
   const daysInMonth = new Date(y,m,0).getDate();
+  let holFault = false;
   let holidays = [];
   try{
     const hRes = await fetch(`${SUPABASE_URL}/rest/v1/holidays?select=date&month=eq.${monthVal}`,
       {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    if(hRes.ok){ const hData = await hRes.json(); holidays = hData.map(h=>h.date); }
-  }catch(e){}
+    if(!hRes.ok) throw new Error('HTTP '+hRes.status);
+    const hData = await hRes.json(); holidays = hData.map(h=>h.date);
+  }catch(e){ holFault = true; mtFault('شاشة الأهداف','الإجازات الرسمية للشهر (holidays)',e);
+    mtFaultNote(document.getElementById('st-work-days'), 'sthol', '⚠️ الإجازات الرسمية ماتحملتش — أيام العمل (وبالتالي الهدف اليومي) محسوبة من غير الإجازات. ظبطها بإيدك أو اضغط تحديث'); }
+  if(!holFault){ const e0 = document.getElementById('mtfn-sthol'); if(e0) e0.style.display = 'none'; }
   let workCount = 0;
   for(let d=1;d<=daysInMonth;d++){
     const date = new Date(y,m-1,d);
@@ -64479,10 +64815,15 @@ async function svmShareExcel(){
       var hd = pn.querySelector('.page-header'); if(hd && hd.parentNode===pn) hd.insertAdjacentElement('afterend', box); else pn.insertBefore(box, pn.firstChild); }
     try{
       var res = await fetch(SUPABASE_URL+'/rest/v1/system_health_log?select=run_at,ok,checks&order=run_at.desc&limit=1',{headers:H()});
-      var rows = res.ok ? await res.json() : [];
+      if(!res.ok) throw new Error('HTTP '+res.status);
+      var rows = await res.json();
       if(!rows.length){ box.innerHTML='<span style="color:#8B6F47">صحة البيانات: لسه مفيش فحص — أول فحص هيتعمل 3:30 الفجر</span>'; return; }
       draw(box, rows[0], false);
-    }catch(e){}
+    }catch(e){
+      // v5.4: فشل قراءة الفحص مش معناه "لسه مفيش فحص" — الكارت بيقول الحقيقة
+      box.innerHTML = '<span style="color:#A32D2D;font-weight:800">⚠️ صحة البيانات: تعذر قراءة نتيجة آخر فحص (' + (e && e.message ? e.message : 'خطأ') + ') — ده مش معناه إن البيانات سليمة. اضغط "افحص دلوقتي"</span>';
+      mtFault('كارت صحة البيانات','نتيجة آخر فحص (system_health_log)',e);
+    }
   }
   function init(){
     if(typeof window.showPanel==='function'){ var _sp=window.showPanel; window.showPanel = showPanel = function(id){ var r=_sp.apply(this, arguments); if(id==='sales-dashboard'||id==='settings') setTimeout(function(){ render(id); }, 300); /* كارت صحة البيانات: في Sales Dashboard (اتنقل من داشبورد التنسيق) + الإعدادات */ return r; }; }
@@ -71517,12 +71858,13 @@ function mdvaBadge(){ const b=document.getElementById(MDVA.kind==='sales'?'sdva-
 async function mdvaBadgesFetch(){
   const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
   try{ const r=await fetch(`${SUPABASE_URL}/rest/v1/rep_devices?select=id,rep_name,device_id,kind,status,model&status=eq.pending&limit=2000`,{headers:H,cache:'no-store'});
-    if(!r.ok) return; const rows=await r.json();
+    if(!r.ok) throw new Error('HTTP '+r.status); const rows=await r.json();
     const cP=rows.filter(x=>x.kind!=='sales'), sP=rows.filter(x=>x.kind==='sales');
     const set=(id,n)=>{ const b=document.getElementById(id); if(b){ b.textContent=n; b.style.display=n?'inline-block':'none'; } };
     set('mdva-nav-badge',cP.length); set('sdva-nav-badge',sP.length);
     MDVA._pend={coord:cP,sales:sP};
-  }catch(e){}
+  }catch(e){ mtErrBadge('mdva-nav-badge','قراءة العدد فشلت'); mtErrBadge('sdva-nav-badge','قراءة العدد فشلت');
+    mtFault('بادج موبايلات المناديب','طلبات الموبايلات المستنية',e); }
 }
 </script>
 <script>
@@ -71645,6 +71987,7 @@ function commEvalK1(r){
     if(E==null){ r.evalTxt='جاري حساب تقييم المشرفين...'; }
     else if(x&&x.overall){ const p=commLvlPct(x.overall,cfg); r.k1P=p/100; r.evalTxt=`تقييمه ${Math.round(x.pct||0)}% — ${COMM_LVL[x.overall]||''} ← ${p}%`;
       const pa=commLvlPct(x.att,cfg); if(pa!=null){ r.k2P=pa/100; r.attTxt=`متابعة الحضور والغياب: ${COMM_LVL[x.att]} ← ${pa}%`; } else r.attTxt='معيار الحضور مش موجود'; }
+    else if(E && E.err){ r.evalNone=true; r.evalTxt='⚠️ تقييم المشرفين ماتحملش — مبلغ جودة الخدمة معروض كامل مؤقتًا'; }
     else { r.evalNone=true; r.evalTxt='مالوش تقييم في شاشة المشرفين'; }
   }
   if(r.k1Manual){ r.k1P=null; r.evalTxt+=' · بإيدك'; } if(r.k2Manual){ r.k2P=null; if(r.attTxt) r.attTxt+=' · بإيدك'; }
@@ -71805,7 +72148,10 @@ function commRender(){
   const tT=md.M.cairo.sumT+md.M.alex.sumT, tN=md.M.cairo.sumN+md.M.alex.sumN;
   const card=(l,v,s,c)=>`<div style="background:#fff;border:1px solid #E6DAC3;border-top:4px solid ${c};border-radius:14px;padding:12px 14px"><div style="font-size:12.5px;color:#7A6A4F;font-weight:700">${l}</div><div style="font-size:24px;font-weight:900;color:${c}">${v}</div><div style="font-size:11.5px;color:#7A6A4F">${s}</div></div>`;
   const tabs=[['cairo','القاهرة'],['alex','الإسكندرية'],['drivers','السواقين ('+md.drivers.length+')'],['roles','جداول الوظايف']];
-  let h=`<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:12px">
+  // v5.4: لو تقييم المشرفين ماتحملش، مبالغ جودة الخدمة بتطلع كاملة — لازم يبان قبل الاعتماد
+  let _evErr=''; try{ const _E=commEvalData(); _evErr=(_E&&_E.err)?String(_E.err):''; }catch(_){}
+  const evBanner = _evErr ? `<div style="background:#FDECEA;border:2px solid #E9A9A2;color:#A32D2D;border-radius:12px;padding:10px 14px;margin-bottom:12px;font:800 12.5px Cairo,Tahoma,sans-serif;line-height:1.8">⚠️ تقييم المشرفين ماتحملش (${commE(_evErr)}) — مبالغ جودة الخدمة تحت معروضة كاملة مؤقتًا، فإجمالي العمولة أعلى من الحقيقة. اضغط تحديث قبل ما تعتمد الشهر.</div>` : '';
+  let h=`${evBanner}<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:10px;margin-bottom:12px">
       ${card('إجمالي العمولة',commN(T.sales+T.coord+T.drivers),commMonthLabel(COMM.month),'#731E2E')}${card('المبيعات',commN(T.sales),'المدير والمشرفين والمناديب','#2C1F0A')}${card('التنسيق',commN(T.coord),'المدير والمشرفين والمنسقين','#1B4F72')}${card('السواقين',commN(T.drivers),md.drivers.length+' سواق','#7A5200')}</div>
     <section style="border:2px dashed #C9B48A;border-radius:14px;padding:12px 14px;background:#FBF6EC;margin-bottom:12px">
       <div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-bottom:8px"><b style="color:#4B3C1A">ملخص المبيعات للشهر</b><span style="font-size:11.5px;font-weight:700;color:#7A6A4F;background:#EFE4CF;padding:3px 10px;border-radius:999px">للعرض بس — مش بيطلع في Excel ولا PDF</span></div>
