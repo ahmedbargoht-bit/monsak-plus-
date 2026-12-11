@@ -1,4 +1,23 @@
-<!-- mansek-app.html v7.1 — 2026-12-11 -->
+<!-- mansek-app.html v7.3 — 2026-12-11 -->
+<!--
+  v7.3 — base md5 26ce5b9de59ffa0b50d4f321b287e989 (v7.2)
+  1) استثناء الموقع: قراءة حكم المشرف بقت تقبل الشكلين — لو الـaction رجّع مصفوفة بناخد
+     أول صف، ولو رجّع أوبجكت بنقرا منه مباشرة. قبل كده كانت بتقرا المصفوفة بس، فلو الرد
+     أوبجكت كانت الموافقة بتضيع والمنسق يشوف "المشرف لسه ماردش" بعد 5 دقايق.
+  نفس الاستطلاع: كل 10 ثواني، 30 محاولة، نفس فروع approved/rejected، ونفس رسالة الآخر.
+  سطر واحد اتغير. مفيش أي تغيير تاني.
+-->
+<!--
+  v7.2 — base md5 fa7822964d571c2afa1cfa6a9ee1a633 (v7.1)
+  1) استثناء الانصراف (sendCheckoutException): الكتابة بقت على action السيرفر
+     api-data?action=save-checkout بدل POST مباشر على الجدول. السبب: التطبيق مالوش مفتاح
+     Supabase فكل كتابة مباشرة بترجع 401، والجسر كان بيحوّل الطلب لـupdate فمافيش صف بيتسجل.
+     فرع v6 زي ما هو: مفيش id مخترع، ولو الرد مش ok+id بيقول "مش متأكد" مع إعادة محاولة.
+  2) استثناء الموقع (_geoAskException): نفس الجدول ونفس الجسر ونفس الباج — كان بيقول
+     "تعذر إرسال الطلب" دايمًا. نفس النداء بالظبط.
+  مفيش أي تغيير تاني. المطلوب على السيرفر: action اسمه save-checkout في api-data بينادي
+  الدالة public.save_checkout_exception ويرجّع الصف بالـid.
+-->
 <!--
   v7.1 — base md5 eedf639755ba842b7348d548e1da0b64 (v7)
   1) كارتا استلام التوريد وتأكيد المرتجعات: رجعوا مخفيين زي v6 بالحرف — مفيش رسالة
@@ -5183,18 +5202,17 @@ async function _geoAskException(action, branch, why){
   const now=new Date(), t=now.getHours().toString().padStart(2,'0')+':'+now.getMinutes().toString().padStart(2,'0');
   let id=null;
   try{
-    const res = await _apiFetch(`${SUPABASE_URL}/rest/v1/checkout_exceptions`, {method:'POST',
-      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=representation'},
-      body: JSON.stringify({rep_name:cu.name, rep_route:cu.route, rep_group:cu.group,
-        reason:'📍 استثناء موقع — '+(action==='visit'?'حفظ زيارة':'تسجيل حضور')+(branch?' — '+branch:'')+' — '+why,
-        status:'pending', lat:'', lng:'', checkout_time:t})});
-    const j = await res.json(); id = Array.isArray(j)&&j[0] ? j[0].id : null;
+    const row = await mtApi.call('api-data', 'save-checkout', null, {method:'POST', body:{
+      rep_name:cu.name, rep_route:cu.route, rep_group:cu.group,
+      reason:'📍 استثناء موقع — '+(action==='visit'?'حفظ زيارة':'تسجيل حضور')+(branch?' — '+branch:'')+' — '+why,
+      lat:'', lng:'', checkout_time:t}});
+    id = (row && row.ok && row.id != null) ? row.id : null;
   }catch(e){}
   if(!id){ alert('تعذر إرسال الطلب — تأكد من النت وحاول تاني'); return false; }
   showToastPWA('📨 اتبعت للمشرف — مستني موافقته...');
   for(let i=0;i<30;i++){
     await new Promise(r=>setTimeout(r,10000));
-    try{ const r=await mtApi.data.checkoutException(id); const st=Array.isArray(r)&&r[0]?r[0].status:''; 
+    try{ const r=await mtApi.data.checkoutException(id); const _row=Array.isArray(r)?r[0]:r; const st=(_row&&_row.status)||''; 
       if(st==='approved'){ showToastPWA('✅ المشرف وافق'); return true; }
       if(st==='rejected'){ alert('❌ المشرف رفض الاستثناء'); return false; } }catch(e){}
   }
@@ -9149,31 +9167,19 @@ async function sendCheckoutException(){
   const t = now.getHours().toString().padStart(2,'0')+':'+now.getMinutes().toString().padStart(2,'0');
 
   try{
-    const res = await _apiFetch(`${SUPABASE_URL}/rest/v1/checkout_exceptions`, {
-      method:'POST',
-      headers:{
-        'Content-Type':'application/json',
-        'apikey': SUPABASE_KEY,
-        'Authorization': `Bearer ${SUPABASE_KEY}`,
-        'Prefer': 'return=representation'
-      },
-      body: JSON.stringify({
-        rep_name:  cu.name,
-        rep_route: cu.route,
-        rep_group: cu.group,
-        reason:    reason + (note ? ' — ' + note : ''),
-        status:    'pending',
-        lat, lng,
-        checkout_time: t
-      })
-    });
+    // v7.2: الكتابة بقت على action السيرفر — التطبيق مالوش مفتاح Supabase، والجدول مش مفتوح له مباشرة
+    const row = await mtApi.call('api-data', 'save-checkout', null, {method:'POST', body:{
+      rep_name:  cu.name,
+      rep_route: cu.route,
+      rep_group: cu.group,
+      reason:    reason + (note ? ' — ' + note : ''),
+      lat, lng,
+      checkout_time: t
+    }});
     // v6: رد الإنشاء مش صف متسجل — ممنوع ناخد منه id وممنوع نخترع واحد
     let created = null;
-    if(res.ok){
-      const j = await res.json().catch(()=>null);
-      const row = Array.isArray(j) ? (j.length === 1 ? j[0] : null) : (j && j.id != null ? j : null);
-      if(row && row.id != null && row.rep_name === cu.name) created = row;
-    }
+    // v7.2: بنقبل الصف لو ok وid موجودين — ولو rep_name رجع لازم يطابق المنسق
+    if(row && row.ok && row.id != null && (row.rep_name == null || row.rep_name === cu.name)) created = row;
     if(!created) created = await _findMyTodayException();   // نقرأ ونتأكد بدل ما نخترع
     if(created && created.id != null){
       _excId = created.id;
@@ -9732,7 +9738,7 @@ function checkWeeklyMotivationalPopup(){
   font-family:monospace;pointer-events:none;z-index:9999;
   letter-spacing:1px;user-select:none;
   border:1px solid #F0A50040;backdrop-filter:blur(4px)">
-  v7.1
+  v7.3
 </div>
 <!-- Modal checklist الانصراف -->
 <div id="modal-checkout-check" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:9999;align-items:center;justify-content:center;padding:20px">
