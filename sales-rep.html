@@ -4139,6 +4139,10 @@ async function openInvoiceReview(mode){
   invoiceState.discounts=state.discounts||{};
   invoiceState.specialDisc=state.specialDisc||0;
   invoiceState.editIdx=null;
+  // (12/12) أرقام الفاتورة وأقسامها المبعوتة تخص الفاتورة دي بس — لو المندوب فتح مراجعة لفرع تاني
+  // أو من بيع لمرتجع، نبدأ من جديد (قبل كده قسم اتبعت لفرع كان ممكن يتنط في فاتورة فرع تاني).
+  const _invKey=mode+'|'+state.branch+'|'+state.client;
+  if(invoiceState._invKey!==_invKey){ invoiceState._invKey=_invKey; invoiceState._invNos={}; invoiceState._sentTax=new Set(); invoiceState._printed=false; invoiceState._numChanged=false; }
   if(blockUncategorized(Object.entries(state.quantities).filter(([k,v])=>v>0).map(([k])=>k), state.clientPL)) return;
 
   // (12/12) الأسعار مش ممكن تبقى صفر (بند 15): لو قايمة الأسعار ماجاتش، أو صنف مش فيها،
@@ -4294,6 +4298,28 @@ function deleteInvoiceItem(idx){invoiceState.items.splice(idx,1);invoiceState.ed
 // + إعادة المحاولة في sendInvoice() لو حصل تعارض نادر.
 function getInvoiceNumber(prefix){ return prefix+(Date.now()%100000000)+Math.floor(10+Math.random()*90); }
 
+// (12/12) بند 23/24: رقم الفاتورة وتاريخها بيتحددوا مرة واحدة للفاتورة المفتوحة، والطباعة والإرسال
+// الاتنين بياخدوا نفس الرقم ونفس التاريخ. قبل كده الطباعة كانت بتولّد رقم عشوائي جديد وتاريخ الجهاز،
+// والإرسال يولّد رقم تاني — فالورقة اللي مع العميل ماتطابقش السجل.
+function invNoFor(prefix){
+  invoiceState._invNos = invoiceState._invNos || {};
+  if(!invoiceState._invNos[prefix]) invoiceState._invNos[prefix] = getInvoiceNumber(prefix);
+  return invoiceState._invNos[prefix];
+}
+function invoiceDateFor(isReturn){
+  const selDateRaw = document.getElementById(isReturn?'ret-inv-date-select':'inv-date-select')?.value || '';
+  const validBackdateDays = _backdateEnabled ? buildBackdateOptions().map(o=>o.iso) : [];
+  return (_backdateEnabled && validBackdateDays.includes(selDateRaw)) ? selDateRaw : today();
+}
+// لو الإدخال رجع "رقم مكرر": يمكن محاولة سابقة اتسجلت فعلاً والرد بس هو اللي ضاع (نت ضعيف).
+// نتأكد: لو فيه فاتورة بنفس الرقم لنفس المندوب والفرع والصافي → دي فاتورتنا، متتسجلش تاني.
+async function invoiceAlreadySaved(table, invNo, branch, net){
+  try{
+    const rows = await sbFetch(table, '?invoice_number=eq.'+encodeURIComponent(invNo)+'&rep_name=eq.'+encodeURIComponent(currentRep.name)+'&branch_name=eq.'+encodeURIComponent(branch)+'&select=total_net');
+    return Array.isArray(rows) && rows.some(r=>Math.abs((+r.total_net||0)-net)<0.01);
+  }catch(e){ return false; }
+}
+
 async function sendInvoice(mode){
   const items=invoiceState.items;
   if(!items.length){showToast('لا توجد أصناف');return;}
@@ -4315,9 +4341,7 @@ async function sendInvoice(mode){
     // ملحوظة: التحقق من صحة القيمة يتم هنا وقت الإرسال الفعلي (مش وقت فتح الشاشة) — لو الشاشة
     // فضلت مفتوحة في الخلفية لفترة طويلة (شائع في تطبيقات الموبايل) وتاريخ الاختيار بقى قديم
     // ومش من ضمن الأيام الصالحة فعلياً دلوقتي، بنرجع لتاريخ اليوم الحقيقي بدل ما نبعت تاريخ قديم غلط.
-    const selDateRaw = document.getElementById(isReturn?'ret-inv-date-select':'inv-date-select')?.value || '';
-    const validBackdateDays = _backdateEnabled ? buildBackdateOptions().map(o=>o.iso) : [];
-    const invoiceDate = (_backdateEnabled && validBackdateDays.includes(selDateRaw)) ? selDateRaw : today();
+    const invoiceDate = invoiceDateFor(isReturn);
 
     // تتبّع أقسام الضريبة اللي اترسلت بنجاح فعلاً — عشان لو فاتورة فيها أكتر من قسم ضريبة
     // (بدون ضريبة + 14% + 5%) وقسم منهم نجح والتاني فشل، لو المندوب ضغط "إرسال" تاني
@@ -4353,7 +4377,7 @@ async function sendInvoice(mode){
             ? {name:i.name,qty:i.qty,price:i.price,total:i.total,valid_qty:(i.validQty!=null?i.validQty:i.qty),damaged_qty:(i.damagedQty!=null?i.damagedQty:0)}
             : {name:i.name,qty:i.qty,price:i.price,total:i.total}),
           invoice_type:g.tax===0?'no_tax':g.tax===14?'tax_14':'tax_5',
-          invoice_number:getInvoiceNumber(prefixBase+g.prefix),
+          invoice_number:(attempts===1 ? invNoFor(prefixBase+g.prefix) : (invoiceState._invNos[prefixBase+g.prefix]=getInvoiceNumber(prefixBase+g.prefix))),
           total_before_discount:parseFloat(sub.toFixed(2)),
           total_after_discount:parseFloat(after.toFixed(2)),
           total_tax:parseFloat(taxA.toFixed(2)),
@@ -4374,13 +4398,15 @@ async function sendInvoice(mode){
         // 409 أو رسالة duplicate key = تعارض في رقم الفاتورة تحديداً → أعد المحاولة برقم جديد
         const isDupConflict = res.status===409 || /duplicate key|unique constraint|23505/i.test(eTxt);
         if(!isDupConflict){ throw new Error(eTxt); } // أي خطأ تاني (شبكة، صلاحيات...) يوقف فوراً زي ما كان
+        if(await invoiceAlreadySaved(table, payload.invoice_number, payload.branch_name, payload.total_net)){ sent=true; break; }
+        if(invoiceState._printed) invoiceState._numChanged=true;
         lastErr=eTxt;
       }
       if(!sent){ throw new Error('تعذر إرسال الفاتورة بعد عدة محاولات (تعارض في رقم الفاتورة): '+(lastErr||'')); }
       invoiceState._sentTax.add(g.tax); // اتسجل فعلاً على السيرفر — منعيدوش تاني حتى لو باقي الأقسام فشلت
     }
 
-    showToast(isReturn?'✅ تم إرسال المرتجع':'✅ تم إرسال الفاتورة');
+    showToast(invoiceState._numChanged ? '⚠️ اتبعتت برقم غير اللي في الورقة المطبوعة — بلّغ الإدارة' : (isReturn?'✅ تم إرسال المرتجع':'✅ تم إرسال الفاتورة'));
     // reset كامل بعد الإرسال
     visitState={branch:'',route:'',client:'',fea:null,cat:null,quantities:{},discounts:{},prices:{},taxPct:0};
     returnState={branch:'',route:'',client:'',fea:null,cat:null,quantities:{},itemCats:{},discounts:{},prices:{},editIdx:null,items:[],taxPct:0};
@@ -4406,7 +4432,8 @@ function exportPDF(mode){
   const items=invoiceState.items;
   if(!items.length){showToast('لا توجد أصناف');return;}
   const isReturn=mode==='returns';
-  const todayStr=new Date().toLocaleDateString('ar-EG');
+  const todayStr=new Date(invoiceDateFor(isReturn)+'T12:00:00').toLocaleDateString('ar-EG');
+  invoiceState._printed=true;
   const groups=[
     {label:isReturn?'مرتجع بدون ضريبة':'أصناف لا تخضع للضريبة',tax:0,prefix:isReturn?'R':'',items:[]},
     {label:isReturn?'مرتجع خاضع لضريبة 14%':'أصناف تخضع لضريبة 14%',tax:14,prefix:isReturn?'RA':'A',items:[]},
@@ -4423,7 +4450,7 @@ function exportPDF(mode){
     // فقط القطعي (isPromo) مستثنى من الخصم — الأسعار الخاصة (isClientPL) تخضع للخصم عادي
     const normalSub=g.items.filter(i=>!i.isPromo).reduce((s,i)=>s+i.total,0);
     const plSub=g.items.filter(i=>i.isPromo).reduce((s,i)=>s+i.total,0);
-    const invNo=getInvoiceNumber(g.prefix);
+    const invNo=invNoFor(g.prefix);
     const sub=normalSub+plSub;
     const dA=_gd.dA;const after=sub-dA;const taxA=after*g.tax/100;const net=after+taxA;
     grandBefore+=sub;grandDisc+=dA;grandTax+=taxA;grandTotal+=net;
