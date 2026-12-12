@@ -3894,20 +3894,13 @@ function buildClientPLProducts(pdb, prices){
   filtered.forEach(([name,specialPrice])=>{
     const qty=visitState.quantities[name]||0;
     const key=name.replace(/[^a-zA-Z0-9]/g,'_');
-    // العرض (ثابت أو نسبة خصم) يطغى على سعر القائمة الخاصة
-    const promoEntry=(visitState.promos&&visitState.promos[name])||null;
-    const promoBasePrice=(prices[name]&&prices[name].price!=null)?prices[name].price:specialPrice;
-    const promoPrice=promoEntry?resolvePromoPrice(promoEntry, promoBasePrice):null;
+    // (12/12) نفس رقم الفاتورة بالظبط (invoiceUnitPrice)
     const promoNote=(visitState.promoNotes&&visitState.promoNotes[name])||'';
-    const isPromoActive=promoPrice!==null;
-    const noteTag=promoNote?`<span style="font-size:9px;color:#E65100;display:block;margin-top:1px">${promoNote}</span>`:'';
-    const priceLine=isPromoActive
-      ?`<span style="color:#E65100;font-weight:800">${promoPrice} ج</span> <span style="font-size:9px;background:#FFF3E0;color:#E65100;padding:1px 5px;border-radius:6px">🔖عرض</span>${noteTag}`
-      :`<span style="color:#2E7D32;font-weight:800">${specialPrice} ج</span> <span style="font-size:9px;background:#E8F5E9;color:#2E7D32;padding:1px 5px;border-radius:6px">💲 خاص</span>`;
+    const priceLine=catalogPriceHtml(invoiceUnitPrice(visitState, name, prices), promoNote, '#2E7D32');
     html+=`<div class="prod-row">
       <div class="prod-name">${name}<br><small>${priceLine}</small></div>
       <div class="qty-ctrl">
-        <button class="qty-btn" onclick="changeQty('${name.replace(/'/g,"\\'")}  ',-1)">−</button>
+        <button class="qty-btn" onclick="changeQty('${name.replace(/'/g,"\\'")}',-1)">−</button>
         <input type="number" class="qty-inp${qty>0?' has':''}" id="qty-${key}" value="${qty}" min="0"
           oninput="onQtyInput(this,'${name.replace(/'/g,"\\'")}')"
           onblur="onQtyBlur(this,'${name.replace(/'/g,"\\'")}')" />
@@ -3986,18 +3979,8 @@ function selectCat(cat,grpData){
       const clientSpecialPrice=(visitState.clientPL&&visitState.clientPL[iname]!==undefined)?visitState.clientPL[iname]:null;
       // عرض السعر الثابت يطغى على الخصم العادي (سعر مقطوع) — عرض نسبة الخصم بيتجمّع مع خصم
       // العميل العادي (الفئة/الاستثنائي) بدل ما يلغيه
-      const pricing=computeItemPricing(basePrice, clientSpecialPrice, promoEntry, disc);
-      const isPromoActive=pricing.isPromo;
-      const price=pricing.finalPrice;
-      const effectiveDisc=pricing.discPct;
-      const noteTag=promoNote?`<span style="font-size:9px;color:#E65100;display:block;margin-top:1px">${promoNote}</span>`:'';
-      const priceDisplay=pricing.isPromoFixed
-        ?`<span style="color:#E65100;font-weight:800">${price} ج</span> <span style="font-size:9px;background:#FFF3E0;color:#E65100;padding:1px 5px;border-radius:6px">🔖عرض ثابت + خصم العميل</span>${noteTag}`
-        :pricing.isSpecial
-        ?`<span style="color:#2E7D32;font-weight:800">${price} ج</span> <span style="font-size:9px;background:#E8F5E9;color:#2E7D32;padding:1px 5px;border-radius:6px">💲خاص</span>`
-        :isPromoActive
-        ?`<span style="color:#E65100;font-weight:800">${price} ج</span> <span style="font-size:9px;background:#FFF3E0;color:#E65100;padding:1px 5px;border-radius:6px">🔖عرض${effectiveDisc>0?' + خصم':''}</span>${noteTag}`
-        :(effectiveDisc>0?`${price} ج <span style="text-decoration:line-through;color:var(--t3);font-size:10px">${basePrice}</span>`:`${price} ج`);
+      // (12/12) نفس رقم الفاتورة بالظبط (invoiceUnitPrice) — بيشمل خصم الصنف الخاص وخصم العميل على العرض الثابت
+      const priceDisplay=catalogPriceHtml(invoiceUnitPrice(visitState, iname, prices), promoNote, 'var(--c)');
       html+=`<div class="prod-row">
         <div class="prod-name">${iname}<br><small style="color:var(--c);font-weight:700">${priceDisplay}</small></div>
         <div class="qty-ctrl">
@@ -4120,6 +4103,31 @@ function discountFor(state, itemName){
   return Math.max(disc, specialDisc);
 }
 function getDiscount(itemName){ return discountFor(visitState, itemName); }
+// (12/12 بقرار أحمد) سعر الكتالوج = سعر الفاتورة بالظبط. نفس حساب openInvoiceReview (العرض الأول
+// ثم القايمة ثم الأساسي، والخصم مش متخبّز) + خصم الفاتورة من grpDisc على أي صنف مش "عرض قطعي".
+// الرقم قبل الضريبة. الفاتورة نفسها ماتغيرتش — ده عرض بس.
+function invoiceUnitPrice(state, name, prices){
+  const st=state||{}; const p=(prices||{})[name];
+  if(!p) return null;
+  const cs=(st.clientPL||{})[name];
+  const promo=(st.promos||{})[name]||null;
+  const r=discountFor(st, name);
+  const pr=computeItemPricing(p.price, cs!==undefined?cs:null, promo, r, true, false);
+  const net=pr.isPromo ? +pr.finalPrice : +((+pr.finalPrice||0)*(1-r/100)).toFixed(2);
+  return {net, pr, r, base:+p.price||0};
+}
+function catalogPriceHtml(info, promoNote, color){
+  if(!info) return `<span style="color:#B71C1C;font-weight:800">مالوش سعر</span>`;
+  const pr=info.pr, r=info.r, net=info.net;
+  const tag=(t,bg,fg)=>` <span style="font-size:9px;background:${bg};color:${fg};padding:1px 5px;border-radius:6px">${t}</span>`;
+  const noteTag=promoNote?`<span style="font-size:9px;color:#E65100;display:block;margin-top:1px">${promoNote}</span>`:'';
+  if(pr.isPromoFixed) return `<span style="color:#E65100;font-weight:800">${net} ج</span>`+tag('🔖عرض ثابت'+(r>0?' بعد خصم '+r+'%':''),'#FFF3E0','#E65100')+noteTag;
+  if(pr.isPromo) return `<span style="color:#E65100;font-weight:800">${net} ج</span>`+tag('🔖عرض'+(pr.discPct>0&&r>0?' + خصم':''),'#FFF3E0','#E65100')+noteTag;
+  if(pr.isSpecial) return `<span style="color:#2E7D32;font-weight:800">${net} ج</span>`+tag('💲خاص'+(r>0?' بعد خصم '+r+'%':''),'#E8F5E9','#2E7D32');
+  return r>0 ? `<span style="color:${color};font-weight:800">${net} ج</span> <span style="text-decoration:line-through;color:var(--t3);font-size:10px">${info.base}</span>`
+             : `<span style="color:${color};font-weight:800">${net} ج</span>`;
+}
+
 function getRetDiscount(itemName){ return discountFor(returnState, itemName); }
 
 async function openInvoiceReview(mode){
@@ -4622,12 +4630,13 @@ function buildRetClientPLProducts(pdb, prices){
   filtered.forEach(([name,specialPrice])=>{
     const qty=returnState.quantities[name]||0;
     const key=name.replace(/[^a-zA-Z0-9]/g,'_');
-    const priceLine=`<span style="color:#2E7D32;font-weight:800">${specialPrice} ج</span>`
-      +` <span style="font-size:9px;background:#E8F5E9;color:#2E7D32;padding:1px 5px;border-radius:6px">💲 خاص</span>`;
+    // (12/12) نفس رقم فاتورة المرتجع بالظبط (بيشمل العرض وخصم العميل)
+    const promoNote=(returnState.promoNotes&&returnState.promoNotes[name])||'';
+    const priceLine=catalogPriceHtml(invoiceUnitPrice(returnState, name, prices), promoNote, '#2E7D32');
     html+=`<div class="prod-row">
       <div class="prod-name">${name}<br><small>${priceLine}</small></div>
       <div class="qty-ctrl">
-        <button class="qty-btn" style="background:#F9E8EA;color:#8B2635" onclick="changeRetQty('${name.replace(/'/g,"\\'")},-1)">−</button>
+        <button class="qty-btn" style="background:#F9E8EA;color:#8B2635" onclick="changeRetQty('${name.replace(/'/g,"\\'")}',-1)">−</button>
         <input type="number" class="qty-inp${qty>0?' has':''}" id="retqty-${key}" value="${qty}" min="0"
           oninput="onRetQtyInput(this,'${name.replace(/'/g,"\\'")}')"
           onblur="onRetQtyBlur(this,'${name.replace(/'/g,"\\'")}')" />
@@ -4698,14 +4707,8 @@ function selectRetCat(cat,grpData){
       const basePrice=p?p.price:0;
       const promoEntry=(returnState.promos&&returnState.promos[iname])||null;
       const promoNote=(returnState.promoNotes&&returnState.promoNotes[iname])||'';
-      const pricing=computeItemPricing(basePrice, null, promoEntry, disc);
-      const isPromoActive=pricing.isPromo;
-      const price=pricing.finalPrice;
-      const effectiveDisc=pricing.discPct;
-      const noteTag=promoNote?`<span style="font-size:9px;color:#E65100;display:block;margin-top:1px">${promoNote}</span>`:'';
-      const priceDisplay=(isPromoActive||pricing.isPromoFixed)
-        ?`<span style="color:#E65100;font-weight:800">${price} ج</span> <span style="font-size:9px;background:#FFF3E0;color:#E65100;padding:1px 5px;border-radius:6px">🔖${pricing.isPromoFixed?'عرض ثابت + خصم العميل':'عرض'+(effectiveDisc>0?' + خصم':'')}</span>${noteTag}`
-        :(effectiveDisc>0?`${price} ج <span style="text-decoration:line-through;color:var(--t3);font-size:10px">${basePrice}</span>`:`${price} ج`);
+      // (12/12) نفس رقم فاتورة المرتجع بالظبط (invoiceUnitPrice)
+      const priceDisplay=catalogPriceHtml(invoiceUnitPrice(returnState, iname, prices), promoNote, '#8B2635');
       html+=`<div class="prod-row">
         <div class="prod-name">${iname}<br><small style="color:#8B2635;font-weight:700">${priceDisplay}</small></div>
         <div class="qty-ctrl">
