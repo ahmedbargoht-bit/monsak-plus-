@@ -1334,7 +1334,13 @@ function getGreeting(){
 
 // ملحوظة: متستخدمش toISOString() هنا — بتحول لتوقيت UTC، ولو الوقت المحلي بعد نص الليل بشوية
 // (قبل ما توقيت مصر يفرق عن UTC) هترجع تاريخ "امبارح" غلط بدل النهارده
+// (12/12) التاريخ بتوقيت القاهرة دايمًا، مهما كانت ساعة الموبايل مظبوطة على أي منطقة —
+// عشان فاتورة الساعة 1 بالليل ماتتسجلش على يوم غلط لو الموبايل على توقيت تاني.
 function today(){
+  try{
+    const t = new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+    if(/^\d{4}-\d{2}-\d{2}$/.test(t)) return t;
+  }catch(e){}
   const d = new Date();
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
@@ -1397,12 +1403,13 @@ async function checkBackdateEnabled(){
 // ملحوظة: ممنوع استخدام toISOString() هنا — بتحول للتوقيت العالمي UTC فبترجع يوم قبل اليوم الصحيح
 // (توقيت مصر قدام UTC، فمنتصف الليل المحلي = لسه اليوم اللي فات بتوقيت UTC)
 function buildBackdateOptions(){
-  const now = new Date();
-  const year = now.getFullYear(), month = now.getMonth();
+  // (12/12) الأيام محسوبة من تاريخ القاهرة (today) مش من ساعة الموبايل
   const todayStr = today();
+  const [year, month1, dayNow] = todayStr.split('-').map(Number);
+  const month = month1-1;
   const days = [];
-  for(let d=now.getDate(); d>=1; d--){
-    const dt = new Date(year, month, d);
+  for(let d=dayNow; d>=1; d--){
+    const dt = new Date(year, month, d, 12);
     const iso = `${year}-${String(month+1).padStart(2,'0')}-${String(d).padStart(2,'0')}`;
     const label = dt.toLocaleDateString('ar-EG',{day:'numeric',month:'long'}) + (iso===todayStr ? ' (اليوم)' : '');
     days.push({iso, label});
@@ -1725,7 +1732,9 @@ function doLogout(){
 }
 
 // ══════════════ HOME ══════════════
+let _homeVisited = new Set();
 async function loadHomeScreen(){
+  _homeVisited = new Set();
   $('h-greet').textContent=getGreeting();
   $('h-name').textContent=currentRep.name;
   $('home-body').innerHTML='<div class="loading"><div class="spin"></div><span>جاري تحميل الفروع...</span></div>';
@@ -1735,13 +1744,15 @@ async function loadHomeScreen(){
     const todayStr=today();
     const [salesRes, returnsRes] = await Promise.all([
       _apiFetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=eq.${encodeURIComponent(currentRep.name)}&delivery_date=eq.${todayStr}&deleted_at=is.null&select=branch_name,total_net`,{headers:SB_HEADERS}),
-      _apiFetch(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=eq.${encodeURIComponent(currentRep.name)}&return_date=eq.${todayStr}&deleted_at=is.null&select=total_net`,{headers:SB_HEADERS})
+      _apiFetch(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=eq.${encodeURIComponent(currentRep.name)}&return_date=eq.${todayStr}&deleted_at=is.null&select=branch_name,total_net`,{headers:SB_HEADERS})
     ]);
     const sales = salesRes.ok ? await salesRes.json() : [];
     const rets = returnsRes.ok ? await returnsRes.json() : [];
     const totalSales = sales.reduce((s,r)=>s+(+r.total_net||0),0);
     const totalRets = rets.reduce((s,r)=>s+(+r.total_net||0),0);
     const net = totalSales - totalRets;
+    // (12/12) "اتزار" = اتعمله توريد أو مرتجع النهارده — بيتستخدم في عدّاد تم/متبقي وعلامة الفرع
+    _homeVisited = new Set([...sales.map(r=>r.branch_name), ...rets.map(r=>r.branch_name)].filter(Boolean));
     const visitedBranches = new Set(sales.map(r=>r.branch_name)).size;
     const fmt = n=>n.toLocaleString('en-US',{minimumFractionDigits:0,maximumFractionDigits:2});
     $('c-br').textContent=visitedBranches;
@@ -1764,9 +1775,10 @@ async function loadHomeScreen(){
     }
 
     const total = rows.length;
+    const done = rows.filter(r=>_homeVisited.has(r.branch_name)).length;
     $('st-total').textContent=total;
-    $('st-done').textContent=0;
-    $('st-rem').textContent=total;
+    $('st-done').textContent=done;
+    $('st-rem').textContent=total-done;
 
     if(!total){
       $('home-body').innerHTML='<div class="empty">لا توجد فروع مسندة</div>';
@@ -1798,7 +1810,7 @@ async function loadHomeScreen(){
         html+=`<div class="branch-card" onclick="openDelVisit(${JSON.stringify({branch_name:b.branch_name,route:b.route,grp:b.grp,client_name:client}).replace(/"/g,'&quot;')})">
           <div class="branch-icon">${icon}</div>
           <div class="branch-info">
-            <div class="branch-name">${b.branch_name}</div>
+            <div class="branch-name">${b.branch_name}${_homeVisited.has(b.branch_name)?' <span style="background:#E8F5E9;color:#2E7D32;padding:1px 7px;border-radius:10px;font-size:10px;font-weight:800">✅ اتزار</span>':''}</div>
             <div class="branch-client">${client||'—'}</div>
             ${branchLocBtn(b.branch_name)}
           </div>
@@ -4026,11 +4038,15 @@ function updateSubBar(){
   bar.classList.add('on');
   const total=entries.reduce((s,[k,v])=>s+v,0);
   $('sub-items').textContent=entries.length+' صنف / '+total+' قطعة';
-  const catDisc = visitState.discounts[visitState.cat]||0;
-  const disc = Math.max(catDisc, visitState.specialDisc||0);
-  $('sub-total').textContent = disc>0
-    ? ((visitState.specialDisc||0)>catDisc ? '⭐ خصم استثنائي '+disc+'%' : 'خصم '+disc+'% مطبّق')
-    : 'بدون خصم';
+  // (12/12) قبل كده كان بيعرض خصم الفئة المفتوحة بس. دلوقتي الإجمالي الفعلي لكل الأصناف المختارة
+  // بعد خصم كل صنف (نفس رقم الفاتورة قبل الضريبة) — invoiceUnitPrice هي نفس حسبة سطر الفاتورة.
+  $('sub-total').textContent = subBarTotalText(visitState, entries);
+}
+function subBarTotalText(state, entries){
+  let sum=0, missing=0;
+  entries.forEach(([n,q])=>{ const u=invoiceUnitPrice(state, n, state._prices||{}); if(u) sum+=u.net*q; else missing++; });
+  const fmt=v=>(+v.toFixed(2)).toLocaleString('en-US',{maximumFractionDigits:2});
+  return '≈ '+fmt(sum)+' ج بعد الخصم'+(missing?' · '+missing+' مالوش سعر':'');
 }
 
 // ══════════════ INVOICE ══════════════
@@ -4781,11 +4797,7 @@ function updateRetSubBar(){
   bar.classList.add('on');
   const total=entries.reduce((s,[k,v])=>s+v,0);
   $('ret-sub-items').textContent=entries.length+' صنف / '+total+' قطعة';
-  const catDiscRB = returnState.discounts[returnState.cat]||0;
-  const disc = Math.max(catDiscRB, returnState.specialDisc||0);
-  $('ret-sub-total').textContent = disc>0
-    ? ((returnState.specialDisc||0)>catDiscRB ? '⭐ خصم استثنائي '+disc+'%' : 'خصم '+disc+'% مطبّق')
-    : 'بدون خصم';
+  $('ret-sub-total').textContent = subBarTotalText(returnState, entries); // (12/12) نفس شريط البيع
 }
 
 
@@ -5037,8 +5049,7 @@ async function checkPromoBanner(){
     if(!rows.length) return;
 
     // استبعاد البانرات اللي لسه ماجاش وقتها أو خلصت مدتها (لو الأدمن حدد تاريخ من/إلى)
-    const _pbToday = new Date();
-    const _todayStr = _pbToday.getFullYear()+'-'+String(_pbToday.getMonth()+1).padStart(2,'0')+'-'+String(_pbToday.getDate()).padStart(2,'0');
+    const _todayStr = today(); // (12/12) توقيت القاهرة
     const rowsInDate = rows.filter(row=>{
       if(row.date_from && row.date_from > _todayStr) return false;
       if(row.date_to   && row.date_to   < _todayStr) return false;
