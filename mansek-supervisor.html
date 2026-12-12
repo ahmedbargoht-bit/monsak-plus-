@@ -92,12 +92,17 @@
 <meta charset="UTF-8"/>
 
 <script id="sb-guard">
-/* ══ حماية من حد الـ 1000 صف بتاع Supabase (sbGuard v2) ══
+/* ══ حماية من حد الـ 1000 صف بتاع Supabase (sbGuard v3) ══
    Supabase بيقص أي رد عند 1000 صف من غير أي رسالة — ده بيخلي التقارير تطلع ناقصة.
    الحماية دي بتشتغل على كل طلبات القراءة (جداول + دوال RPC):
    • لو الطلب مفيهوش limit، أو فيه limit ≥ 1000، والرد رجع 1000 صف بالظبط
      → بنجيب الباقي صفحة صفحة (بترتيب ثابت) ونرجّع الكل في رد واحد.
-   • الطلبات اللي فيها offset أو Range (بتقسّم لوحدها) أو limit أصغر من 1000 (مقصود) بتعدّي زي ما هي.
+   • v3: الطلبات اللي فيها limit من 50 لـ 999 (زي 500 و200 و100 و50) مابقتش بتعدّي في صمت:
+     لو الرد رجع مليان لحده بالظبط، بنسأل السيرفر عن العدد الحقيقي (Prefer: count=exact)،
+     ولو فيه صفوف أكتر بنكمّل بترتيب ثابت. لو التكميل فشل أو وقف عند السقف
+     → تحذير ظاهر على الشاشة (sb-guard-warn) بالعدد اللي اتقرأ من الإجمالي.
+   • الـ limit الأصغر من 50 (زي limit=1 أو 10 أو 20) مقصود («آخر N») وبيعدّي زي ما هو.
+   • الطلبات اللي فيها offset أو Range (بتقسّم لوحدها) بتعدّي زي ما هي.
    • لو أي صفحة فشلت → بنرجّع الرد الأصلي ونكتب تحذير في الكونسول. */
 (function(){
   if(window.__sbGuard) return; window.__sbGuard = true;
@@ -148,6 +153,63 @@
   }
   window.sbGuardWarn = warnIncomplete;
   function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+  // ── v3: قراءات حدها من 50 لـ 999 ─────────────────────────────
+  // نفس فكرة لوحة التحكم: الرد اللي بيرجع مليان لحده معناه "يمكن فيه أكتر".
+  // بنسأل السيرفر عن العدد الحقيقي، ولو فيه زيادة بنكمّل بترتيب ثابت،
+  // ولو التكميل فشل أو وقف عند السقف → تحذير ظاهر بدل قطع صامت.
+  var SMALL_MIN = 50, SMALL_CAP = 20000;
+  async function trueCount(url, init){
+    try{
+      var r = await fRetry(setParam(url, 'limit', '1'), withHeader(init, 'Prefer', 'count=exact'));
+      if(!r.ok) return null;
+      var cr = '';
+      try{ cr = r.headers.get('content-range') || ''; }catch(e){}
+      var m = cr.match(/\/(\d+)\s*$/);
+      return m ? +m[1] : null;
+    }catch(e){ return null; }
+  }
+  function stableOrderUrl(base, row){
+    row = row || {};
+    var keys = Object.keys(row).filter(function(k){ var v = row[k]; return v === null || typeof v !== 'object'; });
+    var om = base.match(/[?&]order=([^&]*)/);
+    var have = om ? decodeURIComponent(om[1]).split(',').map(function(s){ return s.split('.')[0].trim(); }) : [];
+    var tie = (keys.indexOf('id') >= 0 ? ['id'] : keys).filter(function(k){ return have.indexOf(k) < 0; });
+    if(!tie.length) return base;
+    return setParam(base, 'order', (om ? om[1] + ',' : '') + tie.map(encodeURIComponent).join(','));
+  }
+  async function pullSmall(base, init, first, total){
+    var want = total ? Math.min(total, SMALL_CAP) : SMALL_CAP;
+    var ordered = stableOrderUrl(base, first && first[0]);
+    var all = [];
+    for(var off = 0; off < want; off += PAGE){
+      var n = Math.min(PAGE, want - off);
+      var r = await fRetry(setParam(setParam(ordered, 'limit', n), 'offset', off), init);
+      if(!r.ok) return null;
+      var part = await r.json();
+      if(!Array.isArray(part)) return null;
+      all.push.apply(all, part);
+      if(part.length < n) break;
+    }
+    return all;
+  }
+  async function smallRead(url, init, lim){
+    var res;
+    try{ res = await fRetry(url, init); }
+    catch(e){ if(navigator.onLine !== false) warnIncomplete('الاتصال بالسيرفر اتقطع — في بيانات ماتحملتش'); throw e; }
+    if(!res.ok){ if(res.status >= 500 || res.status === 400 || res.status === 404) warnIncomplete('في بيانات ماتحملتش من السيرفر (خطأ ' + res.status + ')'); return res; }
+    var data;
+    try{ data = await res.clone().json(); }catch(e){ return res; }
+    if(!Array.isArray(data) || data.length !== lim) return res;   // مش مليان لحده = قراءة كاملة
+    var total = await trueCount(url, init);
+    if(total !== null && total <= data.length) return res;        // العدد الحقيقي = اللي معانا
+    var all = await pullSmall(delParam(url, 'limit'), init, data, total);
+    if(all && all.length > data.length){
+      if(total && all.length < total) warnIncomplete('قراءة اتقطعت عند ' + all.length + ' من ' + total + ' صف');
+      return new Response(JSON.stringify(all), {status: 200, headers: {'Content-Type': 'application/json'}});
+    }
+    warnIncomplete('قراءة اتقطعت عند ' + data.length + ' صف' + (total ? (' من ' + total) : '') + ' — في بيانات مش ظاهرة');
+    return res;
+  }
   async function fRetry(u, i){
     var waits = [700, 1800];
     for(var k=0;;k++){
@@ -177,9 +239,11 @@
     var h = init && init.headers;
     if(hget(h,'range') || /[?&]offset=/.test(url)) return pass();
     var lm = url.match(/[?&]limit=(\d+)/), lim = lm ? +lm[1] : 0;
-    if(lim && lim < PAGE) return pass();
     var acc = String(hget(h,'accept')||'');
     if(/vnd\.pgrst\.object|text\/csv/.test(acc)) return pass();
+    // v3: حد من 50 لـ 999 — تأكد من العدد الحقيقي وكمّل (أو حذّر ظاهر)
+    if(lim && lim < PAGE && lim >= SMALL_MIN) return smallRead(url, init, lim);
+    if(lim && lim < SMALL_MIN) return pass();
     var res;
     try{ res = await fRetry(input, init); }
     catch(e){ if(navigator.onLine !== false) warnIncomplete('الاتصال بالسيرفر اتقطع — في بيانات ماتحملتش'); throw e; }
@@ -547,7 +611,7 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
 .hier-role-type{font-size:9px;color:#F0C880;margin-top:2px;font-weight:600}
 
 /* صف الاعتمادات */
-.hier-approval-row{display:grid;grid-template-columns:1fr 1fr;gap:1px;
+.hier-approval-row{display:grid;grid-template-columns:1fr;gap:1px;
   background:rgba(255,255,255,.08);border-bottom:1px solid rgba(255,255,255,.1)}
 .hier-approval-cell{padding:10px 12px;background:rgba(0,0,0,.12)}
 .hier-approval-label{font-size:9px;color:rgba(255,255,255,.55);margin-bottom:5px;font-weight:700}
@@ -1330,7 +1394,7 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
           </div>
         </div>
 
-        <!-- صف الاعتمادات الهرمية — خليتين -->
+        <!-- صف الاعتماد الهرمي — خلية واحدة: اعتماد مدير التنسيق (+ اعتماد المدير العام عند وجوده) -->
         <div class="hier-approval-row">
           <!-- مدير التنسيق -->
           <div class="hier-approval-cell">
@@ -1342,15 +1406,15 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
                 <div class="hier-approval-time" id="time-mansek-mgr">—</div>
               </div>
             </div>
-          </div>
-          <!-- مدير بيع القاهرة -->
-          <div class="hier-approval-cell" style="border-right:1px solid rgba(255,255,255,.08)">
-            <div class="hier-approval-label">🔴 اعتماد مدير البيع</div>
-            <div class="hier-approval-status">
-              <div class="hier-approval-dot pending" id="dot-sales-mgr"></div>
-              <div>
-                <div class="hier-approval-name" id="name-sales-mgr">في انتظار الاعتماد</div>
-                <div class="hier-approval-time" id="time-sales-mgr">—</div>
+            <!-- اعتماد المدير العام — يظهر فقط لما يكون مسجّل فعلاً في الداتابيز -->
+            <div id="gm-approval-line" style="display:none;margin-top:8px;padding-top:6px;border-top:1px solid rgba(255,255,255,.12)">
+              <div class="hier-approval-label">🏆 اعتماد المدير العام</div>
+              <div class="hier-approval-status">
+                <div class="hier-approval-dot approved" id="dot-gm"></div>
+                <div>
+                  <div class="hier-approval-name" id="name-gm">—</div>
+                  <div class="hier-approval-time" id="time-gm">—</div>
+                </div>
               </div>
             </div>
           </div>
@@ -1683,6 +1747,20 @@ body{font-family:'Cairo',sans-serif;background:var(--bg);color:var(--text);min-h
           </select>
           <button onclick="loadExceptions()" style="padding:8px 12px;background:var(--navy);color:#fff;border:none;border-radius:8px;font-size:12px;cursor:pointer;font-family:Cairo,sans-serif">
             <i class="ti ti-refresh"></i>
+          </button>
+        </div>
+        <!-- 2.6 — فلتر تاريخ بسيط (فاضي = كل الفترات، والفلترة بتوقيت القاهرة) -->
+        <div style="display:flex;gap:8px;margin-bottom:10px;align-items:flex-end">
+          <div style="flex:1">
+            <div style="font-size:10px;color:var(--text2);margin-bottom:3px">من تاريخ</div>
+            <input type="date" id="exc-from" onchange="loadExceptions()" class="filter-select" style="width:100%"/>
+          </div>
+          <div style="flex:1">
+            <div style="font-size:10px;color:var(--text2);margin-bottom:3px">إلى تاريخ</div>
+            <input type="date" id="exc-to" onchange="loadExceptions()" class="filter-select" style="width:100%"/>
+          </div>
+          <button onclick="excClearDates()" style="padding:8px 12px;background:#fff;color:var(--navy);border:1px solid var(--border);border-radius:8px;font-size:12px;cursor:pointer;font-family:Cairo,sans-serif">
+            مسح
           </button>
         </div>
         <div id="exc-list"><div class="empty">جاري التحميل...</div></div>
@@ -2745,6 +2823,67 @@ function localISO(d){
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
 
+// ══════════════════════════════════════════════════════════════
+// 2.1 — تاريخ بتوقيت القاهرة (دالة واحدة لكل حد اليوم)
+// created_at في الداتابيز بتوقيت جرينتش، فأول 10 حروف منه مش تاريخ القاهرة:
+// زيارة 22:30Z يوم 11/12 هي 12/12 بتوقيت القاهرة. الدالة دي بتحوّل صح، وبتحسب
+// التوقيت الصيفي المصري لوحدها (UTC+2 شتوي / UTC+3 صيفي).
+// ممنوع أي مقارنة "زيارة اليوم" تعمل startsWith على created_at — تعدّي من هنا.
+// ══════════════════════════════════════════════════════════════
+function cairoDate(ts){
+  if(!ts) return '';
+  const d = (ts instanceof Date) ? ts : new Date(ts);
+  if(isNaN(d.getTime())) return String(ts).slice(0,10);
+  try{
+    const s = d.toLocaleDateString('en-CA',{timeZone:'Africa/Cairo'});   // YYYY-MM-DD
+    if(/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  }catch(e){}
+  // احتياطي: جهاز/متصفح مش بيدعم timeZone — تاريخ الجهاز نفسه (أقرب حاجة متاحة)
+  return localISO(d);
+}
+function cairoToday(){ return cairoDate(new Date()); }
+
+// إضافة/خصم أيام على تاريخ YYYY-MM-DD من غير أي تحويل توقيت
+function isoShiftDay(iso, days){
+  if(!iso) return '';
+  const d = new Date(iso+'T00:00:00Z');
+  if(isNaN(d.getTime())) return '';
+  d.setUTCDate(d.getUTCDate()+days);
+  return d.toISOString().slice(0,10);
+}
+
+// ══════════════════════════════════════════════════════════════
+// نافذة البيانات المحمّلة في الكاش (زيارات/حضور) — 60 يوم
+// التطبيق بيفتح بيحمّل آخر 60 يوم بس (عشان الباقة وسرعة الموبايل)،
+// والتحديث كل 3 دقايق بيجيب زيارات وحضور النهارده بس ويضيفهم على الكاش.
+// أي شاشة بتختار تاريخ أقدم من كده لازم تقول للمشرف إنه أقدم من المحمّل.
+// ══════════════════════════════════════════════════════════════
+const SUP_CACHE_DAYS = 60;
+function supCacheFromDate(){
+  const d = new Date();
+  d.setDate(d.getDate() - SUP_CACHE_DAYS);
+  return cairoDate(d);
+}
+function supIsOlderThanCache(dateVal){
+  return !!(dateVal && dateVal < supCacheFromDate());
+}
+// دمج بالـid: الجديد يغلب القديم، ومفيش تكرار
+function supMergeRows(oldRows, freshRows, sortField){
+  const map = new Map();
+  (oldRows||[]).forEach(r=>{ if(r && r.id!=null) map.set(String(r.id), r); });
+  (freshRows||[]).forEach(r=>{ if(r && r.id!=null) map.set(String(r.id), r); });
+  const out = [...map.values()];
+  if(sortField==='created_at') out.sort((a,b)=>new Date(b.created_at||0)-new Date(a.created_at||0));
+  return out;
+}
+// رسالة موحّدة لأي تاريخ أقدم من نافذة التحميل
+function supOldDateNoticeHtml(dateVal){
+  return `<div style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:10px;padding:12px;font-size:12px;font-weight:700;color:#92400E;line-height:1.9">
+    ⚠️ التاريخ ${dateVal} أقدم من البيانات المحمّلة
+    <div style="font-weight:400;font-size:11.5px;margin-top:4px;color:#8B6F47">التطبيق بيحمّل آخر ${SUP_CACHE_DAYS} يوم بس (من ${supCacheFromDate()} لحد اليوم). اختار تاريخ أحدث، أو استخدم «تفاصيل المنسق» أو تصدير Excel للفترات الأقدم.</div>
+  </div>`;
+}
+
 let GROUPS = {
   giza:    {label:'🔵 مجموعة الجيزة',     color:'#005CBF'},
   cairo:   {label:'🟢 وسط القاهرة',        color:'#1A7A4A'},
@@ -2803,21 +2942,28 @@ async function sbGet(table, params={}, opts={}){
 // Supabase/PostgREST بيرجع بحد أقصى 1000 صف في أي طلب واحد حتى لو الـ limit المطلوب أكبر —
 // أي زيادة عن كده بتتقطع بصمت من غير أي error. دالة عامة بتاخد URL كامل جاهز (مبني بفلاتر ديناميكية)
 // وبتجيب كل الصفحات مع بعض بدل الاعتماد على limit ثابت.
-async function sbFetchAll(baseUrl, headers){
+// meta اختيارى (مش مطلوب للتوافق): لو اتبعت بيتكتب فيه failed/capped/rows/requests
+// عشان الشاشة تعرف تقول "التحميل اتقطع" بدل ما تعرض أرقام ناقصة في صمت.
+async function sbFetchAll(baseUrl, headers, meta){
   const H = headers || {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
   const pageSize=1000, hardCap=50000;
-  let all=[], offset=0;
+  let all=[], offset=0, failed=false, capped=false, requests=0;
   while(offset<hardCap){
     const sep = baseUrl.includes('?') ? '&' : '?';
     try{
+      requests++;
       const r = await fetch(`${baseUrl}${sep}limit=${pageSize}&offset=${offset}`,{headers:H});
-      const page = r.ok ? await r.json().catch(()=>[]) : [];
-      if(!Array.isArray(page) || !page.length) break;
+      if(!r.ok){ failed=true; break; }
+      const page = await r.json().catch(()=>null);
+      if(!Array.isArray(page)){ failed=true; break; }
+      if(!page.length) break;
       all = all.concat(page);
       if(page.length < pageSize) break;
       offset += pageSize;
-    }catch(e){ break; }
+      if(offset >= hardCap) capped = true;   // آخر صفحة كانت كاملة والسقف هو اللي وقفنا
+    }catch(e){ failed=true; break; }
   }
+  if(meta){ meta.failed=failed; meta.capped=capped; meta.rows=all.length; meta.requests=requests; }
   return all;
 }
 
@@ -3602,19 +3748,22 @@ async function loadAllData(){
   document.getElementById('dash-content').style.display='none';
 
   const grpFilter = cu.groups.map(g=>`grp=eq.${g}`).join('&');
+  const cacheFrom  = supCacheFromDate();   // آخر 60 يوم
 
-  // جيب الزيارات لكل مجموعات المشرف
+  // جيب الزيارات لكل مجموعات المشرف — آخر 60 يوم بس (نافذة created_at أوسع يوم
+  // عشان فرق جرينتش/القاهرة، والفلترة النهائية بـcairoDate)
   cachedVisits = [];
   for(const grp of cu.groups){
-    const v = await sbGet('visits',{grp},{order:'created_at.desc',limit:500});
+    const v = await sbGet('visits',{grp},{order:'created_at.desc',limit:500,filter:`created_at=gte.${isoShiftDay(cacheFrom,-1)}T00:00:00Z`});
     if(Array.isArray(v)) cachedVisits.push(...v);
   }
+  cachedVisits = cachedVisits.filter(v=> !v.created_at || cairoDate(v.created_at) >= cacheFrom);
   cachedVisits.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
 
-  // جيب الحضور
+  // جيب الحضور — نفس النافذة (حقل date هو التاريخ المعتمد)
   cachedAttendance = [];
   for(const grp of cu.groups){
-    const a = await sbGet('attendance',{grp},{order:'date.desc',limit:200});
+    const a = await sbGet('attendance',{grp},{order:'date.desc',limit:200,filter:`date=gte.${cacheFrom}`});
     if(Array.isArray(a)) cachedAttendance.push(...a);
   }
 
@@ -3699,16 +3848,17 @@ async function smartRefresh(){
 
   try{
     const grps   = cu.groups || [];
-    const today  = localISO();
+    const today  = cairoToday();
     const todayAr= new Date().toLocaleDateString('en-GB');
 
-    // جيب كل البيانات بالتوازي في الخلفية
+    // التحديث ده كل 3 دقايق: بيجيب زيارات وحضور النهارده بس ويضيفهم على الكاش
+    // (قبل كده كان بيعيد تحميل كل الزيارات والحضور من الأول كل 3 دقايق — تقل موبايل وباقة)
     const fetches = [];
     for(const grp of grps){
       fetches.push(
-        fetch(`${SUPABASE_URL}/rest/v1/visits?grp=eq.${encodeURIComponent(grp)}&select=*&order=created_at.desc&limit=500`,
+        fetch(`${SUPABASE_URL}/rest/v1/visits?grp=eq.${encodeURIComponent(grp)}&date=eq.${today}&select=*&order=created_at.desc&limit=500`,
           {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]).catch(()=>[]),
-        fetch(`${SUPABASE_URL}/rest/v1/attendance?grp=eq.${encodeURIComponent(grp)}&select=*&order=date.desc&limit=200`,
+        fetch(`${SUPABASE_URL}/rest/v1/attendance?grp=eq.${encodeURIComponent(grp)}&date=eq.${today}&select=*&order=date.desc&limit=200`,
           {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]).catch(()=>[])
       );
     }
@@ -3730,9 +3880,10 @@ async function smartRefresh(){
     }
     const newLogs = results[i] || [];
 
-    // تحديث الكاش
-    cachedVisits     = newVisits.sort((a,b)=>new Date(b.created_at)-new Date(a.created_at));
-    cachedAttendance = newAtt;
+    // تحديث الكاش — دمج مش استبدال: القديم (60 يوم) بيفضل زي ما هو،
+    // والجديد بتاع النهارده بيتضاف/بيتحدث فوقه
+    cachedVisits     = supMergeRows(cachedVisits, newVisits, 'created_at');
+    cachedAttendance = supMergeRows(cachedAttendance, newAtt);
     cachedLogs       = Array.isArray(newLogs) ? newLogs : [];
 
     // تحديث قائمة المنسقين
@@ -3953,9 +4104,10 @@ function tbOpenDetail(name){
 // DASHBOARD
 // ══════════════════════════════════════════════════════════════
 function renderDashboard(){
-  const todayStr = localISO();
-  const todayV = cachedVisits.filter(v=>v.created_at?.startsWith(todayStr));
-  const todayA = cachedAttendance.filter(a=>a.created_at?.startsWith(todayStr)||a.date===todayStr);
+  // 2.1 — اليوم بتوقيت القاهرة، والمقارنة بعد تحويل created_at (UTC) مش بأول 10 حروف
+  const todayStr = cairoToday();
+  const todayV = cachedVisits.filter(v=>cairoDate(v.created_at)===todayStr);
+  const todayA = cachedAttendance.filter(a=>cairoDate(a.created_at)===todayStr||a.date===todayStr);
   const totalPts = todayV.reduce((s,v)=>s+(+v.points||0),0);
   const checkedIn = todayA.filter(a=>a.time_in).length;
   const totalReps = repNames.length;
@@ -3989,30 +4141,36 @@ function renderDashboard(){
   if(actDateEl && !actDateEl.value) actDateEl.value = todayStr;
   const selDate = actDateEl?.value || todayStr;
 
-  const dateVisits = cachedVisits.filter(v=>
-    v.created_at?.startsWith(selDate) || v.date === selDate
-  );
-
-  // الفروع اللي اتزارت في التاريخ المحدد لكل منسق
-  const visitedBranchesMap = {};
-  dateVisits.forEach(v=>{
-    if(!visitedBranchesMap[v.name]) visitedBranchesMap[v.name] = new Set();
-    if(v.branch) visitedBranchesMap[v.name].add(v.branch);
-  });
-
-  // جيب كل المنسقين — من users أولاً (موثوق)، مع fallback للزيارات
-  const allReps = cachedRepUsers.length
-    ? cachedRepUsers.map(u=>u.name)
-    : [...new Set([
-        ...cachedVisits.map(v=>v.name),
-        ...cachedAttendance.map(a=>a.name)
-      ].filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
-
-  if(!allReps.length){
-    document.getElementById('dash-activity').innerHTML = '<div class="empty">لا توجد بيانات</div>';
+  // التاريخ المختار أقدم من البيانات المحمّلة (آخر 60 يوم) — رسالة واضحة بدل «لا توجد بيانات»
+  if(supIsOlderThanCache(selDate)){
+    document.getElementById('dash-activity').innerHTML = supOldDateNoticeHtml(selDate);
   } else {
-    // جيب فروع كل خط سير من branches (مجمّعة مسبقاً في cachedData لو موجودة أو fetch)
-    renderActivityWithBranches(allReps, visitedBranchesMap, selDate);
+
+    const dateVisits = cachedVisits.filter(v=>
+      cairoDate(v.created_at) === selDate || v.date === selDate
+    );
+
+    // الفروع اللي اتزارت في التاريخ المحدد لكل منسق
+    const visitedBranchesMap = {};
+    dateVisits.forEach(v=>{
+      if(!visitedBranchesMap[v.name]) visitedBranchesMap[v.name] = new Set();
+      if(v.branch) visitedBranchesMap[v.name].add(v.branch);
+    });
+
+    // جيب كل المنسقين — من users أولاً (موثوق)، مع fallback للزيارات
+    const allReps = cachedRepUsers.length
+      ? cachedRepUsers.map(u=>u.name)
+      : [...new Set([
+          ...cachedVisits.map(v=>v.name),
+          ...cachedAttendance.map(a=>a.name)
+        ].filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
+
+    if(!allReps.length){
+      document.getElementById('dash-activity').innerHTML = '<div class="empty">لا توجد بيانات</div>';
+    } else {
+      // جيب فروع كل خط سير من branches (مجمّعة مسبقاً في cachedData لو موجودة أو fetch)
+      renderActivityWithBranches(allReps, visitedBranchesMap, selDate);
+    }
   }
 
   // تحميل اللوكيشن
@@ -4324,9 +4482,10 @@ function stopMissingStepsWatch(){
 function renderRepCards(){
   const el = document.getElementById('dash-rep-cards');
   if(!el) return;
-  const todayStr = localISO();
-  const todayV   = cachedVisits.filter(v=>v.created_at?.startsWith(todayStr));
-  const todayA   = cachedAttendance.filter(a=>a.created_at?.startsWith(todayStr)||a.date===new Date().toLocaleDateString('en-GB'));
+  const todayStr = cairoToday();
+  const todayV   = cachedVisits.filter(v=>cairoDate(v.created_at)===todayStr);
+  // 2.1 — المقارنة القديمة كانت بصيغة يوم/شهر/سنة وعمرها ما بتنجح
+  const todayA   = cachedAttendance.filter(a=>cairoDate(a.created_at)===todayStr||a.date===todayStr);
 
   // بناء قائمة المنسقين — من users أولاً (موثوق)، مع fallback للزيارات
   const repsSet = cachedRepUsers.length
@@ -5289,13 +5448,32 @@ function fmtDist(meters){
   return `${(meters/1000).toFixed(1)} كم`;
 }
 
+// 1.6: حالة عرض الزيارات — 50 في المرة، وأي تغيير في الفلاتر بيرجّع العرض لأول 50.
+let _visitsShown = 50;
+const _visitsPage = 50;
+let _visitsSig = null;
+
+function visitsShowMore(){
+  _visitsShown += _visitsPage;
+  renderVisits();
+}
+
 function renderVisits(){
   const dateVal = document.getElementById('v-date').value;
   const repFilter = document.getElementById('v-rep').value;
   const geoFilter = document.getElementById('v-geo')?.value || 'all';
 
+  // التاريخ المختار أقدم من البيانات المحمّلة (آخر 60 يوم) — رسالة واضحة بدل قايمة فاضية
+  if(supIsOlderThanCache(dateVal)){
+    const strip = document.getElementById('geo-summary-strip');
+    if(strip) strip.style.display='none';
+    document.getElementById('visits-list').innerHTML = supOldDateNoticeHtml(dateVal);
+    return;
+  }
+
   let data = cachedVisits;
-  if(dateVal) data = data.filter(v=>v.created_at?.startsWith(dateVal));
+  // 2.1 — فلتر اليوم كان بيقارن أول 10 حروف من created_at (جرينتش) بتاريخ محلي
+  if(dateVal) data = data.filter(v=>cairoDate(v.created_at)===dateVal);
   if(repFilter!=='all') data = data.filter(v=>v.name===repFilter);
 
   // Geofencing Summary Strip
@@ -5318,14 +5496,26 @@ function renderVisits(){
   // Geo filter
   if(geoFilter !== 'all') data = data.filter(v=> getGeoBadge(v).cls === geoFilter);
 
-  data = data.slice(0,50);
+  // 1.6: القص على 50 كان بيحصل في صمت. بقى في عدّاد ظاهر "معروض X من Y" وزرار
+  // "عرض المزيد" (50 كل ضغطة). الملخص فوق لسه محسوب على كل البيانات المفلترة زي ما كان.
+  const sig = [dateVal||'', repFilter||'', geoFilter||''].join('|');
+  if(sig !== _visitsSig){ _visitsSig = sig; _visitsShown = _visitsPage; }
+  const totalFiltered = data.length;
+  const shownData     = data.slice(0, _visitsShown);
 
-  if(!data.length){
+  if(!totalFiltered){
     document.getElementById('visits-list').innerHTML='<div class="empty">لا توجد زيارات</div>';
     return;
   }
 
-  document.getElementById('visits-list').innerHTML = data.map(v=>{
+  const moreBar = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 2px;margin:2px 0 6px">
+      <div style="font-size:11px;font-weight:700;color:var(--text2)">معروض ${shownData.length} من ${totalFiltered}</div>
+      ${shownData.length < totalFiltered
+        ? `<button onclick="visitsShowMore()" style="background:var(--navy);color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:12px;cursor:pointer;font-family:Cairo,sans-serif;font-weight:700">عرض المزيد</button>`
+        : ''}
+    </div>`;
+
+  document.getElementById('visits-list').innerHTML = shownData.map(v=>{
     const geo = getGeoBadge(v);
     return `<div class="visit-row geo-${geo.cls}">
       <div class="visit-row-top">
@@ -5350,30 +5540,77 @@ function renderVisits(){
         </button>
       </div>
     </div>`;
-  }).join('');
+  }).join('') + moreBar;
 }
 
 // ══════════════════════════════════════════════════════════════
 // ATTENDANCE
 // ══════════════════════════════════════════════════════════════
+// 1.4 — لو أي طلب حضور فشل أو رجّع مش ok: ممنوع أي منسق يظهر "غائب"، والكاش القديم مايتمسحش
+let _attLoadError = null;   // {date, detail} — بيتصفّر أول ما التحميل ينجح
+
+function svAttFailCard(){
+  const det = (_attLoadError && _attLoadError.detail) ? String(_attLoadError.detail) : '';
+  return `<div class="card" style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;margin-bottom:10px">
+    <div style="font-size:13px;font-weight:800;color:#92400E;margin-bottom:4px">⚠️ ماقدرناش نحمّل الحضور — اعمل تحديث</div>
+    <div style="font-size:11px;color:#8B6F47;margin-bottom:8px">مفيش أي منسق بيتحسب غايب لحد ما التحميل ينجح.</div>
+    ${det?`<div style="font-size:10px;color:#A16207;margin-bottom:8px">تفاصيل: ${det}</div>`:''}
+    <button onclick="loadAttendanceByDate()" style="background:#B45309;color:#fff;border:none;border-radius:8px;padding:8px 14px;cursor:pointer;font-size:12px;font-family:Cairo,sans-serif;font-weight:700">🔄 حاول تاني</button>
+  </div>`;
+}
+
 async function loadAttendanceByDate(){
   const dateVal = document.getElementById('att-date')?.value;
   if(!dateVal) return renderAttendance();
 
-  document.getElementById('att-list').innerHTML = '<div class="empty"><div class="spinner" style="margin:0 auto"></div></div>';
+  const listEl = document.getElementById('att-list');
+  if(listEl) listEl.innerHTML = '<div class="empty"><div class="spinner" style="margin:0 auto"></div></div>';
 
   const grps = cu?.groups || [];
-  try{
-    const results = await Promise.all(grps.map(grp=>
-      fetch(`${SUPABASE_URL}/rest/v1/attendance?grp=eq.${encodeURIComponent(grp)}&date=eq.${dateVal}&select=*&order=time_in.asc&limit=500`,
-        {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}})
-      .then(r=>r.ok?r.json():[])
-    ));
-    const freshData = results.flat();
-    // حدّث الكاش بالبيانات الجديدة لهذا التاريخ
-    cachedAttendance = cachedAttendance.filter(a=>a.date!==dateVal);
-    cachedAttendance.push(...freshData);
-  }catch(e){}
+  let freshData = [];
+  let failed    = false;
+  let detail    = '';
+
+  if(!grps.length){
+    failed = true;
+    detail = 'مفيش مجموعات مرتبطة بالحساب';
+  } else {
+    try{
+      const responses = await Promise.all(grps.map(grp=>
+        fetch(`${SUPABASE_URL}/rest/v1/attendance?grp=eq.${encodeURIComponent(grp)}&date=eq.${dateVal}&select=*&order=time_in.asc&limit=500`,
+          {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}})
+      ));
+      const bad = responses.filter(r=>!r || !r.ok);
+      if(bad.length){
+        failed = true;
+        detail = bad.map(r=>r?('HTTP '+r.status):'طلب فشل').join(' · ');
+      } else {
+        const bodies = await Promise.all(responses.map(r=>r.json().catch(()=>null)));
+        if(bodies.some(b=>!Array.isArray(b))){
+          failed = true;
+          detail = 'رد غير متوقع من السيرفر';
+        } else {
+          freshData = bodies.flat();
+        }
+      }
+    }catch(e){
+      failed = true;
+      detail = 'خطأ في الاتصال';
+      console.warn('attendance load error:', e);
+    }
+  }
+
+  if(failed){
+    // الكاش القديم لليوم ده زي ما هو — بنعرض كارت خطأ بدل أي حساب غياب
+    _attLoadError = { date: dateVal, detail };
+    renderAttendance();
+    return;
+  }
+
+  _attLoadError = null;
+  // حدّث الكاش بالبيانات الجديدة لهذا التاريخ (بعد نجاح كل الطلبات)
+  cachedAttendance = cachedAttendance.filter(a=>a.date!==dateVal);
+  cachedAttendance.push(...freshData);
 
   // تصنيفات الغياب المحفوظة لنفس اليوم (attendance_edits) — عشان نعرضها جنب كل منسق غائب
   try{
@@ -5406,6 +5643,11 @@ const ATT_REASON_META = {
 const ATT_REASON_OPTIONS = ['no_permission','absence','leave','other'];
 
 function svOpenAttClassify(name, dateVal){
+  // 1.4 — ممنوع تصنيف غياب على بيانات حضور مش متحمّلة
+  if(_attLoadError && _attLoadError.date === dateVal){
+    showToast('الحضور مش متحمّل — اعمل تحديث الأول');
+    return;
+  }
   const existing = (window._svAttEdits||{})[name] || {};
   document.getElementById('att-classify-modal')?.remove();
   const modal = document.createElement('div');
@@ -5455,11 +5697,19 @@ async function svSaveAttClassify(name, dateVal){
 
 function renderAttendance(){
   const dateVal = document.getElementById('att-date').value;
+
+  // 1.4 — آخر تحميل لليوم ده فشل: كارت خطأ بس، مفيش أي "غائب" ولا زراير تصنيف
+  if(_attLoadError && _attLoadError.date === dateVal){
+    document.getElementById('att-list').innerHTML = svAttFailCard();
+    return;
+  }
+
   let data = cachedAttendance.filter(a=> a.date === dateVal);
 
   // لو مفيش بيانات بالتاريخ المباشر — جرب created_at
   if(!data.length && dateVal){
-    data = cachedAttendance.filter(a=>a.created_at?.startsWith(dateVal));
+    // 2.1 — created_at بتوقيت جرينتش: المقارنة بعد التحويل لتوقيت القاهرة
+    data = cachedAttendance.filter(a=>a.created_at && cairoDate(a.created_at)===dateVal);
   }
 
   // لكل منسق: أول حضور (أصغر time_in) وآخر انصراف (أكبر time_out)
@@ -5490,7 +5740,8 @@ function renderAttendance(){
 
   // جيب خط السير من cachedVisits
   const routeMap = {};
-  cachedVisits.filter(v=>v.created_at?.startsWith(dateVal)||v.date===dateVal).forEach(v=>{
+  // 2.1 — نفس تصحيح حد اليوم (created_at بتوقيت جرينتش)
+  cachedVisits.filter(v=>cairoDate(v.created_at)===dateVal||v.date===dateVal).forEach(v=>{
     if(v.name && v.route) routeMap[v.name] = v.route;
   });
 
@@ -5655,11 +5906,14 @@ async function confirmPtsAction(){
     return;
   }
 
+  // 2.8 — مجموعة سجل النقاط تبقى مجموعة الزيارة نفسها، مش أول مجموعة في حساب المشرف
+  const _ptsVisit = cachedVisits.find(v=>v.id==visitId) || null;
+
   // 2. سجّل في point_logs
   await sbPost('point_logs', {
     supervisor_name: cu.name,
     rep_name: repName,
-    grp: cu.groups[0]||'',
+    grp: (_ptsVisit && _ptsVisit.grp) || cu.groups[0] || '',
     action,
     visit_id: visitId,
     old_points: oldPts,
@@ -5776,36 +6030,59 @@ function hierUpdateHeader(plan){
 
   // حالة الخطة
   const statusMap = {
-    draft    : {cls:'draft',    txt:'⏳ مسودة',  note:'في انتظار رفع للاعتماد'},
-    pending  : {cls:'draft',    txt:'📤 مرفوعة', note:'تحتاج موافقة المديرَين'},
-    approved : {cls:'approved', txt:'✅ معتمدة', note:'تمت الموافقة من المديرَين'},
-    rejected : {cls:'rejected', txt:'❌ مرفوضة', note:'يرجى المراجعة والإعادة'},
+    draft      : {cls:'draft',     txt:'⏳ مسودة',                  note:'في انتظار رفع للاعتماد'},
+    pending    : {cls:'submitted', txt:'📤 مرفوعة',                note:'في انتظار اعتماد مدير التنسيق'},
+    submitted  : {cls:'submitted', txt:'📤 مرفوعة',                note:'في انتظار اعتماد مدير التنسيق'},
+    approved   : {cls:'approved',  txt:'✅ معتمدة',                 note:'تمت الموافقة من مدير التنسيق'},
+    gm_approved: {cls:'approved',  txt:'✅ معتمدة من المدير العام', note:'تمت الموافقة من المدير العام'},
+    rejected   : {cls:'rejected',  txt:'❌ مرفوضة',                 note:'يرجى المراجعة والإعادة'},
   };
   const st = statusMap[plan.status] || statusMap['draft'];
   const pill = document.getElementById('hier-plan-pill');
   pill.className = 'hier-status-pill ' + st.cls;
   pill.textContent = st.txt;
   document.getElementById('hier-plan-note').textContent = st.note;
-  document.getElementById('hier-submit-btn').disabled = (plan.status === 'approved' || plan.status === 'submitted');
+  // 1.1: الزرار يفتح بس لو الخطة مسودة (أو من غير حالة) — مقفول لأي حالة تانية
+  const _canSubmit = (!plan.status || plan.status === 'draft');
+  const _submitBtn = document.getElementById('hier-submit-btn');
+  if(_submitBtn){
+    _submitBtn.disabled = !_canSubmit;
+    _submitBtn.textContent = (!_canSubmit && (plan.status === 'pending' || plan.status === 'submitted'))
+      ? '📤 مرفوعة للاعتماد'
+      : '📤 رفع للاعتماد';
+  }
 
   // ── تغيير لون الهيدر الكامل حسب الحالة ──
   const header = document.getElementById('hier-plan-header');
   if (header) {
     header.classList.remove('status-submitted', 'status-approved', 'status-rejected');
-    if (plan.status === 'submitted') header.classList.add('status-submitted');
-    else if (plan.status === 'approved') header.classList.add('status-approved');
+    if (plan.status === 'submitted' || plan.status === 'pending') header.classList.add('status-submitted');
+    else if (plan.status === 'approved' || plan.status === 'gm_approved') header.classList.add('status-approved');
     else if (plan.status === 'rejected') header.classList.add('status-rejected');
   }
 
-  // الاعتمادات
-  hierRenderApproval('mansek-mgr', plan.approved_by_mansek_mgr, plan.approved_by_mansek_mgr_at);
-  hierRenderApproval('sales-mgr',  plan.approved_by_sales_mgr,  plan.approved_by_sales_mgr_at);
+  // الاعتماد الفعلي: اعتماد مدير التنسيق من العمود merch_approved_by
+  // (approved_by_mansek_mgr / approved_by_sales_mgr غير موجودين في جدول الخطط)
+  hierRenderApproval('mansek-mgr', plan.merch_approved_by, plan.merch_approved_at || plan.merch_approved_time || null);
+
+  // اعتماد المدير العام من الأعمدة الحقيقية gm_approved_by / gm_approved_at
+  const gmLine = document.getElementById('gm-approval-line');
+  if(gmLine){
+    const gmBy = plan.gm_approved_by || (plan.status === 'gm_approved' ? 'معتمدة من المدير العام' : null);
+    if(gmBy){
+      gmLine.style.display = '';
+      hierRenderApproval('gm', gmBy, plan.gm_approved_at || null);
+    } else {
+      gmLine.style.display = 'none';
+    }
+  }
 }
 
 function hierRenderApproval(key, name, time){
   const dot  = document.getElementById('dot-' + key);
   const nameEl = document.getElementById('name-' + key);
   const timeEl = document.getElementById('time-' + key);
+  if(!dot || !nameEl || !timeEl) return;
   if(name){
     dot.className = 'hier-approval-dot approved';
     nameEl.textContent = '✅ ' + name;
@@ -5818,11 +6095,17 @@ function hierRenderApproval(key, name, time){
 }
 
 function hierResetApprovals(){
-  ['mansek-mgr','sales-mgr'].forEach(k=>{
-    document.getElementById('dot-'+k).className='hier-approval-dot pending';
-    document.getElementById('name-'+k).textContent='في انتظار الاعتماد';
-    document.getElementById('time-'+k).textContent='—';
+  ['mansek-mgr'].forEach(k=>{
+    const dot    = document.getElementById('dot-'+k);
+    const nameEl = document.getElementById('name-'+k);
+    const timeEl = document.getElementById('time-'+k);
+    if(!dot || !nameEl || !timeEl) return;
+    dot.className='hier-approval-dot pending';
+    nameEl.textContent='في انتظار الاعتماد';
+    timeEl.textContent='—';
   });
+  const gmLine = document.getElementById('gm-approval-line');
+  if(gmLine) gmLine.style.display = 'none';
 }
 
 function hierUpdateKPI(items){
@@ -5876,11 +6159,6 @@ async function hierLoadSalesRoles(grps){
     document.getElementById('hier-role-group').textContent       = groupSup?.name  || 'غير محدد';
     document.getElementById('hier-role-group-type').textContent  = groupSup ? 'مدير البيع' : '—';
 
-    // اعتماد مدير البيع
-    const salesMgrEl = document.getElementById('name-sales-mgr');
-    if(salesMgrEl && (salesMgrEl.textContent==='—'||!salesMgrEl.textContent))
-      salesMgrEl.textContent = salesMgr?.name || '—';
-
     // اعتماد مدير التنسيق
     const merchMgrEl = document.getElementById('name-mansek-mgr');
     if(merchMgrEl && (merchMgrEl.textContent==='—'||!merchMgrEl.textContent))
@@ -5893,6 +6171,25 @@ async function hierLoadSalesRoles(grps){
 }
 
 // تحميل الخطة مع الهيدر الهرمي
+// بانر تحذير ثابت جوه شاشة — بيستخدم في تحذيرات السقوف (2.5)
+// where='before' (الافتراضي) بيحط البانر قبل العنصر المرجعي، و'after' بعده.
+// في شاشة الخطة بنحطه قبل شريط الأرقام (#hier-kpi-strip) عشان التحذير ييجي فوق
+// الأرقام الناقصة، مش تحتها — نفس ترتيب شاشة التنفيذ اليومي.
+function supWarnBanner(id, anchor, text, where){
+  const old = document.getElementById(id);
+  if(!text){ if(old) old.remove(); return; }
+  let el = old;
+  if(!el){
+    if(!anchor || !anchor.parentNode) return;
+    el = document.createElement('div');
+    el.id = id;
+    el.style.cssText = 'margin:8px 12px;background:#FFF3E0;border:1px solid #FFB74D;color:#8A4B00;border-radius:10px;padding:8px 10px;font-size:11.5px;font-weight:700;text-align:center;font-family:Cairo,sans-serif;line-height:1.7';
+    if(where === 'after') anchor.parentNode.insertBefore(el, anchor.nextSibling);
+    else                  anchor.parentNode.insertBefore(el, anchor);
+  }
+  el.textContent = text;
+}
+
 async function hierLoadPlan(){
   if(!cu?.name) return;
   const ws = hierGetWeekStart(hierWeekOffset);
@@ -5908,13 +6205,15 @@ async function hierLoadPlan(){
     hierPlanData = Array.isArray(planRes) && planRes.length ? planRes[0] : null;
 
     // جلب الفروع من plan_branches
+    // 2.5 — كان limit=500 صامت: خطة أكبر كانت بتتعرض ناقصة من غير أي إشارة.
+    // بقى sbFetchAll (كل الصفحات) + تحذير ظاهر لو التحميل فشل أو وقف عند السقف.
     let items = [];
+    let capWarn = '';
     if(hierPlanData && hierPlanData.id){
-      const br = await fetch(
-        `${SUPABASE_URL}/rest/v1/plan_branches?plan_id=eq.${hierPlanData.id}&order=branch_name.asc&limit=500`,
-        {headers:H}
-      );
-      const branches = br.ok ? await br.json().catch(()=>[]) : [];
+      const brMeta = {};
+      const branches = await sbFetchAll(`${SUPABASE_URL}/rest/v1/plan_branches?plan_id=eq.${hierPlanData.id}&order=branch_name.asc,id.asc`, H, brMeta);
+      if(brMeta.failed)        capWarn = '⚠️ تعذّر تحميل كل فروع الخطة — اللي ظاهر ممكن يكون ناقص';
+      else if(brMeta.capped)   capWarn = `⚠️ فروع الخطة أكبر من سقف التحميل (${brMeta.rows||0} فرع) — اللي ظاهر ناقص`;
       // map لنفس شكل planItems
       items = Array.isArray(branches) ? branches.map(b=>({
         id: b.id, plan_id: b.plan_id,
@@ -5930,6 +6229,9 @@ async function hierLoadPlan(){
         notes: b.notes || ''
       })) : [];
     }
+    // التحذير بيتحط قبل شريط الأرقام (#hier-kpi-strip) مش بعده — عشان الأرقام الناقصة
+    // متتقراش كأنها نهائية، وعلى الموبايل التحذير مايفضلش تحت الشاشة
+    supWarnBanner('hier-cap-warn', document.getElementById('hier-kpi-strip'), capWarn);
 
     hierUpdateHeader(hierPlanData);
     hierUpdateKPI(items);
@@ -5939,6 +6241,7 @@ async function hierLoadPlan(){
 
   } catch(e){
     showToast('تعذّر تحميل الخطة');
+    supWarnBanner('hier-cap-warn', null, '');   // تحذير قديم مايفضلش معلق
     hierUpdateHeader(null);
     currentPlan = null;
     planItems   = [];
@@ -5947,50 +6250,100 @@ async function hierLoadPlan(){
 }
 
 // رفع الخطة للاعتماد
+let _hierSubmitting = false;   // 1.1: قفل ضد الرفع المكرر (ضغطة مزدوجة أو نداء من الكونسول)
+// 1.1 تكملة: بانر ثابت تحت هيدر الخطة لما الرفع ينجح وإشعار المديرين يفشل — عشان
+// المشرف مايفتكرش إن الرفع فشل ويرفع تاني. بيتشال أول محاولة رفع جديدة أو رفع ناجح.
+function hierPlanNotifyWarn(show){
+  const old = document.getElementById('hier-notify-warn');
+  if(!show){ if(old) old.remove(); return; }
+  let el = old;
+  if(!el){
+    const hdr = document.getElementById('hier-plan-header');
+    if(!hdr || !hdr.parentNode) return;
+    el = document.createElement('div');
+    el.id = 'hier-notify-warn';
+    el.style.cssText = 'margin:8px 12px 0;background:#FFF3E0;border:1px solid #FFB74D;color:#8A4B00;border-radius:10px;padding:8px 10px;font-size:11.5px;font-weight:700;text-align:center;font-family:Cairo,sans-serif;line-height:1.7';
+    hdr.parentNode.insertBefore(el, hdr.nextSibling);
+  }
+  el.textContent = '⚠️ الخطة اترفعت، لكن تعذّر إبلاغ المديرين — الخطة محفوظة، مش محتاج ترفعها تاني';
+}
+
 async function hierSubmitPlan(){
   if(!hierPlanData){ showToast('أنشئ خطة أولاً'); return; }
-  if(hierPlanData.status==='approved'){ showToast('الخطة معتمدة بالفعل'); return; }
+  if(_hierSubmitting) return;  // فيه رفع شغّال بالفعل — مفيش طلب تاني
 
+  // 1.1: الرفع مسموح للمسودة بس (أو خطة من غير حالة)
+  const _st = hierPlanData.status || 'draft';
+  if(_st !== 'draft'){
+    showToast(_st === 'approved' ? 'الخطة معتمدة بالفعل' : 'الخطة مرفوعة بالفعل — مش محتاجة رفع تاني');
+    return;
+  }
+
+  hierPlanNotifyWarn(false);   // 1.1 تكملة: أي محاولة رفع جديدة بتمسح تحذير قديم
   const btn = document.getElementById('hier-submit-btn');
-  btn.disabled = true;
-  btn.textContent = '⏳ جاري الرفع...';
+  const _btnOrig = btn ? btn.textContent.trim() : '📤 رفع للاعتماد';
+  let _notifyOk = true;   // 1.1 تكملة: هل إشعار المديرين اتبعت فعلاً بعد نجاح الرفع؟
+  _hierSubmitting = true;
+  if(btn){ btn.disabled = true; btn.textContent = '⏳ جاري الرفع...'; }
 
   try{
-    await fetch(`${SUPABASE_URL}/rest/v1/plans?id=eq.${hierPlanData.id}`,{
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/plans?id=eq.${hierPlanData.id}`,{
       method:'PATCH',
       headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,
                'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
       body: JSON.stringify({status:'submitted', submitted_at: new Date().toISOString()})
     });
 
+    // 1.1: لو الـ PATCH فشل — مفيش إشعار للمديرين، والزرار يرجع مفتوح بنصه الأصلي
+    if(!res || !res.ok){
+      console.warn('plan PATCH failed:', res && res.status);
+      showToast('تعذّر رفع الخطة');
+      if(btn){ btn.disabled = false; btn.textContent = _btnOrig; }
+      return;
+    }
+
     // إرسال إشعار للمديرَين عبر جدول messages
-    const msg = `📋 خطة أسبوعية جديدة بانتظار اعتمادك
+    // الرفع نجح خلاص، ففشل الإشعار مايرجعش الزرار مفتوح تاني (منع رفع مكرر)
+    try{
+      const msg = `📋 خطة أسبوعية جديدة بانتظار اعتمادك
 المشرف: ${cu.name}
 الأسبوع: ${hierGetWeekStart(hierWeekOffset)}
 عدد البنود: ${planItems.length}`;
-    await fetch(`${SUPABASE_URL}/rest/v1/messages`,{
-      method:'POST',
-      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,
-               'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
-      body: JSON.stringify({
-        from_name: cu.name,
-        to_rep: 'managers',
-        to_all: false,
-        message: msg,
-        msg_type: 'plan_approval',
-        plan_id: hierPlanData.id,
-        created_at: new Date().toISOString()
-      })
-    });
+      const mRes = await fetch(`${SUPABASE_URL}/rest/v1/messages`,{
+        method:'POST',
+        headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,
+                 'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
+        body: JSON.stringify({
+          from_name: cu.name,
+          to_rep: 'managers',
+          to_all: false,
+          message: msg,
+          msg_type: 'plan_approval',
+          plan_id: hierPlanData.id,
+          created_at: new Date().toISOString()
+        })
+      });
+      if(!mRes || !mRes.ok){ _notifyOk = false; console.warn('plan_approval message failed:', mRes && mRes.status); }
+    }catch(e){ _notifyOk = false; console.warn('plan_approval message failed:', e); }
 
     hierPlanData.status = 'pending';
     hierUpdateHeader(hierPlanData);
-    showToast('✅ تم رفع الخطة للاعتماد');
+    if(btn){ btn.disabled = true; btn.textContent = '📤 مرفوعة للاعتماد'; }
+    if(!_notifyOk){
+      // 1.1 تكملة: الخطة اترفعت فعلاً بس الإشعار للمديرين فشل — المشرف لازم يعرف
+      // إن الرفع نجح والخطة محفوظة، ومش محتاج يرفعها تاني. الزرار يفضل مقفول.
+      showToast('⚠️ الخطة اترفعت، لكن تعذّر إبلاغ المديرين');
+      hierPlanNotifyWarn(true);
+    } else {
+      hierPlanNotifyWarn(false);
+      showToast('✅ تم رفع الخطة للاعتماد');
+    }
   } catch(e){
     showToast('تعذّر رفع الخطة');
-    btn.disabled = false;
+    if(btn){ btn.disabled = false; btn.textContent = _btnOrig; }
+  } finally {
+    _hierSubmitting = false;
   }
-  btn.textContent = '📤 رفع للاعتماد';
 }
 
 let currentPlan = null;
@@ -6361,30 +6714,6 @@ async function createNewPlan(){
     // لو فشل الـ POST — جرب تجيب الخطة الموجودة
     await hierLoadPlan();
   }
-}
-
-async function approvePlan(){
-  if(!currentPlan) return;
-  if(planItems.length===0){ showToast('⚠️ أضف زيارات للخطة أولاً'); return; }
-
-  await sbPatch('plans', `id=eq.${currentPlan.id}`, {
-    status:'submitted',
-    submitted_at: new Date().toISOString()
-  });
-
-  // إنشاء سجل التنفيذ
-  await sbPost('supervisor_execution',{
-    supervisor_name: cu.name,
-    plan_id: currentPlan.id,
-    week_start: currentPlan.week_start,
-    total_planned: planItems.length,
-    total_done: 0,
-    execution_pts: 0
-  });
-
-  currentPlan.status = 'approved';
-  renderPlan();
-  showToast('✅ تم اعتماد خطة الأسبوع');
 }
 
 let _allBranchesCache = []; // cache للفروع
@@ -6952,8 +7281,14 @@ async function loadDailyExecution(){
   }
 
   // جيب بيانات محدثة من Supabase
+  let dailyWarn = '';
   try{
-    const freshRes = await sbGet('plan_branches',{plan_id:currentPlan.id},{order:'branch_name.asc'});
+    // 2.5 — كان sbGet بحد افتراضي 1000 صامت: خطة أكبر كانت بتتعرض ناقصة من غير إشارة.
+    // بقى sbFetchAll (كل الصفحات) + تحذير ظاهر لو التحميل فشل أو وقف عند السقف.
+    const exMeta = {};
+    const freshRes = await sbFetchAll(`${SUPABASE_URL}/rest/v1/plan_branches?plan_id=eq.${encodeURIComponent(currentPlan.id)}&order=branch_name.asc,id.asc`, null, exMeta);
+    if(exMeta.failed)      dailyWarn = '⚠️ تعذّر تحميل كل فروع الخطة — اللي ظاهر ممكن يكون ناقص';
+    else if(exMeta.capped) dailyWarn = `⚠️ فروع الخطة أكبر من سقف التحميل (${exMeta.rows||0} فرع) — اللي ظاهر ناقص`;
     const freshItems = freshRes.map(b=>({
       id:b.id, plan_id:b.plan_id, branch_name:b.branch_name,
       day_date:b.visit_date, task_type:'visit',
@@ -6978,7 +7313,7 @@ async function loadDailyExecution(){
   const weekDates = getWeekDates();
   const today = localISO();
 
-  container.innerHTML = weekDates.map(d=>{
+  container.innerHTML = (dailyWarn?`<div style="background:#FFF3E0;border:1px solid #FFB74D;color:#8A4B00;border-radius:10px;padding:8px 10px;font-size:11.5px;font-weight:700;text-align:center;margin-bottom:10px">${dailyWarn}</div>`:'') + weekDates.map(d=>{
     const dayItems = planItems.filter(i=>i.day_date===d.date);
     const isToday  = d.date===today;
     const deviation= cachedDeviations.find(dv=>dv.day_date===d.date);
@@ -7150,7 +7485,8 @@ function supLocationHelpMsg(){
   const isIOS = /iPhone|iPad|iPod/i.test(ua);
   const isAndroid = /Android/i.test(ua);
   const head = '📍 المتصفح مش مدّي التطبيق إذن الموقع (حتى لو الـ GPS شغّال في الموبايل — الإذن بتاع الموقع/التطبيق منفصل).\n\n';
-  if(isIOS) return head+'آيفون: الإعدادات ← الخصوصية ← خدمات الموقع ← Safari (أو التطبيق) ← أثناء الاستخدام.\nوبعدها ارجع للتطبيق وجرّب تاني.';
+  // (3/12/2026) الآيفون بيفتكر "عدم السماح" لكل موقع لوحده، فلازم خطوة aA كمان (مش إعدادات خدمات الموقع بس)
+  if(isIOS) return head+'آيفون — خطوتين:\n1) الإعدادات ← الخصوصية والأمان ← خدمات الموقع (لازم تكون شغالة) ← مواقع Safari ← "أثناء استخدام التطبيق".\n2) افتح التطبيق من Safari ← اضغط على "aA" جنب العنوان فوق ← إعدادات موقع الويب ← الموقع ← "سماح".\n\nبعدها اقفل الصفحة خالص وافتحها تاني وجرّب.\nلو فاتح من أيقونة على الشاشة الرئيسية ومش لاقي "aA": افتح نفس اللينك من Safari واعمل خطوة 2 هناك.';
   if(isAndroid) return head+'أندرويد:\n1) لو التطبيق متثبّت على الشاشة: اضغط مطوّلاً على أيقونته ← معلومات التطبيق ← الأذونات ← الموقع ← "السماح أثناء استخدام التطبيق".\n2) لو بتفتحه من Chrome: اضغط على أيقونة القفل/الإعدادات جنب العنوان ← الأذونات ← الموقع ← سماح.\nوبعدها اقفل التطبيق وافتحه تاني وجرّب.';
   return head+'فعّل إذن الموقع للموقع ده من إعدادات المتصفح وجرّب تاني.';
 }
@@ -7457,19 +7793,18 @@ async function vrLoadCoordReport(bn){
   const box = document.getElementById('vr-coord-box');
   if(!box) return;
   try{
-    const H = {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}};
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/products?select=name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at&branch=eq.${encodeURIComponent(bn)}&order=created_at.desc&limit=600`,H);
-    const prod = res.ok ? await res.json() : [];
-    if(!prod.length){ box.innerHTML = '⚠️ مفيش تقرير منسق سابق للفرع ده — قيّم البند 1 بناءً على ده.'; return; }
-    const cd = t=>t?new Date(new Date(t).getTime()+2*3600000).toISOString().slice(0,10):'';
-    const top = prod[0], date = cd(top.created_at);
-    const rows = prod.filter(r=>top.visit_id ? r.visit_id===top.visit_id : (cd(r.created_at)===date && (r.name||'')===(top.name||'')));
-    const m = {};
-    rows.forEach(r=>{ const k=(r.snf||'').trim(); if(!k) return; if(!m[k]) m[k]={snf:k,shelf:0,stock:0}; pdAdd(m[k],r); });
-    const items = Object.values(m).sort((a,b)=>a.snf.localeCompare(b.snf,'ar'));
+    // دفعة 5: نفس دالة تاب تقرير المنسق (سقف 600 + تكميل + توقيت القاهرة) — مفيش كود منسوخ
+    const rep = await supLoadBranchLatestReport(bn);
+    if(rep.failed){
+      box.innerHTML = '⚠️ تعذّر تحميل آخر تقرير للفرع — جرّب تاني';
+      return;
+    }
+    if(rep.empty){ box.innerHTML = '⚠️ مفيش تقرير منسق سابق للفرع ده — قيّم البند 1 بناءً على ده.'; return; }
+    const items = rep.items, date = rep.date;
     const low = items.filter(x=>x.shelf<3).length;
-    box.innerHTML = `<div style="font-weight:700;margin-bottom:4px">📋 آخر تقرير للمنسق</div>
-      <div>👤 <b>${vrEsc(top.name||'—')}</b> · 📅 <b>${vrEsc(date)}</b> · ${items.length} صنف${low?` · <span style="color:#C0392B;font-weight:700">${low} صنف رف أقل من 3</span>`:''}</div>
+    box.innerHTML = `${rep.warn?`<div style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:8px;padding:6px 8px;font-size:11px;font-weight:700;color:#92400E;margin-bottom:6px">${vrEsc(rep.warn)}</div>`:''}
+      <div style="font-weight:700;margin-bottom:4px">📋 آخر تقرير للمنسق</div>
+      <div>👤 <b>${vrEsc(rep.repBy||'—')}</b> · 📅 <b>${vrEsc(date)}</b> · ${items.length} صنف${low?` · <span style="color:#C0392B;font-weight:700">${low} صنف رف أقل من 3</span>`:''}</div>
       <details style="margin-top:6px"><summary style="cursor:pointer;color:#731E2E;font-weight:700">عرض الأصناف (رف / مخزن / تاريخ الإنتاج)</summary>
         <div style="max-height:180px;overflow-y:auto;margin-top:6px">
         <table style="width:100%;border-collapse:collapse;font-size:11.5px">
@@ -8195,6 +8530,25 @@ let _supOrders = [];
 let _supOrderFilter = 'pending';
 let _approvingOrderId = null;
 
+// 1.2 — أسماء حالات طلبيات التوريد (نفس أسماء المراحل في لوحة التحكم SSO_STEPS)
+// "مرفوضة" تظهر بس للحالة rejected فعلاً، وأي حالة غير معروفة تظهر باسمها كما هو.
+const SUP_ORDER_STATUS = {
+  pending_supervisor: { txt:'⏳ بانتظار الاعتماد',    clr:'#E65100', stage:'pending'   },
+  pending:            { txt:'⏳ بانتظار الاعتماد',    clr:'#E65100', stage:'pending'   },
+  received:           { txt:'📥 استلمها مشرف التنسيق', clr:'#1D4ED8', stage:'middle'    },
+  assigned:           { txt:'📋 حُوِّلت للمنسق',        clr:'#065F46', stage:'middle'    },
+  rep_received:       { txt:'🚚 استلمها المنسق',       clr:'#5B21B6', stage:'middle'    },
+  done:               { txt:'📦 اتسلّمت للفرع',        clr:'#0E7490', stage:'delivered' },
+  approved:           { txt:'✅ معتمدة',               clr:'#1A7A4A', stage:'approved'  },
+  rejected:           { txt:'❌ مرفوضة',               clr:'#B71C1C', stage:'rejected'  },
+  confirmed:          { txt:'✔️ مؤكدة',                clr:'#0F766E', stage:'confirmed' },
+};
+function supOrderStatusInfo(status){
+  const key = status == null ? '' : String(status);
+  return SUP_ORDER_STATUS[key] || { txt:(key || '—'), clr:'#6B7280', stage:'unknown' };
+}
+function supOrderStage(o){ return supOrderStatusInfo(o && o.status).stage; }
+
 // ══════════════════════════════════════════════════════════════
 // طلبيات مشرفي البيع
 // ══════════════════════════════════════════════════════════════
@@ -8435,16 +8789,16 @@ function setSupOrderFilter(filter){
 }
 
 function renderSupOrders(){
-  // إحصائيات
-  const pendingC  = _supOrders.filter(o=>o.status==='pending_supervisor'||o.status==='pending').length;
-  const approvedC = _supOrders.filter(o=>o.status==='approved'||o.status==='done').length;
+  // إحصائيات — 1.2: عدّاد "معتمدة" بقى لـ approved بس (done ليه اسمه "اتسلّمت للفرع" في "الكل")
+  const pendingC  = _supOrders.filter(o=>supOrderStage(o)==='pending').length;
+  const approvedC = _supOrders.filter(o=>supOrderStage(o)==='approved').length;
   const upd=(id,v)=>{ const e=document.getElementById(id);if(e)e.textContent=v; };
   upd('sof-count-pending',  pendingC);
   upd('sof-count-approved', approvedC);
 
   let filtered = _supOrders;
-  if(_supOrderFilter==='pending')  filtered = _supOrders.filter(o=>o.status==='pending_supervisor'||o.status==='pending');
-  if(_supOrderFilter==='approved') filtered = _supOrders.filter(o=>o.status==='approved'||o.status==='done');
+  if(_supOrderFilter==='pending')  filtered = _supOrders.filter(o=>supOrderStage(o)==='pending');
+  if(_supOrderFilter==='approved') filtered = _supOrders.filter(o=>supOrderStage(o)==='approved');
 
   const container = document.getElementById('sup-orders-list');
   if(!container) return;
@@ -8455,11 +8809,11 @@ function renderSupOrders(){
   }
 
   container.innerHTML = filtered.map(o=>{
-    const isPending = o.status==='pending_supervisor'||o.status==='pending';
-    const isApproved= o.status==='approved'||o.status==='done';
+    const info      = supOrderStatusInfo(o.status);   // 1.2: اسم ولون الحالة الحقيقية
+    const isPending = info.stage === 'pending';
     const isSup     = o.deal_source==='supervisor';
-    const statusClr = isPending?'#E65100':isApproved?'#1A7A4A':'#B71C1C';
-    const statusTxt = isPending?'⏳ بانتظار الاعتماد':isApproved?'✅ معتمدة':'❌ مرفوضة';
+    const statusClr = info.clr;
+    const statusTxt = info.txt;
 
     // حقول supply_requests
     const repName  = o.name||o.to_name||'—';
@@ -8909,7 +9263,7 @@ async function initFieldSupport(){
 
   let reps = [];
   for(const grp of cu.groups){
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/users?select=name,route,grp&role=eq.rep&grp=eq.${encodeURIComponent(grp)}&limit=200`,{
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/users?select=name,route,grp&role=eq.rep&grp=eq.${encodeURIComponent(grp)}&status=eq.active&limit=200`,{
       headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}
     });
     const data = await res.json();
@@ -9335,7 +9689,44 @@ async function loadFsHistory(){
 // RETURNS — المرتجعات في تطبيق المشرف
 // ══════════════════════════════════════════════════════════════
 
+// ── 1.3: تعليم "اتشاف" للمعروض على الشاشة بس ─────────────────────
+// قبل كده كان بيتبعت PATCH بـ status=eq.new على كل المجموعات، فكان بيعلّم حتى الصفوف
+// المخفية تحت الفلاتر واللي المشرف ماشفهاش (كان فيه 264 مرتجع new). دلوقتي بالـ id
+// وللمعروض بس، وبعد ما الجدول يترسم، ودفعات 100 id في الطلب عشان طول الـ URL.
+const SUP_SEEN_CHUNK = 100;
+let _retLoadGen = 0;        // رقم لكل تحميل — عشان تحميل قديم مايعلمش على صفوف قديمة
+let _missLoadGen = 0;
+let _missPendingSeen = {};  // كارت الفرع ← ids البنود اللي جواه (بتتعلم لما الكارت يتفتح)
+async function supMarkSeenByIds(table, ids){
+  const out = {table, ids:0, requests:0, ok:0, failed:0};
+  try{
+    const clean = (ids||[]).map(x=>String(x==null?'':x).trim())
+                            .filter(x=>/^[A-Za-z0-9_-]+$/.test(x));
+    out.ids = clean.length;
+    if(!clean.length) return out;   // مفيش صفوف معروضة — مفيش طلب خالص
+    // حماية إضافية (بتضيّق مش بتوسّع): مجموعات المشرف كشرط تاني جانب الـ id
+    const grps = ((typeof cu !== 'undefined' && cu && cu.groups) ? cu.groups : [])
+                   .map(g=>`"${String(g).replace(/"/g,'')}"`).join(',');
+    const grpQ = grps ? `&grp=in.(${grps})` : '';
+    for(let i=0;i<clean.length;i+=SUP_SEEN_CHUNK){
+      const chunk = clean.slice(i, i+SUP_SEEN_CHUNK);
+      out.requests++;
+      try{
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/${table}?id=in.(${chunk.join(',')})&status=eq.new${grpQ}`,{
+          method:'PATCH',
+          headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,
+                   'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
+          body:JSON.stringify({status:'seen'})
+        });
+        if(res && res.ok) out.ok++; else out.failed++;
+      }catch(e){ out.failed++; console.warn('mark seen failed:', table, e && e.message); }
+    }
+  }catch(e){ console.warn('mark seen failed:', table, e && e.message); }
+  return out;
+}
+
 async function supLoadReturns(){
+  const _gen = ++_retLoadGen;
   const list     = document.getElementById('sup-ret-list');
   const stats    = document.getElementById('sup-ret-stats');
   const filter   = document.getElementById('ret-sup-filter')?.value||'all';
@@ -9349,19 +9740,30 @@ async function supLoadReturns(){
   try{
     const grpsList = cu.groups||[];
     let url;
+    // 1.5: السيرفر بيرجّع 1000 صف بالكتير في الطلب الواحد، فـ limit=20000 كان بيتقطع صامت
+    // والإجماليات والتصدير بيطلعوا ناقصين. بقى بنجيب كل الصفحات بـ sbFetchAll (زي تاب النواقص)،
+    // بنفس الفلاتر و superseded_at=is.null. الترتيب ثابت (created_at ثم id) عشان الصفحات ماتتكررش.
     if(grpsList.length===0){
       // لو مفيش groups — جيب كل المرتجعات
-      url=`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&order=created_at.desc&limit=20000`;
+      url=`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&order=created_at.desc,id.desc`;
     } else {
       const grps = grpsList.map(g=>`"${g}"`).join(',');
-      url=`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&grp=in.(${grps})&order=created_at.desc&limit=20000`;
+      url=`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&grp=in.(${grps})&order=created_at.desc,id.desc`;
     }
     if(dateFrom) url+=`&created_at=gte.${dateFrom}T00:00:00%2B02:00`;
     if(dateTo)   url+=`&created_at=lte.${dateTo}T23:59:59%2B02:00`;
 
-    const res=await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-    let data=await res.json();
+    const _meta={failed:false,capped:false};
+    let data=await sbFetchAll(url,null,_meta);
     if(!Array.isArray(data)) data=[];
+    if(_gen !== _retLoadGen) return;   // نتيجة تحميل قديم — فيه تحميل أحدث شغّال، مانعلمش عليها
+
+    // 1.5: تحذير ظاهر لو التحميل فشل أو اتقطع — عشان الأرقام ماتطلعش ناقصة في صمت
+    const _retWarn = _meta.failed
+      ? '<div style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:12px;font-weight:700;color:#92400E">⚠️ تحميل المرتجعات اتقطع — الأرقام المعروضة ناقصة. اضغط 🔄 عشان تحمّل من جديد.</div>'
+      : (_meta.capped
+        ? '<div style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:10px;padding:10px 12px;margin-bottom:8px;font-size:12px;font-weight:700;color:#92400E">⚠️ وصلنا لسقف 50,000 مرتجع — ضيّق الفترة الزمنية عشان تشوف الباقي.</div>'
+        : '');
 
     // فلتر السبب
     if(filter!=='all') data=data.filter(r=>r.reason===filter);
@@ -9404,18 +9806,10 @@ async function supLoadReturns(){
         <div style="font-size:10px;color:#F57F17">🔁 محوّلة من مشرف البيع</div>
       </div>`;
 
-    // علّم كـ seen
-    if(newCount){
-    const grpsSeen=(cu.groups||[]).map(g=>`"${g}"`).join(',');
-      fetch(`${SUPABASE_URL}/rest/v1/returns?grp=in.(${grpsSeen})&status=eq.new`,{
-        method:'PATCH',
-        headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
-        body:JSON.stringify({status:'seen'})
-      }).catch(()=>{});
-    }
-
     if(!data.length){
-      list.innerHTML='<div class="empty">لا توجد مرتجعات</div>';
+      list.innerHTML = _meta.failed
+        ? (_retWarn||'')+'<div class="empty">تعذر تحميل المرتجعات</div>'
+        : '<div class="empty">لا توجد مرتجعات</div>';
       document.getElementById('ret-select-bar').style.display='none';
       return;
     }
@@ -9429,7 +9823,7 @@ async function supLoadReturns(){
     document.getElementById('ret-export-bar').style.display='flex';
     document.getElementById('ret-export-sup-name').textContent = cu.name || '—';
 
-    list.innerHTML = data.map(r=>{
+    list.innerHTML = _retWarn + data.map(r=>{
       const dt = r.created_at ? new Date(r.created_at).toLocaleString('en-GB',{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short'}) : '';
       // ✅ لو مشرف البيع صعّد المرتجع ده (المندوب راح الفرع ومالقاش المرتجع مثلاً)، السجل
       // بيتفتح تاني عند مشرف التنسيق حتى لو كان status='transferred' قبل كده — عشان
@@ -9479,6 +9873,12 @@ async function supLoadReturns(){
         </div>
       </div>`;
     }).join('');
+
+    // 1.3: التعليم بعد ما الجدول يترسم، وللمرتجعات المعروضة فعلاً بس (بالـ id)،
+    // وبس لو التاب فعلاً ظاهر على الشاشة — لو مش ظاهر مفيش كتابة خالص
+    if(document.getElementById('screen-returns')?.classList.contains('active')){
+      await supMarkSeenByIds('returns', data.filter(r=>r.status==='new').map(r=>r.id));
+    }
   }catch(e){
     list.innerHTML=`<div class="empty">تعذر التحميل: ${e.message}</div>`;
   }
@@ -9554,6 +9954,7 @@ function _supShowToast(msg){
 
 // ── تحميل النواقص ──────────────────────────────────────────────
 async function supLoadMissing(){
+  const _gen = ++_missLoadGen;
   const list   = document.getElementById('sup-miss-list');
   const stats  = document.getElementById('sup-miss-stats');
   const filter = document.getElementById('miss-sup-filter')?.value||'all';
@@ -9582,6 +9983,7 @@ async function supLoadMissing(){
     // كان limit=2000 بيتقطع صامت عند 1000 (سقف Supabase) لما محدش يحدد فترة تاريخ — جدول missing
     // فيه 8,717 صف. دلوقتي بنجيب كل الصفحات.
     let data = await sbFetchAll(url);
+    if(_gen !== _missLoadGen) return;   // نتيجة تحميل قديم — فيه تحميل أحدث شغّال
 
     // فلتر خط السير / الفرع
     if(routeF)  data=data.filter(m=>normRoute(m.route)===normRoute(routeF));
@@ -9611,16 +10013,6 @@ async function supLoadMissing(){
         <div style="font-size:10px;color:#1A7A4A">محوّل</div>
       </div>`;
 
-    // علّم كـ seen
-    if(newCount){
-      fetch(`${SUPABASE_URL}/rest/v1/missing?grp=in.(${grps})&status=eq.new`,{
-        method:'PATCH',
-        headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,
-          'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
-        body:JSON.stringify({status:'seen'})
-      }).catch(()=>{});
-    }
-
     if(!data.length){
       list.innerHTML='<div class="empty">لا توجد نواقص</div>';
       document.getElementById('miss-select-bar').style.display='none';
@@ -9636,6 +10028,7 @@ async function supLoadMissing(){
     document.getElementById('miss-export-bar').style.display='flex';
     document.getElementById('miss-export-sup-name').textContent = cu.name || '—';
 
+    _missPendingSeen = {};   // 1.3: بيتعاد بناؤه مع كل رسم
     list.innerHTML = (() => {
       // جمّع النواقص بالفرع
       const byBranch = {};
@@ -9645,12 +10038,17 @@ async function supLoadMissing(){
         byBranch[b].items.push(m);
       });
 
-      return Object.entries(byBranch).map(([branch, info])=>{
+      return Object.entries(byBranch).map(([branch, info], _ci)=>{
         const total      = info.items.length;
         const transferred= info.items.every(m=>m.status==='transferred');
         const partTrans  = !transferred && info.items.some(m=>m.status==='transferred');
         const borderClr  = transferred?'#1A7A4A': partTrans?'#1D4ED8':'#F77F00';
-        const cardId     = `miss-branch-${branch.replace(/[^a-zA-Z0-9]/g,'_')}`;
+        // 1.3: id فريد لكل كارت. أسماء الفروع عربي، وreplace(/[^a-zA-Z0-9]/g,'_') كان بيحوّل
+        // كل الاسم لـ"_" فكل الكروت كانت بتاخد نفس الـid — فتح كارت كان بيفتح الأول،
+        // والتعليم ماكانش هيعرف كارت مين. الرقم في الآخر بيخلي الـid فريد.
+        const cardId     = `miss-branch-${branch.replace(/[^a-zA-Z0-9]/g,'_')}-${_ci}`;
+        // 1.3: بنود الكارت المرشحة للتعليم — بتتعلم لما الكارت يتفتح، مش دلوقتي
+        _missPendingSeen[cardId] = info.items.filter(m=>m.status==='new').map(m=>m.id);
 
         // أصناف داخل الكارت
         const itemsHtml = info.items.map(m=>{
@@ -9712,6 +10110,9 @@ async function supLoadMissing(){
         </div>`;
       }).join('');
     })();
+
+    // 1.3: كروت الفروع مقفولة افتراضياً والبنود جواها مش معروضة، فمفيش أي تعليم دلوقتي.
+    // ids البنود المرشحة لكل كارت اتخزنت جوه حلقة الرسم فوق، وبتتعلم لما الكارت يتفتح.
   }catch(e){
     list.innerHTML=`<div class="empty">تعذر التحميل: ${e.message}</div>`;
   }
@@ -9724,6 +10125,16 @@ function missToggleBranch(cardId){
   const open = el.style.display === 'none';
   el.style.display  = open ? '' : 'none';
   if(ico) ico.style.transform = open ? 'rotate(180deg)' : '';
+  if(open) supMarkBranchSeen(cardId);   // 1.3: البنود بقت معروضة — ساعتها بس بتتعلم
+}
+
+// 1.3: تعليم بنود كارت فرع اتفتح — مرة واحدة لكل تحميل، وبس والتاب ظاهر
+async function supMarkBranchSeen(cardId){
+  const ids = _missPendingSeen[cardId];
+  if(!ids || !ids.length) return;
+  if(!document.getElementById('screen-missing')?.classList.contains('active')) return;
+  delete _missPendingSeen[cardId];   // مفيش تعليم تاني لو اتقفل واتفتح من جديد
+  await supMarkSeenByIds('missing', ids);
 }
 
 async function missBranchTransferAll(branch){
@@ -10221,72 +10632,119 @@ function startReturnsBadgePolling(){
 // EXCEPTIONS + EXPIRY — كانت جوا DOMContentLoaded، اتحولت لـ global
 // ══════════════════════════════════════════════════════════════
 
+// ══════════════════════════════════════════════════════════════
+// 2.6 — الاستثناءات كانت آخر 100 طلب بس في صمت (limit=100 من غير أي إشارة).
+// بقت: كل الطلبات المفلترة من السيرفر بـ sbFetchAll + فلتر تاريخ بسيط (بتوقيت القاهرة)
+// + «عرض المزيد» 50 كل ضغطة مع عدّاد «معروض X من Y»، وتحذير ظاهر لو التحميل ناقص.
+// ══════════════════════════════════════════════════════════════
+let _excRows  = [];     // كل الصفوف المفلترة من السيرفر
+let _excShown = 50;     // كام صف ظاهر دلوقتي
+let _excSig   = null;   // بصمة الفلاتر — أي تغيير بيرجّع العرض لأول 50
+const EXC_PAGE = 50;
+
+function excClearDates(){
+  const f=document.getElementById('exc-from'), t=document.getElementById('exc-to');
+  if(f) f.value='';
+  if(t) t.value='';
+  loadExceptions();
+}
+
+function excShowMore(){ _excShown += EXC_PAGE; renderExceptionsList(); }
+
+function excCardHtml(r){
+
+    const statusColor = r.status==='approved'?'#1A7A4A': r.status==='rejected'?'#C0392B': r.status==='deleted'?'#6B7280':'#F0A500';
+    const statusLabel = r.status==='approved'?'✅ موافق': r.status==='rejected'?'❌ مرفوض': r.status==='deleted'?'🗑️ ممسوح':'⏳ معلّق';
+    const mapUrl = r.lat&&r.lng ? `https://maps.google.com/?q=${r.lat},${r.lng}` : null;
+    const createdAt = r.created_at ? new Date(r.created_at).toLocaleString('en-GB',{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short'}) : '';
+
+    return `<div style="background:#f9f9fb;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:8px">
+      <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
+        <div>
+          <div style="font-weight:700;font-size:13px">${r.rep_name}</div>
+          <div style="font-size:11px;color:var(--text2)">${r.rep_route||''} · ${createdAt}</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <span style="background:${statusColor}22;color:${statusColor};border-radius:20px;padding:3px 10px;font-size:11px;font-weight:700">${statusLabel}</span>
+          <button onclick="deleteException(${r.id})" title="حذف"
+            style="background:#FFF0F0;color:#C0392B;border:none;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer">
+            <i class="ti ti-trash"></i>
+          </button>
+        </div>
+      </div>
+      <div style="font-size:12px;margin-bottom:6px"><b>السبب:</b> ${r.reason||'—'}</div>
+      <div style="font-size:11px;color:var(--text2);margin-bottom:8px">
+        وقت الانصراف المطلوب: <b>${r.checkout_time||'—'}</b>
+        ${mapUrl ? `· <a href="${mapUrl}" target="_blank" style="color:var(--navy)">📍 الموقع</a>` : ''}
+      </div>
+      ${r.supervisor_note && r.status!=='pending' ? `<div style="font-size:11px;color:var(--text2);margin-bottom:8px">ملاحظة المشرف: ${r.supervisor_note}</div>` : ''}
+      ${r.status==='pending' ? `
+      <div style="margin-bottom:8px">
+        <textarea id="exc-note-${r.id}" placeholder="ملاحظة (اختياري)..."
+          style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:8px;font-size:11px;font-family:Cairo,sans-serif;resize:none;min-height:40px"></textarea>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button onclick="resolveException(${r.id},'approved')" style="flex:1;padding:9px;background:linear-gradient(135deg,#0F5E38,#1A7A4A);color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:700;font-family:Cairo,sans-serif;cursor:pointer">
+          ✅ موافقة
+        </button>
+        <button onclick="resolveException(${r.id},'rejected')" style="flex:1;padding:9px;background:linear-gradient(135deg,#8B1A1A,#C0392B);color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:700;font-family:Cairo,sans-serif;cursor:pointer">
+          ❌ رفض
+        </button>
+      </div>` : ''}
+    </div>`;
+
+}
+
+function renderExceptionsList(){
+  const list = document.getElementById('exc-list');
+  if(!list) return;
+  const rows = _excRows;
+  if(!rows.length){ list.innerHTML = '<div class="empty">لا توجد طلبات</div>'; return; }
+  const shown = rows.slice(0, _excShown);
+  const bar = `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 2px;margin-bottom:6px">
+      <div style="font-size:11px;font-weight:700;color:var(--text2)">معروض ${shown.length} من ${rows.length}</div>
+      ${shown.length < rows.length
+        ? `<button onclick="excShowMore()" style="background:var(--navy);color:#fff;border:none;border-radius:8px;padding:7px 14px;font-size:12px;cursor:pointer;font-family:Cairo,sans-serif;font-weight:700">عرض المزيد</button>`
+        : ''}
+    </div>`;
+  list.innerHTML = bar + shown.map(excCardHtml).join('');
+}
+
 async function loadExceptions(){
   const filter = document.getElementById('exc-filter')?.value || 'pending';
+  const from   = document.getElementById('exc-from')?.value || '';
+  const to     = document.getElementById('exc-to')?.value || '';
   const list   = document.getElementById('exc-list');
   if(!list) return;
+
+  const sig = [filter, from, to].join('|');
+  if(sig !== _excSig){ _excSig = sig; _excShown = EXC_PAGE; }
   list.innerHTML = '<div class="empty"><div class="spinner"></div><br>جاري التحميل...</div>';
 
   try{
     // استخدام in() بدل or() — أكثر استقراراً في Supabase
     const grps = (cu.groups||[]).join(',');
-    let url = `${SUPABASE_URL}/rest/v1/checkout_exceptions?rep_group=in.(${grps})&order=created_at.desc&limit=100`;
+    let url = `${SUPABASE_URL}/rest/v1/checkout_exceptions?rep_group=in.(${grps})&order=created_at.desc,id.desc`;
     if(filter !== 'all') url += `&status=eq.${filter}`;
+    // نافذة created_at (جرينتش) أوسع يوم من كل ناحية، والفلترة النهائية بتوقيت القاهرة
+    if(from) url += `&created_at=gte.${isoShiftDay(from,-1)}T00:00:00Z`;
+    if(to)   url += `&created_at=lt.${isoShiftDay(to,2)}T00:00:00Z`;
 
-    const res = await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-    const data = await res.json();
-
-    if(!Array.isArray(data) || !data.length){
-      list.innerHTML = '<div class="empty">لا توجد طلبات</div>';
-      updateExcBadge(0);
+    const meta = {};
+    let rows = await sbFetchAll(url, null, meta);
+    if(meta.failed || meta.capped){
+      _excRows = [];
+      list.innerHTML = `<div style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:10px;padding:10px 12px;font-size:12px;font-weight:700;color:#92400E;line-height:1.8">
+        ⚠️ ${meta.capped?`عدد الطلبات أكبر من سقف التحميل (${meta.rows||0}) — ضيّق الفترة`:'ماقدرناش نحمّل كل الطلبات'} — اللي ظاهر ناقص
+      </div>`;
       return;
     }
+    if(from) rows = rows.filter(r=> r.created_at && cairoDate(r.created_at) >= from);
+    if(to)   rows = rows.filter(r=> r.created_at && cairoDate(r.created_at) <= to);
 
-    const pending = data.filter(d=>d.status==='pending');
-    updateExcBadge(pending.length);
-
-    list.innerHTML = data.map(r=>{
-      const statusColor = r.status==='approved'?'#1A7A4A': r.status==='rejected'?'#C0392B':'#F0A500';
-      const statusLabel = r.status==='approved'?'✅ موافق': r.status==='rejected'?'❌ مرفوض':'⏳ معلّق';
-      const mapUrl = r.lat&&r.lng ? `https://maps.google.com/?q=${r.lat},${r.lng}` : null;
-      const createdAt = r.created_at ? new Date(r.created_at).toLocaleString('en-GB',{hour:'2-digit',minute:'2-digit',day:'2-digit',month:'short'}) : '';
-
-      return `<div style="background:#f9f9fb;border:1px solid var(--border);border-radius:10px;padding:12px;margin-bottom:8px">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:8px">
-          <div>
-            <div style="font-weight:700;font-size:13px">${r.rep_name}</div>
-            <div style="font-size:11px;color:var(--text2)">${r.rep_route||''} · ${createdAt}</div>
-          </div>
-          <div style="display:flex;align-items:center;gap:6px">
-            <span style="background:${statusColor}22;color:${statusColor};border-radius:20px;padding:3px 10px;font-size:11px;font-weight:700">${statusLabel}</span>
-            <button onclick="deleteException(${r.id})" title="حذف"
-              style="background:#FFF0F0;color:#C0392B;border:none;border-radius:6px;padding:4px 8px;font-size:12px;cursor:pointer">
-              <i class="ti ti-trash"></i>
-            </button>
-          </div>
-        </div>
-        <div style="font-size:12px;margin-bottom:6px"><b>السبب:</b> ${r.reason||'—'}</div>
-        <div style="font-size:11px;color:var(--text2);margin-bottom:8px">
-          وقت الانصراف المطلوب: <b>${r.checkout_time||'—'}</b>
-          ${mapUrl ? `· <a href="${mapUrl}" target="_blank" style="color:var(--navy)">📍 الموقع</a>` : ''}
-        </div>
-        ${r.supervisor_note && r.status!=='pending' ? `<div style="font-size:11px;color:var(--text2);margin-bottom:8px">ملاحظة المشرف: ${r.supervisor_note}</div>` : ''}
-        ${r.status==='pending' ? `
-        <div style="margin-bottom:8px">
-          <textarea id="exc-note-${r.id}" placeholder="ملاحظة (اختياري)..."
-            style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:8px;font-size:11px;font-family:Cairo,sans-serif;resize:none;min-height:40px"></textarea>
-        </div>
-        <div style="display:flex;gap:8px">
-          <button onclick="resolveException(${r.id},'approved')" style="flex:1;padding:9px;background:linear-gradient(135deg,#0F5E38,#1A7A4A);color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:700;font-family:Cairo,sans-serif;cursor:pointer">
-            ✅ موافقة
-          </button>
-          <button onclick="resolveException(${r.id},'rejected')" style="flex:1;padding:9px;background:linear-gradient(135deg,#8B1A1A,#C0392B);color:#fff;border:none;border-radius:8px;font-size:12px;font-weight:700;font-family:Cairo,sans-serif;cursor:pointer">
-            ❌ رفض
-          </button>
-        </div>` : ''}
-      </div>`;
-    }).join('');
-
+    _excRows = rows;
+    updateExcBadge(rows.filter(d=>d.status==='pending').length);
+    renderExceptionsList();
   }catch(e){
     console.error('loadExceptions error:', e);
     list.innerHTML = '<div class="empty">تعذر التحميل — ' + e.message + '</div>';
@@ -10916,6 +11374,69 @@ async function rptOnRouteChange(){
   window._rptSupervisorName = cu?.name||'';
 }
 function rptOnBranchChange(){ supRptPreview(); }
+// ══════════════════════════════════════════════════════════════
+// تقرير آخر زيارة لفرع — دالة واحدة للشاشتين
+// (شاشة مراجعة الزيارة + تاب تقرير زيارة المنسق)
+// السقف 600 والتكميل وتوقيت القاهرة في مكان واحد، عشان العيب مايتصلحش في شاشة
+// ويتنسي في التانية. أي شاشة محتاجة آخر تقرير لفرع تعدي من هنا.
+// بترجع: {ok, empty, items, date, repBy, warn}
+// ══════════════════════════════════════════════════════════════
+const SUP_RPT_PROD_SEL = 'select=name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at';
+const SUP_RPT_PROD_CAP = 600;
+
+async function supLoadBranchLatestReport(bn){
+  // failed ≠ empty: فشل التحميل مش "مفيش تقرير" — الشاشتين بيفرقوا بينهم في الرسالة
+  const out = {branch:bn||'', items:[], date:'', repBy:'', warn:'', ok:false, empty:false, failed:false};
+  if(!bn) return out;
+  const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
+  const enc = encodeURIComponent;
+  let prod = [], failed = false;
+  try{
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/products?${SUP_RPT_PROD_SEL}&branch=eq.${enc(bn)}&order=created_at.desc&limit=${SUP_RPT_PROD_CAP}`,{headers:H});
+    if(!res.ok){ failed = true; }
+    else{
+      const j = await res.json().catch(()=>null);
+      if(Array.isArray(j)) prod = j;
+      else failed = true;
+    }
+  }catch(e){ failed = true; }
+  if(failed){ out.failed = true; return out; }          // ok=false + failed=true
+  if(!prod.length){ out.ok = true; out.empty = true; return out; }
+
+  const top = prod[0];
+  out.date  = cairoDate(top.created_at);
+  out.repBy = top.name || '';
+  const pickRows = list=>{
+    const t0 = list[0] || top, d0 = cairoDate(t0.created_at);
+    return list.filter(r=> t0.visit_id ? r.visit_id===t0.visit_id : (cairoDate(r.created_at)===d0 && (r.name||'')===(t0.name||'')));
+  };
+  let rows = pickRows(prod);
+
+  // وصلنا سقف القراءة؟ نكمّل صفوف الزيارة من السيرفر، ولو التكميل فشل نعلّم بتحذير
+  if(rows.length >= SUP_RPT_PROD_CAP){
+    const vMeta = {}; let full = [];
+    if(top.visit_id){
+      full = await sbFetchAll(`${SUPABASE_URL}/rest/v1/products?${SUP_RPT_PROD_SEL}&visit_id=eq.${enc(top.visit_id)}&order=created_at.desc,snf.asc`, H, vMeta);
+    }else{
+      const d0 = cairoDate(top.created_at);
+      full = await sbFetchAll(`${SUPABASE_URL}/rest/v1/products?${SUP_RPT_PROD_SEL}&branch=eq.${enc(bn)}&name=eq.${enc(top.name||'')}&created_at=gte.${isoShiftDay(d0,-1)}T00:00:00Z&created_at=lt.${isoShiftDay(d0,2)}T00:00:00Z&order=created_at.desc,snf.asc`, H, vMeta);
+    }
+    if(vMeta.failed || vMeta.capped){
+      out.warn = `⚠️ أصناف الزيارة وصلت سقف ${SUP_RPT_PROD_CAP} والتكميل فشل — مش متأكدين إن التقرير كامل`;
+    }else if(full.length){
+      prod = full; rows = pickRows(full);
+    }else{
+      out.warn = `⚠️ أصناف الزيارة وصلت سقف ${SUP_RPT_PROD_CAP} والتكميل رجع فاضي — مش متأكدين إن التقرير كامل`;
+    }
+  }
+
+  const m = {};
+  rows.forEach(r=>{ const k=(r.snf||'').trim(); if(!k) return; if(!m[k]) m[k]={snf:k,shelf:0,stock:0}; pdAdd(m[k],r); });
+  out.items = Object.values(m).sort((a,b)=>a.snf.localeCompare(b.snf,'ar'));
+  out.ok = true;
+  return out;
+}
+
 async function supRptPreview(){
   const bn=document.getElementById('rpt-branch-sel')?.value||'';
   const status=document.getElementById('sup-rpt-status');
@@ -10926,23 +11447,21 @@ async function supRptPreview(){
   status.textContent='⏳ تحميل آخر تقرير...';
   try{
     const H={headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}};
-    const enc=encodeURIComponent;
     const coords=_rptCoordsOfBranch(bn);
-    const [res, rres]=await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/products?select=name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at&branch=eq.${enc(bn)}&order=created_at.desc&limit=600`,H),
+    // دفعة 5: قراءة آخر تقرير لفرع بقت في دالة واحدة — supLoadBranchLatestReport
+    // (نفس منطق 2.4: السقف والتكميل وتوقيت القاهرة) والشاشتين بيستخدموها
+    const [rep, rres]=await Promise.all([
+      supLoadBranchLatestReport(bn),
       coords.length? fetch(`${SUPABASE_URL}/rest/v1/coordinator_weekly_ratings?select=coordinator_name,rating,week_start&coordinator_name=in.(${coords.map(n=>'"'+n.replace(/"/g,'')+'"').join(',')})&order=week_start.desc&limit=20`,H):Promise.resolve(null)
     ]);
-    const prod=res.ok?await res.json():[];
     const rat=rres&&rres.ok?await rres.json():[];
-    const cd=t=>t?new Date(new Date(t).getTime()+2*3600000).toISOString().slice(0,10):'';
-    let items=[], date='', repBy='';
-    if(prod.length){
-      const top=prod[0]; date=cd(top.created_at); repBy=top.name||'';
-      const rows=prod.filter(r=>top.visit_id? r.visit_id===top.visit_id : (cd(r.created_at)===date && (r.name||'')===(top.name||'')));
-      const m={};
-      rows.forEach(r=>{ const k=(r.snf||'').trim(); if(!k) return; if(!m[k]) m[k]={snf:k,shelf:0,stock:0}; pdAdd(m[k],r); });
-      items=Object.values(m).sort((a,b)=>a.snf.localeCompare(b.snf,'ar'));
+    // 1616208e+: الفشل مش "مفيش تقرير" — رسالة مختلفة عشان المشرف يعرف يعيد المحاولة
+    if(rep.failed){
+      area.style.display='none'; info.style.display='none';
+      status.textContent='⚠️ تعذّر تحميل التقرير — جرّب تاني';
+      return;
     }
+    const items=rep.items, date=rep.date, repBy=rep.repBy, rptWarn=rep.warn;
     const coordTxt=(coords.length?coords:[repBy]).filter(Boolean).join(' / ')||'—';
     const ratings=coords.map(n=>{ const x=rat.find(r=>r.coordinator_name===n); return x?`${_rptEsc(n)}: <b>${x.rating}</b>`:''; }).filter(Boolean).join(' · ');
     info.style.display='block';
@@ -10952,9 +11471,10 @@ async function supRptPreview(){
     if(!items.length){
       area.style.display='none'; status.textContent='⚠️ لا يوجد تقرير لهذا الفرع'; return;
     }
-    status.textContent=`✅ آخر تقرير: ${date} — ${items.length} صنف`;
+    status.textContent = rptWarn ? rptWarn : `✅ آخر تقرير: ${date} — ${items.length} صنف`;
     document.getElementById('rpt-preview-count').textContent=`${items.length} صنف`;
     document.getElementById('rpt-preview-table').innerHTML=`
+      ${rptWarn?`<div style="background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:8px;padding:8px 10px;font-size:12px;font-weight:700;color:#92400E;margin-bottom:8px">${_rptEsc(rptWarn)}</div>`:''}
       <div style="font-size:12px;margin-bottom:8px">📅 تاريخ التقرير: <b>${_rptEsc(date)}</b>${repBy?' — بواسطة <b>'+_rptEsc(repBy)+'</b>':''}</div>
       <table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:#731E2E;color:#fff">
         <th style="padding:6px 8px;text-align:right">الصنف</th><th style="padding:6px 8px">رف</th><th style="padding:6px 8px">مخزن</th><th style="padding:6px 8px">تاريخ الإنتاج</th></tr></thead><tbody>
@@ -11168,28 +11688,68 @@ async function supExportReport(){
 
     // كان limit=5000 بيرجع 1000 صف بس فعليًا (سقف Supabase) وفلترة التاريخ بتحصل بعد الجلب —
     // يعني على جدول products (107 ألف صف) كان بيقطع صامت أي بيانات أقدم من الفترة المطلوبة.
-    const fetchTable = async (table, extra='') => {
+    const fetchTable = async (table, extra='', meta=null) => {
       let url = `${SUPABASE_URL}/rest/v1/${table}?select=*&or=${encodeURIComponent(orFilter)}${extra}`;
-      return await sbFetchAll(url);
+      return await sbFetchAll(url, null, meta);
     };
 
     // فلترة مشتركة
+    // 2.1 — أي تاريخ جاي من created_at بيتحوّل لتوقيت القاهرة قبل المقارنة،
+    // والحقل اللي أصلاً بصيغة YYYY-MM-DD (زي date) بيتاخد زي ما هو
+    const dayOf = (r, dateField) => {
+      const raw = r[dateField] || r.date || r.created_at || '';
+      if(!raw) return '';
+      const s = String(raw);
+      return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : cairoDate(s);
+    };
     const filterData = (rows, dateField) => {
       let out = [...rows];
       if(rep !== 'all') out = out.filter(r=>r.name===rep);
-      if(from) out = out.filter(r=>{
-        const d = (r[dateField]||r.date||r.created_at||'').slice(0,10);
-        return d >= from;
-      });
-      if(to) out = out.filter(r=>{
-        const d = (r[dateField]||r.date||r.created_at||'').slice(0,10);
-        return d <= to;
-      });
+      if(from) out = out.filter(r=> dayOf(r, dateField) >= from);
+      if(to)   out = out.filter(r=> dayOf(r, dateField) <= to);
       return out;
     };
 
-    // جيب الزيارات من cachedVisits + فلتر
-    let visits   = filterData(cachedVisits, 'date');
+    // 2.3 — الزيارات كانت بتتجاب من الكاش (500 لكل مجموعة) فالشيت بيطلع ناقص في صمت.
+    // بقت من السيرفر بـ sbFetchAll بنفس فلتر المجموعات، والفلترة على حقل date نفسه
+    // (نصي بصيغة YYYY-MM-DD — نفس اللي باقي التطبيق بيفلتر بيه: كارت المنسق والتنبيهات).
+    // مهم: ممنوع نفلتر على created_at، لأن زيارة اتسجلت متأخرة (created_at بعد يوم الزيارة
+    // بأيام) تاريخها لسه جوه الفترة، وفلتر created_at كان بيستبعدها في صمت.
+    // الصفوف اللي date بتاعها فاضي مالهاش تاريخ غير created_at، فبتتجاب بنافذة created_at
+    // أوسع يوم من كل ناحية (تغطي فرق القاهرة صيفي/شتوي) زي السلوك القديم بالظبط.
+    let visits = [];
+    if(cbV || cbS){
+      const vMeta = {failed:false, capped:false, rows:0};
+      const mergeMeta = m=>{ if(m.failed) vMeta.failed=true; if(m.capped) vMeta.capped=true; vMeta.rows += (m.rows||0); };
+      let vRows = [];
+      if(from || to){
+        let byDate = '&order=date.desc,created_at.desc,id.desc';
+        if(from) byDate += `&date=gte.${from}`;
+        if(to)   byDate += `&date=lte.${to}`;
+        const m1 = {}; const rowsByDate = await fetchTable('visits', byDate, m1); mergeMeta(m1);
+        vRows = rowsByDate;
+        // تكميل: الزيارات اللي من غير تاريخ
+        let noDate = '&order=created_at.desc,id.desc&date=is.null';
+        if(from) noDate += `&created_at=gte.${isoShiftDay(from,-1)}T00:00:00Z`;
+        if(to)   noDate += `&created_at=lt.${isoShiftDay(to,2)}T00:00:00Z`;
+        const m2 = {}; const rowsNoDate = await fetchTable('visits', noDate, m2); mergeMeta(m2);
+        const seen = new Set(vRows.map(r=>r.id));
+        rowsNoDate.forEach(r=>{ if(!seen.has(r.id)){ seen.add(r.id); vRows.push(r); } });
+      } else {
+        // من غير فترة محددة: كل زيارات المجموعات
+        const m1 = {}; vRows = await fetchTable('visits', '&order=created_at.desc,id.desc', m1); mergeMeta(m1);
+      }
+      // ممنوع شيت ناقص في صمت: لو التحميل اتقطع أو فشل، التصدير بيقف ورسالة واضحة
+      if(vMeta.failed || vMeta.capped){
+        const why = vMeta.capped
+          ? `عدد الزيارات أكبر من سقف التحميل (${vMeta.rows||0} زيارة) — ضيّق الفترة`
+          : 'فشل تحميل جزء من الزيارات من السيرفر';
+        status.textContent = `⚠️ ${why}. التصدير اتوقف عشان الأرقام ماتطلعش ناقصة.`;
+        showToast('⚠️ ' + why);
+        return;
+      }
+      visits = filterData(vRows, 'date');
+    }
 
     // جيب الأصناف والنواقص من Supabase
     let products = cbP ? filterData(await fetchTable('products'), 'created_at') : [];
@@ -11258,7 +11818,7 @@ async function supExportReport(){
         'الصنف':    m.snf||'',
         'السبب':    m.reason||'',
         'ملاحظة':   m.note||'',
-        'التاريخ':  (m.created_at||'').slice(0,10),
+        'التاريخ':  cairoDate(m.created_at),
       }));
       const ws = XLSX.utils.json_to_sheet(rows);
       ws['!cols'] = Object.keys(rows[0]).map(()=>({wch:18}));
@@ -13198,7 +13758,9 @@ async function meSearch(){
           ? `<td style="padding:6px 4px;text-align:center;font-weight:700;color:var(--navy);font-size:11px">${q}</td>`
           : `<td style="padding:6px 4px;text-align:center;color:#ccc;font-size:10px">—</td>`;
       }).join('');
-      grandTotal+=rowTotal;
+      // 1.7: كان هنا grandTotal+=rowTotal — فصف "الإجمالي الكلي" في آخر الجدول (والطباعة)
+      // كان بيجمع فوق الرقم اللي اتحسب في حلقة الإحصائيات، فيطلع ضعف الكارت اللي فوق.
+      // الكارت والصف الأخير بقوا نفس الرقم، المحسوب مرة واحدة.
       return `<tr style="background:${i%2===0?'var(--card)':'var(--bg)'}">
         <td style="padding:6px 8px;font-size:11px;font-weight:600;color:var(--navy);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${snfName}">${snfName}</td>
         ${cells}
