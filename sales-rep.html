@@ -176,7 +176,21 @@
     var h = init && init.headers;
     if(hget(h,'range') || /[?&]offset=/.test(url)) return pass();
     var lm = url.match(/[?&]limit=(\d+)/), lim = lm ? +lm[1] : 0;
-    if(lim && lim < PAGE) return pass();
+    if(lim && lim < PAGE){
+      // (12/12) الاستعلامات اللي ليها سقف أقل من صفحة كاملة كانت بتعدّي من غير أي فحص خالص.
+      // فلو الرد رجع بعدد الصفوف بالسقف بالظبط، يبقى فيه صفوف زيادة اتقصّت والمندوب مش هيعرف.
+      // بنحذّر للسقوف الكبيرة (قوايم) بس، عشان استعلامات الصف الواحد (limit=1) ماتولّدش تحذير كاذب.
+      if(lim < 50) return pass();
+      var rr;
+      try{ rr = await fRetry(input, init); }
+      catch(e){ if(navigator.onLine !== false) warnIncomplete('الاتصال بالسيرفر اتقطع — في بيانات ماتحملتش'); throw e; }
+      if(!rr.ok){ if(rr.status >= 500 || rr.status === 400 || rr.status === 404) warnIncomplete('في بيانات ماتحملتش من السيرفر (خطأ '+rr.status+')'); return rr; }
+      try{
+        var dcap = await rr.clone().json();
+        if(Array.isArray(dcap) && dcap.length === lim) warnIncomplete('القايمة دي وصلت للحد الأقصى ('+lim+' صف) — ممكن يكون فيه صفوف زيادة ماتعرضتش');
+      }catch(e){}
+      return rr;
+    }
     var acc = String(hget(h,'accept')||'');
     if(/vnd\.pgrst\.object|text\/csv/.test(acc)) return pass();
     var res;
@@ -211,6 +225,8 @@
       var all = await pull('order');
       if(!all) all = await pull('range');
       if(!all){ console.warn('[sbGuard] تعذّر تحميل باقي الصفوف — البيانات ممكن تكون ناقصة:', url); warnIncomplete('البيانات ماتحملتش كاملة'); return new Response(JSON.stringify({message:'incomplete: rows beyond the first page could not be loaded'}), {status:503, headers:{'Content-Type':'application/json'}}); }
+      // (12/12) لو السقف المطلوب اتوصّل بالظبط، يبقى ممكن يكون فيه صفوف زيادة بعده — نحذّر بدل ما نسكت
+      if(lim && all.length === lim) warnIncomplete('القايمة دي وصلت للحد الأقصى ('+lim+' صف) — ممكن يكون فيه صفوف زيادة ماتعرضتش');
       return new Response(JSON.stringify(all), {status:200, headers:{'Content-Type':'application/json'}});
     }catch(e){ console.warn('[sbGuard]', e); return res; }
   };
@@ -1572,19 +1588,20 @@ async function checkTodayHoliday(){
 
 // مطابقة كلمة المرور: بتقبل النص العادي (الوضع الحالي) وكمان المشفّر bcrypt ($2...) عن طريق دالة قاعدة البيانات
 // check_pass — تجهيزًا لتشفير كلمات المرور بدون ما الدخول يقف في أي مرحلة.
-async function passMatches(stored, input){
-  stored = (stored==null) ? '' : String(stored);
-  input  = (input==null) ? '' : String(input);
-  if(stored === input) return stored !== '' || input !== '';
-  if(!stored.startsWith('$2')) return false;
+// (12/12) الباسورد مابقاش بيسافر للموبايل. التطبيق بيبعت اللي المستخدم كتبه للسيرفر،
+// والسيرفر هو اللي يقارن ويرد true/false. قبل كده كان بيجيب pass_hash من القاعدة ويقارن هنا.
+async function verifyPass(userId, input){
+  if(userId==null || input==null || input==='') return false;
   try{
-    const r = await _apiFetch(`${SUPABASE_URL}/rest/v1/rpc/check_pass`, {
+    const r = await _apiFetch(`${SUPABASE_URL}/rest/v1/rpc/verify_pass_id`, {
       method:'POST',
       headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
-      body: JSON.stringify({p_stored: stored, p_input: input})
+      body: JSON.stringify({p_id: userId, p_input: String(input)})
     });
-    return r.ok ? (await r.json()) === true : false;
-  }catch(e){ return false; }
+    // (12/12) null = مقدرناش نوصل للسيرفر (غير "الباسورد غلط")
+    if(!r.ok) return null;
+    return (await r.json()) === true;
+  }catch(e){ return null; }
 }
 
 // ══ ربط حساب المندوب بموبايله (SDV — 17/11/2026) — نفس نظام المنسق، kind='sales' ══
@@ -1637,10 +1654,12 @@ async function doLogin(){
   btn.disabled=true;
   btn.innerHTML='<div class="spin" style="width:18px;height:18px;border-width:2px;margin:0 auto"></div>';
   try{
-    const data = await sbFetch('users','?id=eq.'+sel.value+'&role=eq.sales&select=id,name,grp,route,routes,branches,pass_hash,rep_type,day_off');
+    const data = await sbFetch('users','?id=eq.'+sel.value+'&role=eq.sales&select=id,name,grp,route,routes,branches,rep_type,day_off');
     if(!data.length) throw new Error('not found');
     const user=data[0];
-    if(!(await passMatches(user.pass_hash,passVal))) throw new Error('wrong pass');
+    const _pv=await verifyPass(user.id,passVal);
+    if(_pv===null) throw new Error('server');
+    if(!_pv) throw new Error('wrong pass');
     // ══ ربط الموبايل (SDV) — مايفتحش غير على موبايل وافقت عليه الإدارة ══
     if(navigator.onLine===false){
       if(!sdvOkFor(user.name)){ errEl.classList.add('on'); errEl.textContent='أنت offline — والموبايل ده لسه متوافقش عليه'; return; }
@@ -1683,6 +1702,8 @@ async function doLogin(){
     setTimeout(cdCheck, 1300); // يوم جرد (10 و20 وآخر الشهر) — لازم يجرد قبل أي حاجة
     setTimeout(()=>lkCheck(true), 700); // قفل التطبيق من الإدارة/القواعد — مايتفتحش غير من الأدمن
   }catch(e){
+    // (12/12) الرسالة على حسب السبب — قبل كده أي رسالة قديمة كانت بتفضل (offline / العطلة)
+    errEl.textContent = (e&&e.message==='server') ? 'مقدرتش أوصل للسيرفر — اتأكد من النت وجرّب تاني' : 'كلمة المرور غير صحيحة';
     errEl.classList.add('on');
   }finally{
     btn.disabled=false;
@@ -1820,20 +1841,32 @@ async function loadAllClientData(){
 // ══════════════ PDB ══════════════
 async function loadPdb(){
   if(pdbData) return pdbData;
-  const rows=await sbFetch('products_db','?key=eq.pdb&select=value&limit=1');
-  let raw=rows[0]?.value||{};
-  pdbData=typeof raw==='string'?JSON.parse(raw):raw;
-  return pdbData;
+  try{
+    const rows=await sbFetch('products_db','?key=eq.pdb&select=value&limit=1');
+    const raw=rows&&rows[0]?rows[0].value:null;
+    const parsed=typeof raw==='string'?JSON.parse(raw):raw;
+    if(!parsed||!Object.keys(parsed).length) throw new Error('empty');
+    pdbData=parsed;
+  }catch(e){
+    // (12/12) مش بنخزّن قايمة فاضية أو فاشلة: قبل كده كانت بتتخزن فتبقى truthy، وblockUncategorized
+    // كان بيرفض كل بيع برسالة «قايمة الأصناف ماتحملتش» لحد ما التطبيق يتقفل ويتفتح. دلوقتي بنعيد المحاولة.
+  }
+  return pdbData||{};
 }
 
 async function loadSalesPrices(){
   if(_salesPricesCache) return _salesPricesCache;
   try{
     const rows=await sbFetchAll('sales_prices','?select=snf_name,price,tax_pct');
-    _salesPricesCache={};
-    rows.forEach(r=>{ _salesPricesCache[r.snf_name]={price:r.price||0,tax_pct:r.tax_pct||0}; });
-  }catch(e){ _salesPricesCache={}; }
-  return _salesPricesCache;
+    if(!Array.isArray(rows)||!rows.length) throw new Error('empty');
+    const m={};
+    rows.forEach(r=>{ m[r.snf_name]={price:r.price||0,tax_pct:r.tax_pct||0}; });
+    _salesPricesCache=m;
+  }catch(e){
+    // (12/12) مش بنحفظ نتيجة فاشلة: قبل كده كان بيتخزن {} ويفضل في الكاش، فكل فاتورة بعد كده
+    // تطلع بصفر جنيه لحد ما التطبيق يتقفل ويتفتح (بند 15). دلوقتي المحاولة الجاية بتعيد التحميل.
+  }
+  return _salesPricesCache||{};
 }
 
 // ── (25/11) أسعار جديدة مؤكدة لكل عميل ──
@@ -1860,7 +1893,10 @@ async function pricesForClient(prices, client){
   const np=(await loadClientNewPrices())[client];
   if(!np) return prices;
   const out=Object.assign({},prices);
-  Object.entries(np).forEach(([n,v])=>{ out[n]=Object.assign({},prices[n]||{tax_pct:0},{price:v}); });
+  // (12/12) ضريبة الصنف بتتاخد من سجله في قايمة الأسعار الأساسية. قبل كده لو الصنف مش موجود
+  // في القايمة كان بياخد ضريبة 0 ويتحط في قسم «بدون ضريبة» غلط (بند 26). مفيش سجل أساسي = مفيش
+  // بيع، وحارس الأسعار في المراجعة بيقول للمندوب اسم الصنف.
+  Object.entries(np).forEach(([n,v])=>{ if(!prices[n]) return; out[n]=Object.assign({},prices[n],{price:v}); });
   return out;
 }
 
@@ -1994,7 +2030,8 @@ async function loadMktRetTab(){
     const merged = results.flat();
     const seen = new Set();
     data = merged.filter(r => { if(seen.has(r.id)) return false; seen.add(r.id); return true; });
-  }catch(e){ data = []; }
+    _loadErr.mktRet = false;
+  }catch(e){ data = []; _loadErr.mktRet = true; showToast('⚠️ تعذّر تحميل مرتجعات السوق — جرّب تاني'); }
 
   // فلتر خط السير المختار
   const selectedRoute = routeSel ? routeSel.value : 'all';
@@ -2015,6 +2052,7 @@ async function loadMktRetTab(){
   }
 
   if(!body) return;
+  if(_loadErr.mktRet && data.length === 0){ body.innerHTML = loadErrHtml('تعذّر تحميل مرتجعات السوق'); return; }
   if(data.length === 0){
     body.innerHTML = `<div style="text-align:center;padding:60px 20px;color:var(--t3)">
       <div style="font-size:48px;margin-bottom:12px">✅</div>
@@ -2155,6 +2193,11 @@ async function submitMktRet(type){
 }
 // ══════════════ END MARKET RETURNS TAB ══════════════
 
+// (12/12) فشل التحميل مايبقاش شكله «مفيش حاجة». كل لودر بيعلّم فلاج هنا، والشاشة بتقول
+// «تعذّر التحميل» بدل ما تقول للمندوب إن مفيش طلبات أو مفيش نواقص وهو فعلاً مش عارف.
+const _loadErr = {};
+function loadErrHtml(msg){ return `<div style="text-align:center;padding:1rem;color:#B71C1C;font-weight:800;font-size:12px">⚠️ ${msg} — اسحب لتحديث</div>`; }
+
 // ══════════════ MARKET MISSING TAB ══════════════
 let _mktMissData = [];
 let _mktMissModalIds = [];
@@ -2215,7 +2258,8 @@ async function loadMktMissTab(){
     const merged  = results.flat();
     const seen    = new Set();
     data = merged.filter(r => { if(seen.has(r.id)) return false; seen.add(r.id); return true; });
-  }catch(e){ data = []; }
+    _loadErr.mktMiss = false;
+  }catch(e){ data = []; _loadErr.mktMiss = true; showToast('⚠️ تعذّر تحميل نواقص السوق — جرّب تاني'); }
 
   // فلتر الخط المختار
   const selRoute = routeSel ? routeSel.value : 'all';
@@ -2233,6 +2277,7 @@ async function loadMktMissTab(){
   }
 
   if(!body) return;
+  if(_loadErr.mktMiss && data.length === 0){ body.innerHTML = loadErrHtml('تعذّر تحميل نواقص السوق'); return; }
   if(data.length === 0){
     body.innerHTML=`<div style="text-align:center;padding:60px 20px;color:var(--t3)">
       <div style="font-size:48px;margin-bottom:12px">✅</div>
@@ -2328,12 +2373,17 @@ async function submitMktMiss(type){
     note = `${custom} — ${repName}`;
   }
   const now = new Date().toISOString();
+  // (12/12) «غير متوفر» و«توريد جزئي» والملاحظة مش توريد — قبل كده التلاتة كانوا بيسجّلوا
+  // delivered:true فالصنف كان بيختفي من قايمة النواقص كأنه اتورّد (بند 31). التوريد الفعلي بس
+  // هو اللي بيقفل الناقص؛ الباقي بيتسجل كملاحظة والصنف بيفضل في القايمة لحد ما يتورّد بجد.
+  const _isDelivered = (type==='delivered');
+  const _patch = _isDelivered ? {delivered:true, delivered_at:now, delivered_by:note} : {delivered_by:note};
   try{
     await Promise.all(_mktMissModalIds.map(id =>
       _apiFetch(`${SUPABASE_URL}/rest/v1/missing?id=eq.${id}`, {
         method:'PATCH',
         headers:{...SB_HEADERS,'Content-Type':'application/json','Prefer':'return=minimal'},
-        body: JSON.stringify({delivered:true, delivered_at:now, delivered_by:note})
+        body: JSON.stringify(_patch)
       })
     ));
     closeMktMissModal();
@@ -2764,7 +2814,7 @@ async function ciComputeBalances(opts){
     // اعتمدنا على delivery_date بس، فاتورة بيع الصبح (قبل التصفير) كانت هتتخصم من رصيد بعد
     // التصفير من غير ما يكون فيه توريد يقابلها، فيطلع رصيد سالب غلط.
     sbFetchAll('sales_deliveries',       `?rep_name=eq.${enc}&delivery_date=gte.${startDateOnly}&deleted_at=is.null&select=id,items,created_at,branch_name`).catch(()=>[]),
-    sbFetchAll('sales_returns',          `?rep_name=eq.${enc}&return_date=gte.${startDateOnly}&select=items,receipt_status,created_at`).catch(()=>[]),
+    sbFetchAll('sales_returns',          `?rep_name=eq.${enc}&deleted_at=is.null&return_date=gte.${startDateOnly}&select=items,receipt_status,created_at`).catch(()=>[]),
     sbFetchAll('rep_stock_requests',     `?rep_name=eq.${enc}&status=eq.approved&created_at=gte.${startTs}&select=id,items,created_at,decided_at,issued_items,received_items,receipt_status,received_at`).catch(()=>[]),
     sbFetchAll('rep_balance_adjustments',`?rep_name=eq.${enc}&created_at=gte.${startTs}&select=snf,qty_delta,created_at,reason`).catch(()=>[]),
     sbFetchAll('rep_damaged_handovers',  `?rep_name=eq.${enc}&created_at=gte.${startTs}&select=snf,qty`).catch(()=>[]),
@@ -2978,14 +3028,17 @@ async function ciLoadTransfers(){
   if(!wrap) return;
   try{
     const enc = encodeURIComponent(currentRep.name);
-    const rows = await sbFetch('rep_stock_transfers', `?or=(from_rep.eq.${enc},to_rep.eq.${enc})&status=in.(pending_source,pending_target)&order=requested_at.asc`).catch(()=>[]);
-    _ciTransfers = rows||[];
-  }catch(e){ _ciTransfers = []; }
+    const rows = await sbFetch('rep_stock_transfers', `?or=(from_rep.eq.${enc},to_rep.eq.${enc})&status=in.(pending_source,pending_target)&order=requested_at.asc`);
+    if(!Array.isArray(rows)) throw new Error('bad response');
+    _ciTransfers = rows;
+    _loadErr.transfers = false;
+  }catch(e){ _ciTransfers = []; _loadErr.transfers = true; showToast('⚠️ تعذّر تحميل طلبات النقل — جرّب تاني'); }
   ciRenderTransfers();
 }
 function ciRenderTransfers(){
   const wrap = document.getElementById('ci-transfer-requests');
   if(!wrap) return;
+  if(_loadErr.transfers){ wrap.innerHTML = loadErrHtml('تعذّر تحميل طلبات النقل'); return; }
   const mine = _ciTransfers.filter(t=>
     (t.from_rep===currentRep.name && t.status==='pending_source') ||
     (t.to_rep===currentRep.name && t.status==='pending_target')
@@ -3445,12 +3498,15 @@ async function ciLoadMyHistory(){
   try{
     const enc = encodeURIComponent(currentRep.name);
     _ciRawHistory = await sbFetch('rep_car_inventory', `?rep_name=eq.${enc}&order=created_at.desc&limit=500`);
-  }catch(e){ _ciRawHistory = []; }
+    if(!Array.isArray(_ciRawHistory)) throw new Error('bad response');
+    _loadErr.history = false;
+  }catch(e){ _ciRawHistory = []; _loadErr.history = true; showToast('⚠️ تعذّر تحميل سجل الجرد — جرّب تاني'); }
   ciRenderMyHistory();
 }
 
 function ciRenderMyHistory(){
   const wrap = document.getElementById('ci-my-history');
+  if(_loadErr.history){ wrap.innerHTML = loadErrHtml('تعذّر تحميل سجل الجرد'); return; }
   const {from, to, has} = ciGetPeriod();
   let rows = has ? _ciRawHistory.filter(r=>ciInRange(r.created_at, from, to)) : _ciRawHistory;
   rows = rows.slice(0, has ? 200 : 15);
@@ -3585,12 +3641,15 @@ async function ciLoadMyRequests(){
   try{
     const enc = encodeURIComponent(currentRep.name);
     _ciRawRequests = await sbFetch('rep_stock_requests', `?rep_name=eq.${enc}&select=*&order=created_at.desc&limit=500`);
-  }catch(e){ _ciRawRequests = []; }
+    if(!Array.isArray(_ciRawRequests)) throw new Error('bad response');
+    _loadErr.requests = false;
+  }catch(e){ _ciRawRequests = []; _loadErr.requests = true; showToast('⚠️ تعذّر تحميل طلباتك — جرّب تاني'); }
   ciRenderMyRequests();
 }
 
 function ciRenderMyRequests(){
   const wrap = document.getElementById('ci-my-requests');
+  if(_loadErr.requests){ wrap.innerHTML = loadErrHtml('تعذّر تحميل طلباتك'); return; }
   const {from, to, has} = ciGetPeriod();
   let rows = has ? _ciRawRequests.filter(r=>ciInRange(r.created_at, from, to)) : _ciRawRequests;
   rows = rows.slice(0, has ? 200 : 10);
@@ -3757,7 +3816,12 @@ async function openDelVisit(branch){
         visitState.promoNotes = {};
         $('v-promos').innerHTML = '';
       }
-    }catch(e){}
+    }catch(e){
+      // (12/12) الفشل ده كان بيتبلع بصمت، فالعميل يتحاسب بالسعر الكامل من غير ما حد يعرف (بند 16).
+      // دلوقتي الخطأ ظاهر في الهيدر وفي توست، والمندوب يعرف إنه لازم يحاول تاني قبل ما يبيع.
+      if(!specialPL) $('v-discounts').innerHTML='<span style="color:#B71C1C;font-weight:800">⚠️ خصومات العميل ماتحملتش — اقفل الزيارة وافتحها تاني قبل ما تبيع</span>';
+      showToast('⚠️ خصومات العميل ماتحملتش — جرّب تاني قبل ما تبيع');
+    }
   } else {
     if(!specialPL) $('v-discounts').innerHTML = '';
     $('v-promos').innerHTML = '';
@@ -4004,26 +4068,59 @@ function discLabel(rows){
   }
   return cats.join(' | ');
 }
-function getDiscount(itemName){
+// (12/12 بقرار أحمد) الصنف اللي مش متسجل تحت أي فئة في قايمة الأصناف (pdb) مايتباعش ولا يترجّع
+// لحد ما الإدارة تحطه تحت فئة — قبل كده كان بياخد أكبر خصم عند العميل.
+function pdbItemCategorized(itemName){
+  const pdb=pdbData||{};
+  for(const cats of Object.values(pdb)){
+    if(!cats||typeof cats!=='object') continue;
+    for(const grps of Object.values(cats)){
+      if(!grps||typeof grps!=='object') continue;
+      for(const grpItems of Object.values(grps)){
+        if(Array.isArray(grpItems)&&grpItems.some(i=>i&&((typeof i==='object'?i.name:i)===itemName))) return true;
+      }
+    }
+  }
+  return false;
+}
+function uncategorizedItems(names, clientPL){ return (names||[]).filter(n=>n&&!pdbItemCategorized(n)&&!(clientPL&&clientPL[n]!==undefined)); }
+// أصناف قايمة العميل الاستثنائية مستثناة: بتتباع للعميل ده بس، ومكانها مش في قايمة الأصناف العامة
+function blockUncategorized(names, clientPL){
+  if(!pdbData||!Object.keys(pdbData).length){ showToast('❌ قايمة الأصناف ماتحملتش — اقفل التطبيق وافتحه تاني'); return true; }
+  const bad=uncategorizedItems(names, clientPL);
+  if(!bad.length) return false;
+  showToast(`⛔ ${bad.length>1?bad.length+' أصناف مش متسجلة':'الصنف ده مش متسجل'} تحت فئة: ${bad.slice(0,2).join('، ')}${bad.length>2?' ...':''} — شيله وكلّم الإدارة`);
+  return true;
+}
+// (12/12) دالة خصم واحدة للبيع والمرتجع (بند: توحيد منطق الخصم).
+// كان فيه نسختين متطابقتين حرفيًا بتقرا حالتين مختلفتين (visitState / returnState)، وأي تعديل
+// كان لازم يتعمل مرتين — وده اللي خلّى الاستثناء بتاع القوايم يتنسى في نسخة ويقع في التانية.
+function discountFor(state, itemName){
+  const st=state||{};
+
   const pdb=pdbData||{};
   let disc=0;
-  const _ov=visitState.discounts[ITEM_DISC_PREFIX+itemName];
-  if(_ov!=null) return Math.max(+_ov||0, visitState.specialDisc||0);
-  Object.entries(visitState.discounts).forEach(([cat,pct])=>{
+  const _ov=st.discounts[ITEM_DISC_PREFIX+itemName];
+  if(_ov!=null) return Math.max(+_ov||0, st.specialDisc||0);
+  Object.entries(st.discounts).forEach(([cat,pct])=>{
     if(isItemDiscKey(cat)) return;
     Object.entries(pdb).forEach(([fea,cats])=>{
       if(cats[cat]){
         Object.values(cats[cat]).forEach(grpItems=>{
-          if(Array.isArray(grpItems)&&grpItems.some(i=>i.name===itemName)) disc=Math.max(disc,pct);
+          if(Array.isArray(grpItems)&&grpItems.some(i=>i&&((typeof i==='object'?i.name:i)===itemName))) disc=Math.max(disc,pct); // (12/12) الأصناف المتسجلة كنص (26 صنف) كمان
         });
       }
     });
   });
-  { const _cv=Object.entries(visitState.discounts).filter(([k])=>!isItemDiscKey(k)).map(([,v])=>+v||0); if(!disc&&_cv.length) disc=Math.max(0,..._cv); }
+  // (12/12 بقرار أحمد) الصنف اللي مالوش فئة بيتمنع (blockUncategorized)، ما عدا صنف في قايمة العميل الاستثنائية:
+  // ده بياخد خصم العميل زي ما كان (أكبر خصم عنده — عملاء القوايم خصمهم واحد على كل الفئات)
+  { const _pl=st.clientPL; if(!disc && _pl && _pl[itemName]!==undefined && !pdbItemCategorized(itemName)){ const _cv=Object.entries(st.discounts).filter(([k])=>!isItemDiscKey(k)).map(([,v])=>+v||0); if(_cv.length) disc=Math.max(0,..._cv); } }
   // الخصم الاستثنائي — يُطبّق على كل الأصناف
-  const specialDisc = visitState.specialDisc||0;
+  const specialDisc = st.specialDisc||0;
   return Math.max(disc, specialDisc);
 }
+function getDiscount(itemName){ return discountFor(visitState, itemName); }
+function getRetDiscount(itemName){ return discountFor(returnState, itemName); }
 
 async function openInvoiceReview(mode){
   const isReturn=mode==='returns';
@@ -4034,9 +4131,19 @@ async function openInvoiceReview(mode){
   invoiceState.discounts=state.discounts||{};
   invoiceState.specialDisc=state.specialDisc||0;
   invoiceState.editIdx=null;
+  if(blockUncategorized(Object.entries(state.quantities).filter(([k,v])=>v>0).map(([k])=>k), state.clientPL)) return;
 
+  // (12/12) الأسعار مش ممكن تبقى صفر (بند 15): لو قايمة الأسعار ماجاتش، أو صنف مش فيها،
+  // منفتحش المراجعة خالص. قبل كده كان بيتعرض بصفر جنيه والمندوب يقدر يبعته فعلًا.
+  const basePrices=await loadSalesPrices();
+  if(!basePrices||!Object.keys(basePrices).length){ showToast('❌ تعذّر تحميل الأسعار — جرّب تاني'); return; }
+  const _noPrice=Object.entries(state.quantities).filter(([k,v])=>v>0&&!basePrices[k]).map(([k])=>k);
+  if(_noPrice.length){
+    showToast('❌ أصناف مش في قايمة الأسعار: '+_noPrice.slice(0,3).join(' / ')+(_noPrice.length>3?` +${_noPrice.length-3}`:''));
+    return;
+  }
   // (6/12 بقرار أحمد) البيع والمرتجع الاتنين بالسعر الجديد للعميل اللي أكّد
-  const prices=await pricesForClient(await loadSalesPrices(), state.client);
+  const prices=await pricesForClient(basePrices, state.client);
   const clientPLPrices=state.clientPL||{};
   const statePromos=state.promos||{};
   invoiceState.items=[];
@@ -4140,11 +4247,34 @@ function editModal(idx,item,type){
 }
 
 function toggleEditItem(idx){invoiceState.editIdx=invoiceState.editIdx===idx?null:idx;renderInvoice();}
-function saveEditItem(idx){
+// (12/12) تعديل اسم الصنف لازم يعيد تسعيره: السعر والضريبة ونوع الخصم (قائمة خاصة/عرض) بيتحسبوا
+// من جديد على الاسم الجديد. قبل كده الاسم كان بيتغيّر والسعر والضريبة القدام بيفضلوا (بند 46)
+// فكان ممكن صنف 14% يتحسب 5% أو سعر صنف يتحسب على صنف تاني.
+async function repricedItemByName(name, isReturn){
+  const st = isReturn?returnState:visitState;
+  if(blockUncategorized([name], st.clientPL)) return null;
+  const prices = await pricesForClient(await loadSalesPrices(), invoiceState.client);
+  const p = prices[name];
+  if(!p){ showToast('❌ الصنف مش موجود في قايمة الأسعار'); return null; }
+  const clientSpecial = (st.clientPL||{})[name];
+  const promoEntry = (st.promos||{})[name]||null;
+  const promoNote = (st.promoNotes&&st.promoNotes[name])||'';
+  const catDisc = isReturn?getRetDiscount(name):getDiscount(name);
+  const pricing = computeItemPricing(p.price, clientSpecial!==undefined?clientSpecial:null, promoEntry, catDisc, true, false);
+  return {price:pricing.finalPrice, tax_pct:p.tax_pct||0, isClientPL:pricing.isSpecial, isPromo:pricing.isPromo, promoNote,
+          cat:isReturn?(returnState.itemCats[name]||returnState.cat||''):''};
+}
+async function saveEditItem(idx){
   const name=document.getElementById('edit-name-'+idx)?.value.trim();
   const qty=parseInt(document.getElementById('edit-qty-'+idx)?.value)||1;
   if(!name) return;
-  invoiceState.items[idx].name=name;invoiceState.items[idx].qty=qty;invoiceState.items[idx].total=invoiceState.items[idx].price*qty;
+  const it=invoiceState.items[idx]; if(!it) return;
+  if(name!==it.name){
+    const np=await repricedItemByName(name,false);
+    if(!np) return; // الاسم الجديد ممنوع أو مش في قايمة الأسعار — بنسيب الصنف زي ما هو
+    Object.assign(it,np);
+  }
+  it.name=name; it.qty=qty; it.total=it.price*qty;
   invoiceState.editIdx=null;renderInvoice();
 }
 function deleteInvoiceItem(idx){invoiceState.items.splice(idx,1);invoiceState.editIdx=null;renderInvoice();}
@@ -4159,6 +4289,7 @@ function getInvoiceNumber(prefix){ return prefix+(Date.now()%100000000)+Math.flo
 async function sendInvoice(mode){
   const items=invoiceState.items;
   if(!items.length){showToast('لا توجد أصناف');return;}
+  if(blockUncategorized(items.map(i=>i.name), (mode==='returns'?returnState:visitState).clientPL)) return;
 
   const groups=[{tax:0,prefix:'',items:[]},{tax:14,prefix:'A',items:[]},{tax:5,prefix:'B',items:[]}];
   items.forEach(item=>{const g=groups.find(g=>g.tax===item.tax_pct)||groups[0];g.items.push(item);});
@@ -4420,7 +4551,12 @@ async function openRetVisit(branch){
         returnState.promoNotes={};
         $('rv-promos').innerHTML='';
       }
-    }catch(e){if(!specialPL)$('rv-discounts').innerHTML='';$('rv-promos').innerHTML='';}
+    }catch(e){
+      // (12/12) نفس بند 16 على المرتجع — الخطأ يبان مش يتخفي
+      if(!specialPL) $('rv-discounts').innerHTML='<span style="color:#B71C1C;font-weight:800">⚠️ خصومات العميل ماتحملتش — اقفل الزيارة وافتحها تاني قبل ما تكمّل</span>';
+      $('rv-promos').innerHTML='';
+      showToast('⚠️ خصومات العميل ماتحملتش — جرّب تاني قبل ما تكمّل');
+    }
   } else {
     if(!specialPL) $('rv-discounts').innerHTML='';
     $('rv-promos').innerHTML='';
@@ -4612,26 +4748,7 @@ function updateRetSubBar(){
     : 'بدون خصم';
 }
 
-function getRetDiscount(itemName){
-  // نفس منطق getDiscount تمامًا لكن من returnState.discounts
-  const pdb=pdbData||{};
-  let disc=0;
-  const _ov=returnState.discounts[ITEM_DISC_PREFIX+itemName];
-  if(_ov!=null) return Math.max(+_ov||0, returnState.specialDisc||0);
-  Object.entries(returnState.discounts).forEach(([cat,pct])=>{
-    if(isItemDiscKey(cat)) return;
-    Object.entries(pdb).forEach(([fea,cats])=>{
-      if(cats[cat]){
-        Object.values(cats[cat]).forEach(grpItems=>{
-          if(Array.isArray(grpItems)&&grpItems.some(i=>i.name===itemName)) disc=Math.max(disc,pct);
-        });
-      }
-    });
-  });
-  { const _cv=Object.entries(returnState.discounts).filter(([k])=>!isItemDiscKey(k)).map(([,v])=>+v||0); if(!disc&&_cv.length) disc=Math.max(0,..._cv); }
-  const specialDisc=returnState.specialDisc||0;
-  return Math.max(disc, specialDisc);
-}
+
 
 function renderReturnInvoice(){
   const body=$('ret-inv-body');
@@ -4708,14 +4825,20 @@ function retSetDamaged(idx,val){
 }
 function toggleRetEditItem(idx){invoiceState.editIdx=invoiceState.editIdx===idx?null:idx;renderReturnInvoice();}
 function deleteRetItem(idx){invoiceState.items.splice(idx,1);invoiceState.editIdx=null;renderReturnInvoice();}
-function saveRetEditItem(idx){
+async function saveRetEditItem(idx){
   const name=document.getElementById('ret-edit-name-'+idx)?.value.trim();
   const qty=parseInt(document.getElementById('ret-edit-qty-'+idx)?.value)||1;
   if(!name) return;
-  invoiceState.items[idx].name=name;invoiceState.items[idx].qty=qty;invoiceState.items[idx].total=invoiceState.items[idx].price*qty;
+  const it=invoiceState.items[idx]; if(!it) return;
+  if(name!==it.name){
+    const np=await repricedItemByName(name,true);
+    if(!np) return; // الاسم الجديد ممنوع أو مش في قايمة الأسعار — بنسيب الصنف زي ما هو
+    Object.assign(it,np);
+  }
+  it.name=name; it.qty=qty; it.total=it.price*qty;
   // الكمية اتغيّرت من مودال التعديل — نرجّع تقسيم صالح/تالف لوضعه الافتراضي (الكل صالح)
   // عشان مايفضلش فيه مجموع قديم أكبر من الكمية الجديدة
-  invoiceState.items[idx].validQty=qty; invoiceState.items[idx].damagedQty=0;
+  it.validQty=qty; it.damagedQty=0;
   invoiceState.editIdx=null;renderReturnInvoice();
 }
 
@@ -4742,11 +4865,15 @@ async function savePass(){
   const msg=$('pass-msg');
   if(!cur||!nw||!con){msg.className='pro-msg err';msg.style.display='block';msg.textContent='املأ كل الحقول';return;}
   if(nw!==con){msg.className='pro-msg err';msg.style.display='block';msg.textContent='كلمة المرور الجديدة غير متطابقة';return;}
-  if(nw.length<4){msg.className='pro-msg err';msg.style.display='block';msg.textContent='كلمة المرور قصيرة جداً';return;}
-  if(!(await passMatches(currentRep.pass_hash,cur))){msg.className='pro-msg err';msg.style.display='block';msg.textContent='كلمة المرور الحالية غير صحيحة';return;}
+  if(nw.length<6){msg.className='pro-msg err';msg.style.display='block';msg.textContent='كلمة المرور لازم 6 خانات على الأقل';return;}
   try{
-    await _apiFetch(SUPABASE_URL+'/rest/v1/users?id=eq.'+currentRep.id,{method:'PATCH',headers:SB_HEADERS,body:JSON.stringify({pass_hash:nw})});
-    currentRep.pass_hash=nw;
+    // (12/12) التحقق والحفظ الاتنين على السيرفر — الباسورد بيتخزن مشفّر ومابيوصلش للموبايل
+    const r = await _apiFetch(SUPABASE_URL+'/rest/v1/rpc/set_pass_id',{method:'POST',
+      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
+      body: JSON.stringify({p_id: currentRep.id, p_current: String(cur), p_new: String(nw)})});
+    if(!r.ok){ msg.className='pro-msg err';msg.style.display='block';msg.textContent='❌ مقدرتش أوصل للسيرفر — كلمة المرور ماتغيرتش، جرّب تاني'; return; }
+    const ok = (await r.json()) === true;
+    if(!ok){ msg.className='pro-msg err';msg.style.display='block';msg.textContent='كلمة المرور الحالية غير صحيحة'; return; }
     msg.className='pro-msg ok';msg.style.display='block';msg.textContent='✅ تم تغيير كلمة المرور';
     $('pass-cur').value='';$('pass-new').value='';$('pass-con').value='';
   }catch(e){msg.className='pro-msg err';msg.style.display='block';msg.textContent='❌ خطأ في الحفظ';}
