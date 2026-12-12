@@ -3371,6 +3371,9 @@ async function doLogin(){
       job_title:  level==='gm'?'GM':level==='manager'?'مدير بيع':'مشرف بيع',
       from_staff: true,
       staff_id:   staffMain.id,
+      _src:       'staff',
+      _rowId:     staffMain.id,
+      _name:      staffMain.name,
     };
   } else if(staffUser){
     const roleMap = {sales_gm:'gm', sales_manager:'manager', sales_sup:'sup'};
@@ -3387,6 +3390,9 @@ async function doLogin(){
       job_title:  level==='gm'?'GM':level==='manager'?'مدير بيع':'مشرف بيع',
       from_staff: true,
       staff_id:   staffUser.id,
+      _src:       'sales_staff',
+      _rowId:     staffUser.id,
+      _name:      staffUser.name,
     };
   } else {
     cu = {
@@ -3402,6 +3408,9 @@ async function doLogin(){
       job_title:  user.level==='gm'?'GM':user.level==='manager'?'مدير بيع':'مشرف بيع',
       from_staff: false,
       staff_id:   null,
+      _src:       'users',
+      _rowId:     user.id,
+      _name:      user.name,
     };
   }
 
@@ -8530,10 +8539,42 @@ async function changePassword(){
   msg.style.display='none';
   if(!oldP||!new1||!new2){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='أكمل كل الحقول';return;}
   if(new1!==new2){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمتا المرور لا تتطابقان';return;}
-  const fresh=await sbGet('users',cu.id?{id:cu.id}:{name:cu.name},{limit:1});
+  if(String(new1).length<6){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمة المرور لازم 6 حروف على الأقل';return;}
+  // الباسورد بيتغيّر في نفس الجدول ونفس الصف اللي الدخول اتعمل منه (staff / sales_staff / users)
+  const srcTable = (cu && cu._src) ? cu._src : 'users';
+  const rowId    = (cu && cu._rowId!=null) ? cu._rowId : null;
+  const who      = (cu && (cu._name || cu.name)) || '';
+  const fresh=await sbGet(srcTable, rowId!=null?{id:rowId}:{name:who},{limit:1});
   if(!fresh[0]||!(await passMatches(fresh[0].pass_hash||'',oldP))){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمة المرور الحالية غلط';return;}
-  const filter=cu.id?`id=eq.${cu.id}`:`name=eq.${encodeURIComponent(cu.name)}`;
-  await sbPatch('users',filter,{pass_hash:new1});
+  const filter=rowId!=null?`id=eq.${rowId}`:`name=eq.${encodeURIComponent(who)}`;
+  // الحفظ لازم يتأكد من رد السيرفر: مانقولش «تم» غير لو صف واحد اتعدّل فعلًا
+  let saved=null, errTxt='';
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/${srcTable}?${filter}&select=id`,{
+      method:'PATCH',
+      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=representation'},
+      body: JSON.stringify({pass_hash:new1})
+    });
+    if(!r.ok){
+      try{ errTxt=(await r.text()).slice(0,140); }catch(e){}
+      msg.style.display='block';msg.style.color='#C0392B';
+      msg.textContent='❌ لم يتم الحفظ'+(errTxt?(' — '+errTxt):'');
+      return;
+    }
+    const rows = await r.json().catch(()=>[]);
+    saved = Array.isArray(rows) ? rows.length : 0;
+  }catch(e){
+    msg.style.display='block';msg.style.color='#C0392B';
+    msg.textContent='❌ تعذّر الاتصال — لم يتم الحفظ';
+    return;
+  }
+  if(saved!==1){
+    msg.style.display='block';msg.style.color='#C0392B';
+    msg.textContent = (saved===0)
+      ? '❌ لم يتم الحفظ — مفيش صف اتعدّل'
+      : ('⚠️ اتعدّل '+saved+' صف — راجع مع الإدارة');
+    return;
+  }
   msg.style.display='block';msg.style.color='#1A7A4A';msg.textContent='✅ تم تغيير كلمة المرور';
   document.getElementById('cp-old').value='';document.getElementById('cp-new1').value='';document.getElementById('cp-new2').value='';
 }
@@ -9104,7 +9145,7 @@ function openFieldMsg(repId, repName){
   document.getElementById('fmsg-rep-name').textContent = '💬 رسالة لـ ' + repName;
   document.getElementById('fmsg-text').value = '';
   document.getElementById('fmsg-ok').style.display = 'none';
-  openModal('modal-field-msg');
+  document.getElementById('modal-field-msg').classList.add('active');
 }
 
 async function sendFieldMsg(){
