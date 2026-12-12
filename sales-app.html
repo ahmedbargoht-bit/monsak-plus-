@@ -3109,22 +3109,60 @@ async function sbGet(table, params={}, opts={}){
 // Supabase/PostgREST بيرجع بحد أقصى 1000 صف في أي طلب واحد حتى لو الـ limit المطلوب أكبر —
 // أي زيادة عن كده بتتقطع بصمت من غير أي error. دالة عامة بتاخد URL كامل جاهز (مبني بفلاتر ديناميكية)
 // وبتجيب كل الصفحات مع بعض بدل الاعتماد على limit ثابت.
-async function sbFetchAll(baseUrl, headers){
+// meta اختيارى (مش مطلوب للتوافق): لو اتبعت بيتكتب فيه failed/capped/rows/requests
+// عشان الشاشة تعرف تقول "التحميل اتقطع" بدل ما تعرض أرقام ناقصة في صمت.
+async function sbFetchAll(baseUrl, headers, meta){
   const H = headers || {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
   const pageSize=1000, hardCap=50000;
-  let all=[], offset=0;
+  let all=[], offset=0, failed=false, capped=false, requests=0;
   while(offset<hardCap){
     const sep = baseUrl.includes('?') ? '&' : '?';
     try{
+      requests++;
       const r = await fetch(`${baseUrl}${sep}limit=${pageSize}&offset=${offset}`,{headers:H});
-      const page = r.ok ? await r.json().catch(()=>[]) : [];
-      if(!Array.isArray(page) || !page.length) break;
+      if(!r.ok){ failed=true; break; }
+      const page = await r.json().catch(()=>null);
+      if(!Array.isArray(page)){ failed=true; break; }
+      if(!page.length) break;
       all = all.concat(page);
       if(page.length < pageSize) break;
       offset += pageSize;
-    }catch(e){ break; }
+      if(offset >= hardCap) capped = true;   // آخر صفحة كانت كاملة والسقف هو اللي وقفنا
+    }catch(e){ failed=true; break; }
   }
+  if(meta){ meta.failed=failed; meta.capped=capped; meta.rows=all.length; meta.requests=requests; }
   return all;
+}
+
+// ══ تحذير التحميل المقطوع ══════════════════════════════════════
+// كل قراءة بقت بتاخد meta من sbFetchAll. لو failed أو capped بنقولها بصوت عالى:
+// توست (نفس warnIncomplete بتاع sbGuard) + بانر ثابت فوق التاب نفسه، عشان محدش
+// يفتكر إن الأرقام كاملة وهي ناقصة.
+function sbCutMsg(meta, what){
+  if(!meta || (!meta.failed && !meta.capped)) return '';
+  return meta.capped
+    ? `تحميل ${what} وقف عند سقف 50,000 صف — ضيّق الفترة الزمنية`
+    : `تحميل ${what} اتقطع قبل ما يخلص (${meta.rows||0} صف وصل)`;
+}
+function sbCutWarn(meta, what){
+  const msg = sbCutMsg(meta, what);
+  if(!msg) return;
+  try{ if(typeof window.sbGuardWarn === 'function') window.sbGuardWarn(msg); }catch(e){}
+}
+function sbCutShow(panelId, meta, what){
+  const msg = sbCutMsg(meta, what);
+  const panel = document.getElementById('panel-'+panelId);
+  const old = document.getElementById('sb-cut-'+panelId);
+  if(old) old.remove();
+  if(!msg) return;
+  sbCutWarn(meta, what);
+  if(!panel) return;
+  const d = document.createElement('div');
+  d.id = 'sb-cut-'+panelId;
+  d.setAttribute('role','alert');
+  d.style.cssText = 'background:#FFFBEB;border:1px solid #FCD34D;border-right:4px solid #B45309;border-radius:10px;padding:10px 12px;margin:8px 10px;font-size:12px;font-weight:700;color:#92400E;line-height:1.8;direction:rtl';
+  d.textContent = `⚠️ ${msg} — الأرقام اللي على الشاشة ناقصة ومش كاملة`;
+  panel.insertBefore(d, panel.firstChild);
 }
 
 async function sbPost(table, data){
@@ -3244,12 +3282,12 @@ async function syncBranchesFromDB(){
   try{
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
     // جيب كل الفروع النشطة من branches (بدون أي كاش، نفس مصدر التنسيق)
-    const res = await fetch(
-      `${SUPABASE_URL}/rest/v1/branches?status=eq.active&select=branch_name,route,grp&order=branch_name.asc&limit=5000`,
-      {headers:H, cache:'no-store'}
+    const _syncBrMeta={};
+    const rows = await sbFetchAll(
+      `${SUPABASE_URL}/rest/v1/branches?status=eq.active&select=branch_name,route,grp&order=branch_name.asc`,
+      H, _syncBrMeta
     );
-    if(!res.ok) return false;
-    const rows = await res.json();
+    sbCutWarn(_syncBrMeta, 'الفروع');
     if(!Array.isArray(rows) || !rows.length) return false;
 
     // بناء map: route → { grp, branches[] }
@@ -3561,6 +3599,7 @@ async function loadSplashAlerts(){
   if(!grps){ if(alertsEl) alertsEl.innerHTML=''; return; }
 
   try{
+    const _spMeta={};
     const [rets, miss, prods] = await Promise.all([
       // مرتجعات جديدة اليوم
       fetch(`${SUPABASE_URL}/rest/v1/returns?grp=in.(${grps})&status=eq.new&select=id`,
@@ -3569,10 +3608,10 @@ async function loadSplashAlerts(){
       fetch(`${SUPABASE_URL}/rest/v1/missing?grp=in.(${grps})&created_at=gte.${today}T00:00:00&select=id`,
         {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]),
       // أصناف قرب انتهاء الصلاحية
-      fetch(`${SUPABASE_URL}/rest/v1/products?grp=in.(${grps})&select=snf,date_shelf,months_shelf,date_stock,months_stock&order=created_at.desc&limit=500`,
-        {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]),
+      sbFetchAll(`${SUPABASE_URL}/rest/v1/products?grp=in.(${grps})&select=snf,date_shelf,months_shelf,date_stock,months_stock&order=created_at.desc`,null,_spMeta),
     ]);
 
+    sbCutWarn(_spMeta, 'أصناف الصلاحية');
     const retCount  = Array.isArray(rets) ? rets.length : 0;
     const missCount = Array.isArray(miss) ? miss.length : 0;
 
@@ -3637,8 +3676,9 @@ async function pbMatchTargetClients(targetClients, myBranches){
   try{
     if(window._pbLinkedMapCache === undefined){
       const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
-      const r = await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`,{headers:H});
-      window._pbLinkedMapCache = r.ok ? await r.json().catch(()=>[]) : [];
+      const _pbMeta={};
+      window._pbLinkedMapCache = await sbFetchAll(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name`,H,_pbMeta);
+      sbCutWarn(_pbMeta, 'ربط الفروع بالعملاء');
     }
     const map = window._pbLinkedMapCache||[];
     const linked = new Set(map.filter(m=>targetClients.includes(m.client_name)).map(m=>m.branch_name));
@@ -4216,8 +4256,9 @@ async function rbEnsureBranchClientMap(){
   if(Array.isArray(window._pbLinkedMapCache) && window._pbLinkedMapCache.length) return window._pbLinkedMapCache;
   try{
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`,{headers:H});
-    window._pbLinkedMapCache = r.ok ? await r.json().catch(()=>[]) : [];
+    const _pbMeta2={};
+    window._pbLinkedMapCache = await sbFetchAll(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name`,H,_pbMeta2);
+    sbCutWarn(_pbMeta2, 'ربط الفروع بالعملاء');
   }catch(e){ if(!Array.isArray(window._pbLinkedMapCache)) window._pbLinkedMapCache = []; }
   return window._pbLinkedMapCache;
 }
@@ -5405,8 +5446,9 @@ async function rbShareRepInventory(rep){
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
     // تسليم التالف لإدارة التوالف (rep_damaged_handovers) مش بيتسجل كصف هنا رغم إنه بيتخصم من
     // الرصيد — لأنه أصلاً مش موجود في عربية المندوب فمالوش داعي يظهر كـ"حركة جرد" للعربية نفسها
-    const invRes = await fetch(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=eq.${encodeURIComponent(rep)}&order=created_at.desc&limit=500&select=snf,counted_qty,counted_valid_qty,counted_returned_qty,computed_qty,diff,resolved,created_at`, {headers:H, cache:'no-store'});
-    const invRows = invRes.ok ? await invRes.json() : [];
+    const _invMeta={};
+    const invRows = await sbFetchAll(`${SUPABASE_URL}/rest/v1/rep_car_inventory?rep_name=eq.${encodeURIComponent(rep)}&order=created_at.desc&select=snf,counted_qty,counted_valid_qty,counted_returned_qty,computed_qty,diff,resolved,created_at`, H, _invMeta);
+    sbCutWarn(_invMeta, 'سجل الجرد');
     rows = (invRows||[]).sort((a,b)=> new Date(b.created_at)-new Date(a.created_at));
   }catch(e){ rows = []; }
 
@@ -5498,10 +5540,11 @@ async function loadDashData(grp){
   if(!grpStr) return;
   const today = localDateStr(new Date());
 
+  const _dashMeta={};
   const [products, returns_, missing_, orders_] = await Promise.all([
-    fetch(`${SUPABASE_URL}/rest/v1/products?grp=in.(${grpStr})&select=id,name,grp,branch,snf,created_at&created_at=gte.${today.slice(0,8)}01&order=created_at.desc&limit=50000`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.json()).catch(()=>[]),
-    fetch(`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&grp=in.(${grpStr})&select=*&created_at=gte.${today.slice(0,8)}01&order=created_at.desc&limit=50000`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.json()).catch(()=>[]),
-    fetch(`${SUPABASE_URL}/rest/v1/missing?grp=in.(${grpStr})&select=*&created_at=gte.${today.slice(0,8)}01&order=created_at.desc&limit=50000`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.json()).catch(()=>[]),
+    sbFetchAll(`${SUPABASE_URL}/rest/v1/products?grp=in.(${grpStr})&select=id,name,grp,branch,snf,created_at&created_at=gte.${today.slice(0,8)}01&order=created_at.desc`,null,_dashMeta),
+    sbFetchAll(`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&grp=in.(${grpStr})&select=*&created_at=gte.${today.slice(0,8)}01&order=created_at.desc`,null,_dashMeta),
+    sbFetchAll(`${SUPABASE_URL}/rest/v1/missing?grp=in.(${grpStr})&select=*&created_at=gte.${today.slice(0,8)}01&order=created_at.desc`,null,_dashMeta),
     Promise.resolve([]), // orders — اتلغت (الجدول فاضي)
   ]);
 
@@ -5509,6 +5552,7 @@ async function loadDashData(grp){
   const r=Array.isArray(returns_)?returns_:[];
   const m=Array.isArray(missing_)?missing_:[];
   const o=Array.isArray(orders_)?orders_:[];
+  sbCutShow('dash', _dashMeta, 'بيانات الشهر');
 
   document.getElementById('ds-products').textContent=p.length;
   document.getElementById('ds-returns').textContent=r.length;
@@ -6854,18 +6898,19 @@ async function loadMovement() {
   if (to)   url += `&snapshot_date=lte.${to}`;
   if (route !== 'all') url += `&route=eq.${encodeURIComponent(route)}`;
 
-  const res = await fetch(url, { headers: H });
-  let rows = res.ok ? await res.json() : [];
+  const _movA = {}, _movB = {};
+  let rows = await sbFetchAll(url, H, _movA);
   if (!Array.isArray(rows)) rows = [];
 
   // جيب snapshot قبل الفترة لكل (branch, snf) عشان نعرف رصيد أول الفترة
   let beforeRows = [];
   if (from && rows.length) {
-    const bUrl = `${SUPABASE_URL}/rest/v1/product_snapshots?grp=in.(${grps.join(',')})&snapshot_date=lt.${from}&select=branch,snf,total_qty,snapshot_date&order=snapshot_date.desc&limit=5000`;
-    const bRes = await fetch(bUrl, { headers: H });
-    beforeRows = bRes.ok ? await bRes.json() : [];
+    const bUrl = `${SUPABASE_URL}/rest/v1/product_snapshots?grp=in.(${grps.join(',')})&snapshot_date=lt.${from}&select=branch,snf,total_qty,snapshot_date&order=snapshot_date.desc`;
+    beforeRows = await sbFetchAll(bUrl, H, _movB);
     if (!Array.isArray(beforeRows)) beforeRows = [];
   }
+  // لو أي واحدة من القراءتين اتقطعت، الأرصدة والحركة على الشاشة ناقصة — نقولها
+  sbCutShow('products', (_movA.failed||_movA.capped) ? _movA : ((_movB.failed||_movB.capped) ? _movB : null), 'حركة المخزون');
 
   if (!rows.length) {
     tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;padding:2rem;color:#aaa">لا توجد بيانات في هذه الفترة</td></tr>';
@@ -7490,14 +7535,16 @@ async function loadReturns(){
     if(!from) return loadReturns();
   }
 
-  let url=`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&grp=in.(${grps.join(',')})&select=*&order=created_at.desc&limit=500`;
+  // مفيش limit ثابت هنا (كان 500): sbFetchAll بيجيب كل الصفحات، ولو التحميل اتقطع بنقوله بصوت عالى
+  let url=`${SUPABASE_URL}/rest/v1/returns?superseded_at=is.null&grp=in.(${grps.join(',')})&select=*&order=created_at.desc`;
   url+=`&created_at=gte.${from}T00:00:00&created_at=lte.${to}T23:59:59`;
   if(branch!=='all') url+=`&branch=eq.${encodeURIComponent(branch)}`;
   if(pullStatus==='pending') url+=`&pulled=eq.false`;
   if(pullStatus==='pulled')  url+=`&pulled=eq.true`;
 
-  const res=await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-  let data=await res.json(); if(!Array.isArray(data)) data=[];
+  const _retMeta={};
+  let data=await sbFetchAll(url,null,_retMeta); if(!Array.isArray(data)) data=[];
+  sbCutShow('returns', _retMeta, 'المرتجعات');
 
   // فلتر خط السير
   if(route!=='all'){
@@ -7744,14 +7791,15 @@ async function loadMissing(){
   }
 
   // بناء URL
-  let url = `${SUPABASE_URL}/rest/v1/missing?grp=in.(${grps.join(',')})&select=*&order=created_at.desc&limit=1000`;
+  let url = `${SUPABASE_URL}/rest/v1/missing?grp=in.(${grps.join(',')})&select=*&order=created_at.desc`;
   url += `&created_at=gte.${from}T00:00:00&created_at=lte.${to}T23:59:59`;
   if(branch !== 'all') url += `&branch=eq.${encodeURIComponent(branch)}`;
   if(statusFilter === 'pending') url += `&delivered=eq.false`;
   if(statusFilter === 'done')    url += `&delivered=eq.true`;
 
-  const res  = await fetch(url, {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-  let data   = await res.json(); if(!Array.isArray(data)) data=[];
+  const _missMeta={};
+  let data   = await sbFetchAll(url, null, _missMeta); if(!Array.isArray(data)) data=[];
+  sbCutShow('missing', _missMeta, 'النواقص');
 
   // فلتر خط السير من جانب العميل
   if(route !== 'all'){
@@ -9044,15 +9092,17 @@ async function loadFieldPanel(){
   const reps = Array.isArray(allReps) ? allReps.filter(r=>staffReps.some(s=>s.name===r.name)) : [];
 
   // جلب بيانات اليوم للمناديب
+  const _fldMeta={};
   const [prods,rets,miss] = await Promise.all([
-    fetch(`${SUPABASE_URL}/rest/v1/products?select=name,branch,created_at&created_at=gte.${date}T00:00:00&created_at=lte.${date}T23:59:59&limit=2000`,{headers:H}).then(r=>r.json()).catch(()=>[]),
-    fetch(`${SUPABASE_URL}/rest/v1/returns?select=name,branch,qty,created_at&created_at=gte.${date}T00:00:00&created_at=lte.${date}T23:59:59&limit=1000`,{headers:H}).then(r=>r.json()).catch(()=>[]),
-    fetch(`${SUPABASE_URL}/rest/v1/missing?select=name,branch,status,created_at&created_at=gte.${date}T00:00:00&created_at=lte.${date}T23:59:59&limit=1000`,{headers:H}).then(r=>r.json()).catch(()=>[]),
+    sbFetchAll(`${SUPABASE_URL}/rest/v1/products?select=name,branch,created_at&created_at=gte.${date}T00:00:00&created_at=lte.${date}T23:59:59`,H,_fldMeta),
+    sbFetchAll(`${SUPABASE_URL}/rest/v1/returns?select=name,branch,qty,created_at&created_at=gte.${date}T00:00:00&created_at=lte.${date}T23:59:59`,H,_fldMeta),
+    sbFetchAll(`${SUPABASE_URL}/rest/v1/missing?select=name,branch,status,created_at&created_at=gte.${date}T00:00:00&created_at=lte.${date}T23:59:59`,H,_fldMeta),
   ]);
 
   const pa=Array.isArray(prods)?prods:[];
   const ra=Array.isArray(rets)?rets:[];
   const ma=Array.isArray(miss)?miss:[];
+  sbCutShow('field', _fldMeta, 'بيانات اليوم');
 
   // فلترة إضافية حسب المجموعة المختارة (grp) إن وجدت
   const filteredReps = grp!=='all' ? reps.filter(r=>r.grp===grp) : reps;
@@ -9263,10 +9313,12 @@ async function aiGetVisits(from, to, grp){
 }
 
 async function aiGetOrders(from, to, grp){
-  let url = `${SUPABASE_URL}/rest/v1/orders?select=*&created_at=gte.${from}&created_at=lte.${to}T23:59:59&limit=1000`;
+  let url = `${SUPABASE_URL}/rest/v1/orders?select=*&created_at=gte.${from}&created_at=lte.${to}T23:59:59`;
   if(grp!=='all') url += `&grp=eq.${grp}`;
-  const res = await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-  return res.ok ? await res.json() : [];
+  const _aiOrdMeta={};
+  const rows = await sbFetchAll(url, null, _aiOrdMeta);
+  sbCutShow('ai', _aiOrdMeta, 'طلبات البيع');
+  return rows;
 }
 
 async function aiGetUsers(){
@@ -10110,13 +10162,15 @@ async function tgtLoadData(){
       const encReps = allRepNames.map(n=>encodeURIComponent(n)).join(',');
 
       // 3) جيب المبيعات والمرتجعات
+      const _tgtMeta={};
       const [salesRes, retRes] = await Promise.all([
-        fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${encReps})&delivery_date=gte.${monthStart}&delivery_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,delivery_date&limit=10000`,{headers:H}),
-        fetch(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encReps})&return_date=gte.${monthStart}&return_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,return_date&limit=5000`,{headers:H}),
+        sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${encReps})&delivery_date=gte.${monthStart}&delivery_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,delivery_date`,H,_tgtMeta),
+        sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${encReps})&return_date=gte.${monthStart}&return_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,return_date`,H,_tgtMeta),
       ]);
 
-      const salesData = salesRes.ok ? await salesRes.json() : [];
-      const retData   = retRes.ok   ? await retRes.json()   : [];
+      const salesData = Array.isArray(salesRes) ? salesRes : [];
+      const retData   = Array.isArray(retRes)   ? retRes   : [];
+      sbCutShow('target', _tgtMeta, 'المبيعات والمرتجعات الشهرية');
 
       const tgtByRep   = {}; tgtData.forEach(t=>{ tgtByRep[t.rep_name]=(tgtByRep[t.rep_name]||0)+(t.target_amount||0); });
       const salesByRep = {}; salesData.forEach(s=>{ salesByRep[s.rep_name]=(salesByRep[s.rep_name]||0)+((s.total_net||0)-(s.total_tax||0)); });
@@ -10244,15 +10298,17 @@ async function tgtLoadData(){
         (d||[]).forEach(t=>{ if(!_tgtNames.has(t.rep_name)){ _tgtNames.add(t.rep_name); _tgtAll.push(t); } });
       }
 
+      const _tgtSupMeta={};
       const [tgtRes, salesRes, retRes] = await Promise.all([
         Promise.resolve({ok:true, _data:_tgtAll, json(){ return Promise.resolve(this._data); }}),
-        fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${repsList.map(r=>encodeURIComponent(r.name)).join(',')})&delivery_date=gte.${monthStart}&delivery_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,delivery_date&limit=5000`,{headers:H}),
-        fetch(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${repsList.map(r=>encodeURIComponent(r.name)).join(',')})&return_date=gte.${monthStart}&return_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,return_date&limit=2000`,{headers:H}),
+        sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=in.(${repsList.map(r=>encodeURIComponent(r.name)).join(',')})&delivery_date=gte.${monthStart}&delivery_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,delivery_date`,H,_tgtSupMeta),
+        sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=in.(${repsList.map(r=>encodeURIComponent(r.name)).join(',')})&return_date=gte.${monthStart}&return_date=lte.${dateTo}&deleted_at=is.null&select=rep_name,total_net,total_tax,return_date`,H,_tgtSupMeta),
       ]);
 
       const tgtData   = tgtRes.ok   ? await tgtRes.json()   : [];
-      const salesData = salesRes.ok ? await salesRes.json() : [];
-      const retData   = retRes.ok   ? await retRes.json()   : [];
+      const salesData = Array.isArray(salesRes) ? salesRes : [];
+      const retData   = Array.isArray(retRes)   ? retRes   : [];
+      sbCutShow('target', _tgtSupMeta, 'المبيعات والمرتجعات الشهرية');
 
       const tgtMap   = {}; tgtData.forEach(t=>{ tgtMap[t.rep_name]=t; });
       const salesMap = {}; salesData.forEach(s=>{ salesMap[s.rep_name]=(salesMap[s.rep_name]||0)+((s.total_net||0)-(s.total_tax||0)); });
@@ -11541,10 +11597,11 @@ async function openSppNewPlan(){
 
   // جيب الفروع بمجموعة المشرف فقط
   try{
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp&status=eq.active&order=route.asc&limit=1000${grpFilter}`,
-      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-    if(res.ok){
-      const data = await res.json();
+    const _sppBrMeta={};
+    const data = await sbFetchAll(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp&status=eq.active&order=route.asc${grpFilter}`,
+      null, _sppBrMeta);
+    sbCutShow('plans-plus', _sppBrMeta, 'الفروع');
+    if(Array.isArray(data)){
       _sppBranchesMap = {};
       data.forEach(b=>{
         if(b.route && b.branch_name){
@@ -11595,9 +11652,10 @@ async function openSppNewPlan(){
         // جيب الفروع لكل المجموعات المجمّعة
         const allGrps = [...new Set(sups.flatMap(s=>_sppSupGroupsCache[s.name]||[]))];
         if(allGrps.length){
-          const br = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp&status=eq.active&grp=in.(${allGrps.join(',')})&order=route.asc&limit=5000`,{headers:H2});
-          if(br.ok){
-            const bdata = await br.json();
+          const _sppBr2Meta={};
+          const bdata = await sbFetchAll(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp&status=eq.active&grp=in.(${allGrps.join(',')})&order=route.asc`,H2,_sppBr2Meta);
+          sbCutShow('plans-plus', _sppBr2Meta, 'الفروع');
+          if(Array.isArray(bdata)){
             // ابنِ cache لكل مشرف
             sups.forEach(s=>{
               const sg = _sppSupGroupsCache[s.name]||[];
@@ -11667,12 +11725,14 @@ async function sppAutoCalcManagerTarget(){
   const month = from.slice(0,7);
   const H2 = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
   try{
+    const _sppTgtMeta={};
     const [repsRes, tgtRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/users?role=eq.sales&level=eq.rep&status=eq.active&select=name,supervisors&limit=500`,{headers:H2}),
-      fetch(`${SUPABASE_URL}/rest/v1/rep_targets?month=eq.${month}&select=rep_name,target_amount,work_days&limit=1000`,{headers:H2})
+      sbFetchAll(`${SUPABASE_URL}/rest/v1/rep_targets?month=eq.${month}&select=rep_name,target_amount,work_days`,H2,_sppTgtMeta)
     ]);
     const repsAll = repsRes.ok ? await repsRes.json() : [];
-    const tgtAll  = tgtRes.ok  ? await tgtRes.json()  : [];
+    const tgtAll  = Array.isArray(tgtRes) ? tgtRes : [];
+    sbCutShow('plans-plus', _sppTgtMeta, 'أهداف الشهر');
     const tgtMap = {}; let wd = 26;
     tgtAll.forEach(t=>{ tgtMap[t.rep_name]=(+t.target_amount||0); if(t.work_days) wd=t.work_days; });
 
@@ -13331,13 +13391,15 @@ async function yawmLoad(){
   }
 
   try{
+    const _ywMeta={};
     const [dels, rets] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?delivery_date=eq.${date}${repFilter}&deleted_at=is.null&select=*&order=created_at.desc&limit=1000`,{headers:H}).then(r=>r.ok?r.json():[]),
-      fetch(`${SUPABASE_URL}/rest/v1/sales_returns?return_date=eq.${date}${repFilter}&deleted_at=is.null&select=*&order=created_at.desc&limit=1000`,{headers:H}).then(r=>r.ok?r.json():[]),
+      sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_deliveries?delivery_date=eq.${date}${repFilter}&deleted_at=is.null&select=*&order=created_at.desc`,H,_ywMeta),
+      sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_returns?return_date=eq.${date}${repFilter}&deleted_at=is.null&select=*&order=created_at.desc`,H,_ywMeta),
     ]);
 
     _yawmDels = Array.isArray(dels) ? dels : [];
     _yawmRets = Array.isArray(rets) ? rets : [];
+    sbCutShow('yawm', _ywMeta, 'مبيعات ومرتجعات اليوم');
   }catch(e){
     _yawmDels = []; _yawmRets = [];
     console.error('yawmLoad error',e);
