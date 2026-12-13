@@ -66614,14 +66614,31 @@ async function peLoad(){
 }
 // ── فلاتر فروع الشركة والمجموعات (اختيار متعدد بمربعات) ──
 PE.sel={br:new Set(), grp:new Set()};
+// فروع المجموعة الرئيسية وحصتها في كل فرع — من v_sfc_home: [branch, grp, vs]
+// ok=false يعني الدالة لسه بترجّع (branch,grp) بس → السلوك القديم زي ما هو
+function peHomeMap(){
+  const first={}, vs={}, tot={}; let ok=true, n=0;
+  (PE.data?.home||[]).forEach(r=>{ const b=r[0], g=r[1], v=r[2];
+    if(!g||!b) return;
+    n++;
+    if(!first[g]) first[g]=b;
+    if(v==null || !isFinite(+v)) ok=false;
+    (vs[g]=vs[g]||{})[b]=(vs[g][b]||0)+Math.max(0,+v||0);
+  });
+  Object.keys(vs).forEach(g=>{ tot[g]=Object.values(vs[g]).reduce((a,b)=>a+b,0); });
+  return {first, vs, tot, ok: ok && n>0};
+}
 function peOpts(key){
   const rows=PE.data?.cur||[];
   if(key==='br') return [...new Set(rows.map(r=>r[0]).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar')).map(v=>({v,l:v}));
-  // المجموعات: اللي ليها بيع في فروع الشركة المختارة (أو هدف وفرعها الأساسي مختار)
-  const home={}; (PE.data?.home||[]).forEach(([b,g])=>{ if(!home[g]) home[g]=b; });
-  const sb=PE.sel.br, set=new Set();
+  // المجموعات: اللي ليها بيع في فروع الشركة المختارة، أو ليها حصة حقيقية في أي فرع مختار (مش بس فرعها الأول)
+  const HM=peHomeMap(), sb=PE.sel.br, set=new Set();
   rows.forEach(r=>{ if(r[1] && (!sb.size||sb.has(r[0]))) set.add(r[1]); });
-  (PE.data?.tg||[]).forEach(t=>{ const g=t[3]; if(g && (!sb.size||sb.has(home[g]))) set.add(g); });
+  (PE.data?.tg||[]).forEach(t=>{ const g=t[3]; if(!g) return;
+    if(!sb.size){ set.add(g); return; }
+    if(HM.ok && HM.tot[g]>0){ if([...sb].some(b=>HM.vs[g][b]>0)) set.add(g); }
+    else if(sb.has(HM.first[g])) set.add(g);
+  });
   return [...set].map(v=>({v,l:peGrpLbl(v)})).sort((a,b)=>a.l.localeCompare(b.l,'ar'));
 }
 function peFillBranches(){
@@ -66694,20 +66711,35 @@ function peCompute(){
     const s=a<P.from?P.from:a, e=b>P.to?P.to:b; if(e<s) return 0; return (Math.round((e-s)/864e5)+1)/b.getDate(); };
   const gT={}; const unmapped=[];
   (D.tg||[]).forEach(([m,rep,amt,g])=>{ const v=(+amt||0)*fac(m); if(!v) return; if(!g){ unmapped.push({m,rep,v}); return; } gT[g]=(gT[g]||0)+v; });
-  // المجموعة ← فرع الشركة (الفرع الأساسي للمجموعة)
-  const home={}; (D.home||[]).forEach(([b,g])=>{ if(!home[g]) home[g]=b; });
-  // الأهداف بتتفلتر بنفس اختيار المجموعات وفروع الشركة
-  Object.keys(gT).forEach(g=>{ if((SG.size && !SG.has(g)) || (SB.size && !SB.has(home[g]))) delete gT[g]; });
-  Object.values(L.grp).forEach(e=>{ if(gT[e.k]!=null) e.tg=gT[e.k]; });
+  // المجموعة ← فروع الشركة الرئيسية (v_sfc_home) وحصتها الحقيقية في كل فرع
+  const HM=peHomeMap(), home=HM.first;
+  // الهدف الكامل gT يفضل زي ما هو، وgTSel = نصيبه من الفروع المختارة بس
+  const gTSel={};
+  Object.keys(gT).forEach(g=>{
+    if(SG.size && !SG.has(g)) return;
+    let sh=1;
+    if(SB.size){
+      if(HM.ok && HM.tot[g]>0){ sh=0; SB.forEach(b=>{ if(HM.vs[g][b]>0) sh+=HM.vs[g][b]/HM.tot[g]; }); if(!(sh>0)) return; }
+      else if(!SB.has(home[g])) return;   // توافق للخلف: الدالة لسه بترجّع فرع واحد
+    }
+    gTSel[g]=gT[g]*sh;
+  });
+  Object.values(L.grp).forEach(e=>{ if(gTSel[e.k]!=null) e.tg=gTSel[e.k]; });
   // مجموعات ليها هدف ومالهاش بيع في الفترة/الفرع ده — تظهر برضه (محقق 0%)
-  Object.keys(gT).forEach(g=>{ const b=home[g]||'—'; if(!L.grp[g]){ const e=get('grp',g,peGrpLbl(g),b); e.tg=gT[g]; } });
-  Object.values(L.br).forEach(e=>{ let t=null; Object.keys(gT).forEach(g=>{ if((home[g]||'')===e.k){ t=(t||0)+gT[g]; } }); e.tg=t; });
+  Object.keys(gTSel).forEach(g=>{ const b=home[g]||'—'; if(!L.grp[g]){ const e=get('grp',g,peGrpLbl(g),b); e.tg=gTSel[g]; } });
+  // فروع الشركة: هدف المجموعة الكامل بيتوزع على كل فروعها الرئيسية بنسبة حصتها الحقيقية فيه
+  Object.values(L.br).forEach(e=>{ e.tg=null; });
+  Object.keys(gTSel).forEach(g=>{
+    if(HM.ok && HM.tot[g]>0){ Object.keys(HM.vs[g]).forEach(b=>{ const e=L.br[b]; if(e) e.tg=(e.tg||0)+gT[g]*HM.vs[g][b]/HM.tot[g]; }); }
+    else { const e=home[g]&&L.br[home[g]]; if(e) e.tg=(e.tg||0)+gT[g]; }
+  });
+  Object.values(L.br).forEach(e=>{ if(!(e.tg>0)) e.tg=null; });
   // خط السير = هدف المجموعة × نصيبه من صافي المجموعة السنة اللي فاتت (ولو مفيش: من صافي الفترة)
   const gLy={}, gCur={};
   Object.values(L.route).forEach(e=>{ const g=e.k.split('|')[0]; gLy[g]=(gLy[g]||0)+Math.max(0,e.lvs-e.lvr); gCur[g]=(gCur[g]||0)+Math.max(0,e.vs-e.vr); });
-  Object.values(L.route).forEach(e=>{ const g=e.k.split('|')[0]; if(gT[g]==null) return;
+  Object.values(L.route).forEach(e=>{ const g=e.k.split('|')[0]; if(gTSel[g]==null) return;
     const sh = gLy[g]>0 ? Math.max(0,e.lvs-e.lvr)/gLy[g] : (gCur[g]>0 ? Math.max(0,e.vs-e.vr)/gCur[g] : 0);
-    e.tg=gT[g]*sh; });
+    e.tg=gTSel[g]*sh; });
 
   let tot={vs:0,vr:0,vst:0,vrt:0,lvs:0,lvr:0,tg:0,dchk:0,dinv:0};
   Object.values(L.grp).forEach(e=>{ tot.vs+=e.vs; tot.vr+=e.vr; tot.vst+=e.vst; tot.vrt+=e.vrt; tot.lvs+=e.lvs; tot.lvr+=e.lvr; tot.tg+=(e.tg||0); tot.dchk+=(e.dchk||0); tot.dinv+=(e.dinv||0); });
