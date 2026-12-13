@@ -1941,12 +1941,12 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
       const PRV = 'private_chains_cairo,private_chains_giza,private_cairo'; // المفاتيح الجديدة + القديمة
       const grpExclude = encodeURIComponent('(hyper,'+PRV+')');
       const [brTahhan, brPrivate, brClient, sales, repMob, repFix, repKey, sup] = await Promise.all([
-        // سلاسل الطحان (هايبر) — grp=hyper
-        fetch(`${URL}/rest/v1/branches?grp=eq.hyper&status=eq.active&select=id`, {headers:H}),
+        // سلاسل الطحان (هايبر) — grp=hyper — من كاش الفروع (قراءة واحدة في الجلسة)
+        mtBrRows({grp:'eq.hyper', status:'eq.active'}),
         // أسواق خاصة — grp=private_cairo
-        fetch(`${URL}/rest/v1/branches?grp=in.(${PRV})&status=eq.active&select=id`, {headers:H}),
+        mtBrRows({grp:`in.(${PRV})`, status:'eq.active'}),
         // فروع العملاء — باقي المناطق
-        fetch(`${URL}/rest/v1/branches?grp=not.in.(hyper,${PRV})&status=eq.active&select=id`, {headers:H}),
+        mtBrRows({grp:`not.in.(hyper,${PRV})`, status:'eq.active'}),
         // مناديب فعليين — role=sales & active
         fetch(`${URL}/rest/v1/users?role=eq.sales&status=eq.active&select=id`, {headers:H}),
         // منسقين متحرك (بستثني تحت التعيين)
@@ -1958,9 +1958,9 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
         // مشرفين
         fetch(`${URL}/rest/v1/users?role=eq.supervisor&status=eq.active&select=id`, {headers:H}),
       ]);
-      setVal('ls-tahhan', parseCount(brTahhan));
-      setVal('ls-private', parseCount(brPrivate));
-      setVal('ls-client',  parseCount(brClient));
+      setVal('ls-tahhan', String(brTahhan.length));
+      setVal('ls-private', String(brPrivate.length));
+      setVal('ls-client',  String(brClient.length));
       setVal('ls-sales',   parseCount(sales));
       setVal('ls-mob',     parseCount(repMob));
       setVal('ls-fix',     parseCount(repFix));
@@ -1968,7 +1968,10 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
       setVal('ls-sup',     parseCount(sup));
     } catch(e){ console.warn('login stats error',e); }
   }
-  loadLoginStats();
+  // v5.23: كاش الفروع (mtBrRows) بيتعرّف في سكربت اللوحة اللي بعد السكربت ده،
+  // فلازم نستنى تحميل الصفحة كلها بدل ما ننادي فورًا (كان بيرمي mtBrRows is not defined)
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', loadLoginStats);
+  else loadLoginStats();
 })();
 </script>
 
@@ -8743,7 +8746,14 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
                   <button class="btn btn-xs" style="background:#EDE0FF;color:#5B21B6" onclick="caRunAIInsights()" id="ca-ai-insights-btn"><i class="ti ti-sparkles"></i> تحليل الآن</button>
                   <button class="btn btn-xs" style="background:#DCFCE7;color:#166534" onclick="caRunAIRecommendations()" id="ca-ai-reco-btn"><i class="ti ti-bulb"></i> اقتراحات لعقد أقوى</button>
                 </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:11.5px;color:var(--text2)">
+                  <span>فترة الأصناف:</span>
+                  <input type="date" id="ca-ctx-from" onchange="caCtxRefresh()" style="padding:4px 6px;font-size:11.5px;width:135px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text-primary);font-family:Cairo,sans-serif"/>
+                  <span>—</span>
+                  <input type="date" id="ca-ctx-to" onchange="caCtxRefresh()" style="padding:4px 6px;font-size:11.5px;width:135px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text-primary);font-family:Cairo,sans-serif"/>
+                </div>
               </div>
+              <div id="ca-ctx-info" style="margin-top:8px;font-size:11.5px;color:var(--text2);line-height:1.8"></div>
               <div id="ca-ai-insights-result" style="display:none;margin-top:10px;padding:12px;background:var(--surface-2);border-radius:8px;font-size:13px;line-height:1.9;white-space:pre-wrap"></div>
               <div id="ca-ai-reco-result" style="display:none;margin-top:10px;padding:12px;background:#F0FDF4;border:1px solid #BBF7D0;border-radius:8px;font-size:13px;line-height:1.9;white-space:pre-wrap"></div>
             </div>
@@ -11262,6 +11272,7 @@ async function createBranchNew(){
       headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
       body:JSON.stringify(payload)
     });
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     if(res.ok){
       showCreateMsg('cb-msg',true,'✅ تم إنشاء الفرع بنجاح على Supabase!');
       document.getElementById('cb-name').value='';
@@ -11573,6 +11584,7 @@ async function syncBranchesMapToSupabase(){
         },
         body:JSON.stringify(chunk)
       });
+      mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
       if(res.ok) success+=chunk.length;
       else failed+=chunk.length;
     }catch(e){ failed+=chunk.length; }
@@ -11888,10 +11900,10 @@ async function sgLoad(){
     // (نفس منطق "المبيعات الفعلية" في sgRender اللي بيجمع كل sales[] من غير فلتر حالة)
     const [repRes, branchesRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/users?select=id,name,route,routes,grp,groups,supervisors,status&role=eq.sales&level=eq.rep&order=name.asc&limit=500`,{headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route&status=eq.active&limit=2000`,{headers:H}),
+      mtBrRows({status:'eq.active'}).catch(()=>[]),
     ]);
     const repData     = repRes.ok     ? await repRes.json()     : [];
-    const branchesRaw = branchesRes.ok? await branchesRes.json(): [];
+    const branchesRaw = Array.isArray(branchesRes) ? branchesRes : [];
 
     // بناء map: route → عدد الفروع
     const branchCountMap = {};
@@ -15000,8 +15012,12 @@ async function admRptFetch(){
   if(rep)    vUrl+=`&name=eq.${encodeURIComponent(rep)}`;
   if(from)   vUrl+=`&date=gte.${from}`;
   if(to)     vUrl+=`&date=lte.${to}`;
-  const vRes=await fetch(vUrl,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-  const visits=await vRes.json(); const vc=Array.isArray(visits)?visits.length:0;
+  // v5.23: كانت قراءة واحدة بلا limit → أول 1000 زيارة بس من 13,421. دلوقتي بترقيم صفحات،
+  // ولو صفحة فشلت الرقم بيطلع "—" مع mtFault بدل رقم ناقص واثق.
+  let visits=[], visitsFailed=false;
+  try{ visits = await fetchAllRows(vUrl, {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}, 1000, true); }
+  catch(e){ visitsFailed=true; visits=[]; mtFault('تقرير الإدارة','عدد الزيارات (visits)',e); }
+  const vc = visitsFailed ? '—' : (Array.isArray(visits)?visits.length:0);
 
   const fmt=d=>d?new Date(d).toLocaleDateString('en-US',{day:'2-digit',month:'2-digit',year:'numeric'}):'—';
   const meta={
@@ -15765,7 +15781,8 @@ async function adminCheckReturnsBadge(){
     const cr=(res.headers.get('content-range')||'').split('/')[1];
     let count;
     if(res.ok && cr && cr!=='*') count=+cr||0;
-    else { const r2=await fetch(`${SUPABASE_URL}/rest/v1/returns?status=eq.new${mtLiveQS('returns')}&select=id`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}); const d=await r2.json(); count=Array.isArray(d)?d.length:0; }
+    // v5.23: مسار الاحتياط ده كان بيقرأ بلا limit → 1000 بالكتير من 11,192، فالبادج كان بيقول 1000
+    else { const d=await fetchAllRows(`${SUPABASE_URL}/rest/v1/returns?status=eq.new${mtLiveQS('returns')}&select=id`,{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`},1000,true); count=Array.isArray(d)?d.length:0; }
     const badge=document.getElementById('nav-ret-badge');
     if(badge){badge.textContent=count;badge.style.display=count?'':'none';}
   }catch(e){ mtFault('بادج المرتجعات','عدد المرتجعات الجديدة',e); mtErrBadge('nav-ret-badge','قراءة العدد فشلت'); }
@@ -17686,6 +17703,156 @@ async function mtPeriodRows(fn, from, to){
   throw new Error(fn + ': تعدّى سقف الأمان ' + CAP + ' صف');
 }
 
+
+// ════════════════════════════════════════════════════════════════════
+// v5.23 — كاش الفروع وربط الفرع↔العميل (قرار المالك: قراءة مرة واحدة في الجلسة،
+// وإبطال فوري عند أي إضافة/تعديل/حذف — مش بمؤقت).
+// السبب: branches = 1,038 صف و branch_client_map = 1,030 صف، والاتنين فوق سقف الـ1000
+// بتاع PostgREST، فكل قراءة بلا ترقيم كانت بتاخد أول 1000 صف وتسيب الباقي من غير أي رسالة.
+//   • mtBrAll()/mtBcmAll()   — لودر واحد لكل جدول، بيقرأ بالصفحات (fetchAllRows strict)
+//   • mtBrRows()/mtBcmRows() — نفس فلاتر PostgREST القديمة، بس على الكاش بدل طلب جديد
+//   • mtBrInvalidate()/mtBcmInvalidate() — بتتنادى بعد كل كتابة على الجدولين
+// لو التحميل فشل: mtFault + استثناء، فالشاشة تعرض حالة الخطأ بدل قايمة فاضية.
+// ════════════════════════════════════════════════════════════════════
+let _MT_BR_CACHE = null, _MT_BR_LOADING = null;
+let _MT_BCM_CACHE = null, _MT_BCM_LOADING = null;
+function mtBrInvalidate(){ _MT_BR_CACHE = null; _MT_BR_LOADING = null; }
+function mtBcmInvalidate(){ _MT_BCM_CACHE = null; _MT_BCM_LOADING = null; }
+
+async function mtBrAll(){
+  if(_MT_BR_CACHE) return _MT_BR_CACHE;
+  if(_MT_BR_LOADING) return _MT_BR_LOADING;
+  const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
+  _MT_BR_LOADING = (async()=>{
+    try{
+      const rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/branches?select=*`, H, 1000, true);
+      _MT_BR_CACHE = Array.isArray(rows) ? rows : [];
+      return _MT_BR_CACHE;
+    }catch(err){
+      mtFault('الفروع','قائمة الفروع (branches)',err);
+      throw err;
+    }finally{ _MT_BR_LOADING = null; }
+  })();
+  return _MT_BR_LOADING;
+}
+async function mtBcmAll(){
+  if(_MT_BCM_CACHE) return _MT_BCM_CACHE;
+  if(_MT_BCM_LOADING) return _MT_BCM_LOADING;
+  const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
+  _MT_BCM_LOADING = (async()=>{
+    try{
+      const rows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/branch_client_map?select=*`, H, 1000, true);
+      _MT_BCM_CACHE = Array.isArray(rows) ? rows : [];
+      return _MT_BCM_CACHE;
+    }catch(err){
+      mtFault('ربط الفروع بالعملاء','قائمة ربط الفرع↔العميل (branch_client_map)',err);
+      throw err;
+    }finally{ _MT_BCM_LOADING = null; }
+  })();
+  return _MT_BCM_LOADING;
+}
+
+// in.(a,b,"c,d") → ['a','b','c,d'] — الفاصلة جوه علامات التنصيص مش فاصلة
+function _mtInList(v){
+  let str = String(v==null?'':v).trim();
+  if(str.charAt(0)==='(' && str.charAt(str.length-1)===')') str = str.slice(1,-1);
+  const out=[]; let cur=''; let quoted=false;
+  for(let i=0;i<str.length;i++){
+    const c=str.charAt(i);
+    if(quoted){
+      if(c==='\\' && i+1<str.length){ cur+=str.charAt(++i); continue; }
+      if(c==='"'){ quoted=false; continue; }
+      cur+=c;
+    } else if(c==='"'){ quoted=true; }
+    else if(c===','){ out.push(cur); cur=''; }
+    else cur+=c;
+  }
+  out.push(cur);
+  return out;
+}
+// like/ilike بنفس معنى PostgREST: * أي حاجة، ? حرف واحد
+function _mtLikeVal(cur, pat, ci){
+  const body = String(pat==null?'':pat).replace(/[.+^${}()|[\]\\]/g,'\\$1').replace(/\*/g,'.*').replace(/\?/g,'.');
+  let re;
+  try{ re = new RegExp('^'+body+'$', ci?'i':''); }catch(_){ return false; }
+  return re.test(String(cur==null?'':cur));
+}
+function _mtCmpNum(x){
+  if(x===null||x===undefined||x==='') return null;
+  const n = Number(x);
+  return isFinite(n) ? n : null;
+}
+function _mtCond(row, field, op, val){
+  const cur = row ? row[field] : undefined;
+  let neg = false;
+  let o = String(op||'eq');
+  if(o.indexOf('not.')===0){ neg = true; o = o.slice(4); }
+  let r;
+  switch(o){
+    case 'eq':  r = (cur!==null && cur!==undefined) && String(cur)===String(val); break;
+    case 'neq': r = (cur!==null && cur!==undefined) && String(cur)!==String(val); break;
+    case 'is':
+      if(String(val)==='null')       r = (cur===null || cur===undefined);
+      else if(String(val)==='true')  r = (cur===true || cur==='true');
+      else if(String(val)==='false') r = (cur===false || cur==='false');
+      else                           r = (cur===null || cur===undefined);
+      break;
+    case 'in':     r = (cur!==null && cur!==undefined) && _mtInList(val).some(x=>String(cur)===String(x)); break;
+    case 'like':   r = (cur!==null && cur!==undefined) && _mtLikeVal(cur, val, false); break;
+    case 'ilike':  r = (cur!==null && cur!==undefined) && _mtLikeVal(cur, val, true); break;
+    case 'gt': case 'gte': case 'lt': case 'lte': {
+      if(cur===null||cur===undefined){ r = false; break; }
+      const a=_mtCmpNum(cur), b=_mtCmpNum(val);
+      const c = (a!==null && b!==null) ? (a-b) : String(cur).localeCompare(String(val));
+      r = o==='gt' ? c>0 : o==='gte' ? c>=0 : o==='lt' ? c<0 : c<=0;
+      break;
+    }
+    default: r = true;
+  }
+  return neg ? !r : r;
+}
+function _mtSortRows(rows, order){
+  if(!order) return rows;
+  const keys = String(order).split(',').map(x=>x.trim()).filter(Boolean).map(x=>{
+    const parts = x.split('.');
+    return {f:parts[0], dir:(parts[1]||'asc').toLowerCase()==='desc' ? -1 : 1};
+  });
+  return rows.slice().sort((ra,rb)=>{
+    for(const k of keys){
+      const a=ra[k.f], b=rb[k.f];
+      const an=(a===null||a===undefined), bn=(b===null||b===undefined);
+      if(an && bn) continue;
+      if(an) return 1;
+      if(bn) return -1;
+      const na=_mtCmpNum(a), nb=_mtCmpNum(b);
+      const c = (na!==null && nb!==null) ? (na-nb) : String(a).localeCompare(String(b),'ar');
+      if(c) return c*k.dir;
+    }
+    return 0;
+  });
+}
+// نفس صيغة فلاتر mtFetchAll بالحرف، بس على صفوف الكاش — بترجّع نسخ عشان الكاش مايتعدلش
+function mtLocalQuery(rows, params, opts){
+  const src = Array.isArray(rows) ? rows : [];
+  const P = params || {}; const O = opts || {};
+  let out = src.filter(r=>{
+    for(const k of Object.keys(P)){
+      const str = String(P[k]);
+      const m = str.match(/^(eq|neq|gt|gte|lt|lte|like|ilike|is|in|not\.in)\.(.*)$/s);
+      if(m){ if(!_mtCond(r, k, m[1], m[2])) return false; }
+      else if(!_mtCond(r, k, 'eq', P[k])) return false;
+    }
+    if(Array.isArray(O.or) && O.or.length){
+      if(!O.or.some(c=>_mtCond(r, c[0], c[1], c[2]))) return false;
+    }
+    return true;
+  });
+  out = _mtSortRows(out, O.order);
+  return out.map(r=>Object.assign({}, r));
+}
+async function mtBrRows(params, opts){ return mtLocalQuery(await mtBrAll(), params, opts); }
+async function mtBcmRows(params, opts){ return mtLocalQuery(await mtBcmAll(), params, opts); }
+
 async function sbInsert(table,data){
   try{
     const r=await fetch(`${SUPABASE_URL}/rest/v1/${table}`,{
@@ -18831,6 +18998,49 @@ async function caSelectClient(id){
   document.getElementById('ca-empty-state').style.display = 'none';
   document.getElementById('ca-content').style.display = '';
   caRenderAll();
+  caCtxEnsurePeriod();
+  caCtxRefresh();
+}
+
+// v5.23 — فترة تحليل الأصناف: افتراضيًا الشهر الحالي (أول الشهر → النهارده)
+function caCtxEnsurePeriod(){
+  const f = document.getElementById('ca-ctx-from');
+  const t = document.getElementById('ca-ctx-to');
+  if(!f || !t) return;
+  if(!f.value || !t.value){
+    const now = new Date();
+    f.value = localISO(new Date(now.getFullYear(), now.getMonth(), 1));
+    t.value = localISO(now);
+  }
+}
+function caCtxPeriod(){
+  caCtxEnsurePeriod();
+  return {from:(document.getElementById('ca-ctx-from')||{}).value||'', to:(document.getElementById('ca-ctx-to')||{}).value||''};
+}
+let _caCtxSeq = 0;
+// سطر معلومات صغير تحت الهيدر — نفس أرقام caFetchClientContext اللي بتغذي الاقتراحات،
+// عشان الفترة تبقى مرئية ومقارنة قبل أي نداء AI
+async function caCtxRefresh(){
+  const box = document.getElementById('ca-ctx-info');
+  if(!box) return;
+  const client = (Array.isArray(_caClients)?_caClients:[]).find(c=>String(c.id)===String(_caCurrentClientId));
+  const p = caCtxPeriod();
+  if(!client || !p.from || !p.to){ box.textContent=''; return; }
+  const seq = ++_caCtxSeq;
+  box.style.color='var(--text2)';
+  box.textContent='⏳ جاري حساب فروع وأصناف العميل في الفترة...';
+  try{
+    const ctx = await caFetchClientContext(client.name, p.from, p.to);
+    if(seq !== _caCtxSeq) return; // رد قديم — اتجاهل
+    const br = ctx.branchCount!==null ? ctx.branchCount+' فرع' : 'عدد الفروع غير معروف';
+    const it = ctx.itemsCount!==null ? ctx.itemsCount+' صنف مكوّد' : 'عدد الأصناف غير معروف';
+    box.style.color = (ctx.branchCount===null||ctx.itemsCount===null) ? '#A32D2D' : 'var(--text2)';
+    box.textContent = `📊 ${br} · ${it} — من ${p.from} إلى ${p.to}` + (ctx.matchedName?` (مطابق لعميل "${ctx.matchedName}")`:'');
+  }catch(e){
+    if(seq !== _caCtxSeq) return;
+    box.style.color='#A32D2D';
+    box.textContent='⚠️ تعذر حساب فروع/أصناف العميل — مش معناها صفر. اضغط تحديث';
+  }
 }
 
 // هل القيمة رقم حقيقي (مش نص وصفي زي "عبوة توفير" أو "1+2 - 1+3")
@@ -19627,20 +19837,26 @@ function caDeriveKeywords(clientName){
 // جلب عدد فروع العميل وعدد الأصناف المكودة عنده
 // المصدر الأساسي: جدول sales_clients (أسماء العملاء الرسمية) + branch_client_map (ربط فرع↔عميل تم توثيقه يدويًا من لوحة "أسعار الأصناف والخصومات")
 // ده مصدر دقيق وموثّق بعكس التخمين بمطابقة الاسم كنص داخل اسم الفرع. لو مفيش تطابق هناك، نرجع لطريقة المطابقة النصية القديمة كـ fallback فقط.
-async function caFetchClientContext(clientName){
+// v5.23 (12/12/2026): الأصناف بقت بفترة created_at إجبارية (افتراضيًا الشهر الحالي من الواجهة)
+// وبتتقري بالصفحات (fetchAllRows strict) بدل limit=8000 اللي كان بيتقص عند 1000 صف بصمت،
+// وbranch_client_map والفروع بقوا من الكاش بدل طلب جديد.
+async function caFetchClientContext(clientName, from, to){
   const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
   const keywords = caDeriveKeywords(clientName);
-  const result = {branchCount:null, itemsCount:null, keywords, matchedName:null, source:null};
+  const ctxFrom = String(from||'').slice(0,10), ctxTo = String(to||'').slice(0,10);
+  const result = {branchCount:null, itemsCount:null, keywords, matchedName:null, source:null, from:ctxFrom||null, to:ctxTo||null};
   if(!keywords.length) return result;
+  if(!ctxFrom || !ctxTo){
+    mtFault('تحليل العقود','فترة الأصناف (من/إلى) ناقصة', new Error('period missing'));
+    return result;
+  }
 
   let matchedBranchNames = [];
   try{
-    const [scRes, mapRes] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`, {headers:H}),
+    const [salesClients, branchMap] = await Promise.all([
+      fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name`, {headers:H}).then(r=>r.ok?r.json().catch(()=>[]):[]).catch(()=>[]),
+      mtBcmRows(),   // كاش ربط الفرع↔العميل — قراءة واحدة في الجلسة
     ]);
-    const salesClients = scRes.ok ? await scRes.json().catch(()=>[]) : [];
-    const branchMap    = mapRes.ok ? await mapRes.json().catch(()=>[]) : [];
 
     // اختيار أفضل عميل من sales_clients عن طريق عدد الكلمات المفتاحية المطابقة داخل الاسم الرسمي
     let best = null, bestScore = 0;
@@ -19658,41 +19874,35 @@ async function caFetchClientContext(clientName){
         matchedBranchNames  = [...new Set(branches.map(m=>m.branch_name).filter(Boolean))];
       }
     }
-  }catch(e){}
+  }catch(e){ mtFault('تحليل العقود','ربط فروع العميل (branch_client_map)',e); }
 
   // fallback: لو مفيش ربط موثّق في branch_client_map، استخدم المطابقة النصية القديمة على اسم الفرع
   if(!matchedBranchNames.length){
     try{
-      const orFilter = 'or=(' + keywords.map(k=>`branch_name.ilike.${pgOrLikeVal(k)}`).join(',') + ')';
-      const rB = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&${orFilter}&limit=3000`,{headers:H});
-      if(rB.ok){
-        const data = await rB.json().catch(()=>[]);
-        matchedBranchNames = [...new Set(data.map(b=>b.branch_name).filter(Boolean))];
-        result.branchCount = matchedBranchNames.length;
-        result.source = 'ilike_fallback';
-      }
-    }catch(e){}
+      const data = await mtBrRows({}, {or: keywords.map(k=>['branch_name','ilike','*'+k+'*'])});
+      matchedBranchNames = [...new Set(data.map(b=>b.branch_name).filter(Boolean))];
+      result.branchCount = matchedBranchNames.length;
+      result.source = 'ilike_fallback';
+    }catch(e){ mtFault('تحليل العقود','فروع العميل (branches)',e); }
   }
 
   // عدد الأصناف المكودة: لو عندنا قائمة فروع دقيقة (من branch_client_map) استخدمها لفلترة products.branch مباشرة
+  // الفترة created_at من/إلى إجبارية — مفيش أي مسار بيجيب products كل التاريخ من هنا
   try{
     let productsUrl;
     if(matchedBranchNames.length){
       const params = new URLSearchParams();
       params.set('select','snf');
       params.set('branch', `in.(${matchedBranchNames.map(b=>`"${b.replace(/"/g,'')}"`).join(',')})`);
-      params.set('limit','8000');
-      productsUrl = `${SUPABASE_URL}/rest/v1/products?${params.toString()}`;
+      params.set('created_at', `gte.${ctxFrom}T00:00:00`);
+      productsUrl = `${SUPABASE_URL}/rest/v1/products?${params.toString()}&created_at=lte.${ctxTo}T23:59:59`;
     } else {
       const orFilterP = 'or=(' + keywords.map(k=>`branch.ilike.${pgOrLikeVal(k)}`).join(',') + ')';
-      productsUrl = `${SUPABASE_URL}/rest/v1/products?select=snf&${orFilterP}&limit=8000`;
+      productsUrl = `${SUPABASE_URL}/rest/v1/products?select=snf&${orFilterP}&created_at=gte.${ctxFrom}T00:00:00&created_at=lte.${ctxTo}T23:59:59`;
     }
-    const rP = await fetch(productsUrl,{headers:H});
-    if(rP.ok){
-      const data = await rP.json().catch(()=>[]);
-      result.itemsCount = new Set(data.map(p=>p.snf).filter(Boolean)).size;
-    }
-  }catch(e){}
+    const data = await fetchAllRows(productsUrl, H, 1000, true);
+    result.itemsCount = new Set(data.map(p=>p.snf).filter(Boolean)).size;
+  }catch(e){ mtFault('تحليل العقود','أصناف العميل في الفترة (products)',e); }
 
   return result;
 }
@@ -19709,7 +19919,8 @@ async function caRunAIRecommendations(){
     await aiEnsureGroqKey();
     const client = _caClients.find(c=>String(c.id)===String(_caCurrentClientId));
     const clientName = client ? client.name : '';
-    const ctx = await caFetchClientContext(clientName);
+    const caPeriod = caCtxPeriod();
+    const ctx = await caFetchClientContext(clientName, caPeriod.from, caPeriod.to);
 
     const summary = _caItems.filter(it=>it.section==='summary');
     const beforeIt = summary.find(it=>(it.item_name||'').includes('بدون'));
@@ -19745,7 +19956,7 @@ ${lines}`;
       .replace(/\bTBD\b/gi, 'غير محدد')
       .replace(/\bN\.A\.?\b/gi, 'غير مذكور');
     const matchNote = ctx.matchedName ? ` (مطابق لعميل "${ctx.matchedName}" ${ctx.source==='branch_client_map'?'— من ربط الفروع الموثّق':'— بمطابقة تقريبية'})` : '';
-    const dataNote = `📊 البيانات المستخدمة من القاعدة: ${ctx.branchCount!==null?ctx.branchCount+' فرع':'عدد الفروع غير معروف'} | ${ctx.itemsCount!==null?ctx.itemsCount+' صنف مكوّد':'عدد الأصناف غير معروف'}${matchNote}\n\n`;
+    const dataNote = `📊 البيانات المستخدمة من القاعدة: ${ctx.branchCount!==null?ctx.branchCount+' فرع':'عدد الفروع غير معروف'} | ${ctx.itemsCount!==null?ctx.itemsCount+' صنف مكوّد':'عدد الأصناف غير معروف'} (أصناف الفترة ${caPeriod.from} → ${caPeriod.to})${matchNote}\n\n`;
     resultEl.textContent = dataNote + cleaned;
   }catch(e){
     resultEl.textContent = '❌ فشل التحليل: '+e.message;
@@ -19953,7 +20164,7 @@ async function unmLoad(){
     const from=document.getElementById('unm-from').value||null, to=document.getElementById('unm-to').value||null;
     const [rows, brs] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/rpc/chain_unmatched_sites`,{method:'POST',headers:unmH(),body:JSON.stringify({p_from:from,p_to:to})}).then(r=>r.json()),
-      UNM.loaded ? Promise.resolve(UNM.branches) : fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,grp,route&status=eq.active&order=branch_name.asc&limit=5000`,{headers:unmH()}).then(r=>r.json())
+      UNM.loaded ? Promise.resolve(UNM.branches) : mtBrRows({status:'eq.active'}, {order:'branch_name.asc'})
     ]);
     if(!Array.isArray(rows)) throw new Error(rows?.message||'خطأ');
     UNM.rows=rows; UNM.branches=Array.isArray(brs)?brs:[]; UNM.loaded=true;
@@ -20024,6 +20235,7 @@ async function unmAdd(i){
   if(!grp||!route){ alert('اختار المجموعة واكتب خط السير'); return; }
   const name=String(r.site).trim();
   const res=await fetch(`${SUPABASE_URL}/rest/v1/branches`,{method:'POST',headers:{...unmH(),Prefer:'return=minimal'},body:JSON.stringify({branch_name:name,route,grp,client_type:'B',status:'active'})});
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
   if(!res.ok){ alert('تعذر الحفظ: '+(await res.text())); return; }
   UNM.branches.push({branch_name:name,grp,route});
   UNM.rows=UNM.rows.filter(x=>x.site!==r.site); unmRender();
@@ -21704,8 +21916,7 @@ async function renderLocationMap(){
     let branches = [];
     if(route){
       try{
-        const rb = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,lat,lng&route=eq.${encodeURIComponent(route)}&status=eq.active&limit=1000`, {headers:H});
-        branches = rb.ok ? await rb.json() : [];
+        branches = await mtBrRows({route:'eq.'+route, status:'eq.active'});
       }catch(e){ branches = []; }
     }
     const withGeo = branches.filter(b=>b.lat&&b.lng);
@@ -21759,8 +21970,7 @@ async function renderLocationMap(){
     // ══ مجموعة كاملة مختارة (من غير منسق معين) — حدود فاصلة لكل خط سير جوه المجموعة، كل خط بلون مختلف ══
     let branches = [];
     try{
-      const rb = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,route,lat,lng&grp=eq.${encodeURIComponent(grpFilter)}&status=eq.active&limit=3000`, {headers:H});
-      branches = rb.ok ? await rb.json() : [];
+      branches = await mtBrRows({grp:'eq.'+grpFilter, status:'eq.active'});
     }catch(e){ branches = []; }
 
     const byRoute = new Map();
@@ -23845,10 +24055,10 @@ async function prLoadClientFilter(){
   try{
     const [clientsRes, mapRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name&order=name.asc`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`, {headers:H}),
+      mtBcmRows(),
     ]);
     const clients = clientsRes.ok ? await clientsRes.json() : [];
-    const map     = mapRes.ok ? await mapRes.json() : [];
+    const map     = Array.isArray(mapRes) ? mapRes : [];
     _prClientBranches = {};
     (Array.isArray(map)?map:[]).forEach(m=>{
       if(!m.client_name||!m.branch_name) return;
@@ -26606,10 +26816,9 @@ async function _fetchBranchesForGrp(grp){
   if(_fixedBranchesCache[grp]) return _fixedBranchesCache[grp];
   try{
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&grp=eq.${encodeURIComponent(grp)}&status=eq.active&order=branch_name.asc&limit=1000`,{headers:H});
-    const data = res.ok ? await res.json() : [];
+    const data = await mtBrRows({grp:'eq.'+grp, status:'eq.active'}, {order:'branch_name.asc'});
     _fixedBranchesCache[grp] = [...new Set(data.map(b=>b.branch_name).filter(Boolean))];
-  }catch(e){ _fixedBranchesCache[grp]=[]; }
+  }catch(e){ mtFault('فروع المنسق','فروع المجموعة (branches)',e); return []; } // مفيش كاش لقايمة فاضية بعد فشل
   return _fixedBranchesCache[grp];
 }
 
@@ -26669,10 +26878,10 @@ async function euLoadFixedBranches(legacyFixedBranch){
   try{
     const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
     const [branchesRes, assignedRes] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&grp=eq.${encodeURIComponent(grp)}&status=eq.active&order=branch_name.asc&limit=2000`,{headers:H}),
+      mtBrRows({grp:'eq.'+grp, status:'eq.active'}, {order:'branch_name.asc'}),
       repName ? fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments?rep_name=eq.${encodeURIComponent(repName)}&select=branch_name`,{headers:H}) : Promise.resolve(null)
     ]);
-    const branchesData = branchesRes.ok ? await branchesRes.json() : [];
+    const branchesData = Array.isArray(branchesRes) ? branchesRes : [];
     const assignedData = assignedRes && assignedRes.ok ? await assignedRes.json() : [];
 
     _euFixedAllBranches = [...new Set(branchesData.map(b=>b.branch_name).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
@@ -26902,6 +27111,7 @@ async function euAddRouteBranch(){
             headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
             body: JSON.stringify({route, grp})
           }).then(r=>r.ok);
+          mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
       const patchRes = {ok: patchOk};
       if(patchRes.ok){
         if(inp) inp.value='';
@@ -26924,6 +27134,7 @@ async function euAddRouteBranch(){
       headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
       body: JSON.stringify({branch_name:name, route, grp, client_type:'B', status:'active', created_at:new Date().toISOString()})
     });
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     if(res.ok){
       if(inp) inp.value='';
       if(typeof showToast==='function') showToast('✅ تم إضافة الفرع: '+name);
@@ -27203,6 +27414,7 @@ async function editUser(){
           },
           body: JSON.stringify({[f]:null})
         });
+        mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
       }
 
       // تنظيف تخصيصات الفروع المحددة القديمة (coord_route_assignments) المرتبطة بخط سير سابق مختلف عن الجديد
@@ -28915,12 +29127,12 @@ async function ssLoad(force){
         : fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments?select=rep_name,branch_name&limit=1000`,{headers:H}),
       (Array.isArray(cachedData?.branches) && cachedData.branches.length)
         ? Promise.resolve(null)
-        : fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route&status=eq.active&limit=3000`,{headers:H}),
+        : mtBrRows({status:'eq.active'}),
     ]);
     const salesRepsRaw = salesRes.ok ? await salesRes.json().catch(()=>[]) : [];
     const grpSupRows   = grpSupRes.ok ? await grpSupRes.json().catch(()=>[]) : [];
     const coordAssign  = coordAssignRes ? (coordAssignRes.ok ? await coordAssignRes.json().catch(()=>[]) : []) : (cachedData.coord_route_assignments||[]);
-    const branchesRows = branchesRes ? (branchesRes.ok ? await branchesRes.json().catch(()=>[]) : []) : (cachedData.branches||[]);
+    const branchesRows = branchesRes ? (Array.isArray(branchesRes) ? branchesRes : []) : (cachedData.branches||[]);
 
     // تأكد إن SUPERVISORS و REPS محمّلين
     if(!Array.isArray(SUPERVISORS) || !SUPERVISORS.length) await loadSupervisors();
@@ -30507,8 +30719,9 @@ async function loadBranches(){
   const search     = (document.getElementById('br-search')?.value||'').toLowerCase();
 
   let data = [];
+  let brLoadFailed = false;
   try{
-    const res = await sb('branches',{},{limit:2000});
+    const res = await mtBrRows();
     if(res && res.length) data = res;
     else {
       Object.entries(BRANCHES_MAP).forEach(([route,branches])=>{
@@ -30520,7 +30733,7 @@ async function loadBranches(){
         }
       });
     }
-  }catch(e){ console.warn('branches load failed',e); }
+  }catch(e){ brLoadFailed = true; console.warn('branches load failed',e); }
 
   // فلترة
   if(selGrps.length)   data=data.filter(b=>selGrps.includes(b.grp));
@@ -30546,6 +30759,16 @@ async function loadBranches(){
       if(missingMode==='both')    return noGrp(b) && noRoute(b);
       return noGrp(b) || noRoute(b);
     });
+  }
+
+  // v5.23: لو كاش الفروع فشل، الجدول يقول "ماتحملتش" بدل ما يبان فاضي (فاضي = "مفيش فروع" وده غلط)
+  if(brLoadFailed){
+    const _bt = document.getElementById('branches-table');
+    if(_bt) _bt.innerHTML = mtErrRow(8,'قائمة الفروع');
+    const _bs = document.getElementById('br-stats');
+    if(_bs) _bs.innerHTML = '⚠️ تعذر تحميل الفروع من السيرفر — الجدول مش فاضي، البيانات ماتحملتش. اضغط تحديث';
+    _brLastData = [];
+    return;
   }
 
   // نسخة من البيانات المفلترة الحالية — يستخدمها تصدير Excel/PDF عشان يطابقوا اللي ظاهر على الشاشة بالظبط
@@ -30834,6 +31057,7 @@ async function saveBranchLocation(){
       headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
       body: JSON.stringify({lat:p.lat, lng:p.lng, location_saved_at:new Date().toISOString()})
     });
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     if(!res.ok){ const err=await res.text(); throw new Error(err); }
     okEl.textContent = '✅ اتحفظ الموقع بنجاح';
     okEl.style.display='block';
@@ -31075,6 +31299,7 @@ async function saveBranchEdit(){
     method:'PATCH', headers,
     body:JSON.stringify({branch_name:name, route, grp, client_type:type, status})
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
 
   if(!res.ok){
     const errText = await res.text().catch(()=>'');
@@ -31116,10 +31341,7 @@ async function fixBadRoutes(){
     const routeGrpMap = Object.fromEntries(validRoutes.map(r=>[r.name,r.grp]));
 
     // جيب كل الفروع
-    const brRes = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,route,grp&limit=5000`,{
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
-    });
-    const branches = brRes.ok ? await brRes.json() : [];
+    const branches = await mtBrRows();
 
     // فلتر الفروع اللي route بتاعتها غلط
     const badBranches = branches.filter(b=>b.route && !validNames.has(b.route));
@@ -31178,6 +31400,7 @@ async function deleteBranchConfirm(id, name){
       method:'DELETE',
       headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
     });
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     showToast('🗑️ تم حذف الفرع: '+name);
     loadBranches();
     rebuildBranchesMap();
@@ -31196,6 +31419,7 @@ async function changeBranchStatus(id, newStatus, branchName){
     headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
     body: JSON.stringify({status:newStatus})
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
   if(res.ok){
     await new Promise(r=>setTimeout(r,500));
     await loadBranches();
@@ -31209,7 +31433,7 @@ async function changeBranchStatus(id, newStatus, branchName){
 
 async function rebuildBranchesMap(){
   try{
-    const all = await sb('branches',{status:'active'},{limit:2000});
+    const all = await mtBrRows({status:'eq.active'});
     const map = {};
     (all||[]).forEach(b=>{ if(!map[b.route]) map[b.route]=[]; map[b.route].push(b.branch_name); });
     await sbUpsert('products_db',{key:'branches_map',value:JSON.stringify(map),updated_at:new Date().toISOString()},'key');
@@ -31221,6 +31445,7 @@ async function addBranch(){
   const route=document.getElementById('nb-route').value.trim();
   if(!name||!route){alert('أدخل الاسم وخط السير');return;}
   await sbInsert('branches',{branch_name:name,route,grp:document.getElementById('nb-group').value,client_type:document.getElementById('nb-type').value,status:'active'});
+  mtBrInvalidate();   // الفرع اتضاف — الكاش يتبطل فورًا
   closeModal('modal-add-branch');
   document.getElementById('nb-name').value='';document.getElementById('nb-route').value='';
   await refreshAll();loadBranches();
@@ -31271,11 +31496,11 @@ async function pbLoadList(){
     const [r, scRes, mapRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/promo_banner?select=*&order=id.desc`,{headers:H}),
       fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name&order=name.asc`,{headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`,{headers:H}),
+      mtBcmRows(),
     ]);
     window._pbAllBanners     = r.ok      ? await r.json().catch(()=>[])      : [];
     window._pbSalesClients   = scRes.ok  ? await scRes.json().catch(()=>[])  : [];
-    window._pbBranchClientMap= mapRes.ok ? await mapRes.json().catch(()=>[]) : [];
+    window._pbBranchClientMap= Array.isArray(mapRes) ? mapRes : [];
     pbRenderList();
     pbBuildClientDatalist();
   }catch(e){ console.warn('pbLoadList error', e); }
@@ -32110,17 +32335,15 @@ async function loadSppPlans(){
   const ids = _sppPlans.map(p=>p.id).join(',');
   let allItems = [];
   try{
-    const iRes = await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc&limit=5000`,
-      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    if(iRes.ok){
-      allItems = await iRes.json().catch(()=>[]);
-      console.log('✅ بنود الخطط:', allItems.length, 'بند | IDs:', ids);
-    } else {
-      const errTxt = await iRes.text().catch(()=>'');
-      console.warn('❌ خطأ في جلب البنود:', iRes.status, errTxt.slice(0,200));
-      showToast('⚠️ خطأ في تحميل بنود الخطط: '+iRes.status, 'warn');
-    }
-  }catch(e){ console.error('❌ استثناء في جلب البنود:', e); }
+    // v5.23: كانت limit=5000 (سقف السيرفر 1000) من 3,292 بند → بنود كانت بتختفي من الجدول
+    allItems = await fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc`,
+      {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}, 1000, true);
+    console.log('✅ بنود الخطط:', allItems.length, 'بند | IDs:', ids);
+  }catch(e){
+    allItems = [];
+    mtFault('خطط المبيعات','بنود الخطط (sales_plan_items)',e);
+    showToast('⚠️ تعذر تحميل بنود الخطط — الجدول ناقص، اضغط تحديث', 'warn');
+  }
 
   container.innerHTML = _sppPlans.map(p => sppPlanTable(p, allItems)).join('');
 }
@@ -32580,8 +32803,11 @@ async function sppViewPlan(id){
   overlay.onclick=(e)=>{ if(e.target===overlay) overlay.remove(); };
 
   // جيب بنود الخطة
-  const items = await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=eq.${id}&select=*&order=visit_date.asc`,
-    {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+  // v5.23: بترقيم صفحات بدل قراءة واحدة (كانت بتتقطع عند 1000 بند)
+  let items = [];
+  try{ items = await fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=eq.${id}&select=*&order=visit_date.asc`,
+    {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}, 1000, true); }
+  catch(e){ items = []; mtFault('خطط المبيعات','بنود الخطة (sales_plan_items)',e); }
 
   const stMap={planned:'مخطط',done:'✅ تم',skipped:'⏭️ تخطى'};
   // تجميع حسب اليوم
@@ -32644,10 +32870,9 @@ async function sppExportExcel(){
   const ids = _sppPlans.map(p=>p.id).join(',');
   let allItems = [];
   try{
-    const iRes = await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc&limit=5000`,
-      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    if(!iRes.ok) throw new Error('HTTP '+iRes.status);
-    allItems = await iRes.json();
+    // v5.23: بترقيم صفحات — التصدير كان بيطلع ناقص عند 1000 بند من 3,292
+    allItems = await fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc`,
+      {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}, 1000, true);
     if(!Array.isArray(allItems)) throw new Error('رد غير متوقع');
   }catch(e){ mtFault('تصدير خطط المبيعات','بنود الخطط (sales_plan_items)',e);
     showToast('❌ تعذر تحميل بنود الخطط — التصدير اتوقف عشان الملف ميبقاش ناقص','err'); return; }
@@ -32776,10 +33001,9 @@ async function sppExportPDF(){
   const ids = _sppPlans.map(p=>p.id).join(',');
   let allItems = [];
   try{
-    const iRes = await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc&limit=5000`,
-      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
-    if(!iRes.ok) throw new Error('HTTP '+iRes.status);
-    allItems = await iRes.json();
+    // v5.23: بترقيم صفحات — التصدير كان بيطلع ناقص عند 1000 بند من 3,292
+    allItems = await fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc`,
+      {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}, 1000, true);
     if(!Array.isArray(allItems)) throw new Error('رد غير متوقع');
   }catch(e){ mtFault('تصدير خطط المبيعات','بنود الخطط (sales_plan_items)',e);
     showToast('❌ تعذر تحميل بنود الخطط — التصدير اتوقف عشان الملف ميبقاش ناقص','err'); return; }
@@ -33391,9 +33615,9 @@ async function qbOnRepChange(){
   } else {
     // منسق متحرك: خط السير بيتحدد من فروع branches.rep_name/rep_name2/rep_name3 — الآلية الأصلية زي ما هي
     const [byRep1,byRep2,byRep3]=await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,client_type,status&rep_name=eq.${enc}&status=neq.inactive`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,client_type,status&rep_name2=eq.${enc}&status=neq.inactive`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,client_type,status&rep_name3=eq.${enc}&status=neq.inactive`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
+      mtBrRows({rep_name:'eq.'+repName, status:'neq.inactive'}).catch(()=>[]),
+      mtBrRows({rep_name2:'eq.'+repName, status:'neq.inactive'}).catch(()=>[]),
+      mtBrRows({rep_name3:'eq.'+repName, status:'neq.inactive'}).catch(()=>[]),
     ]);
 
     const seen=new Set();
@@ -33485,9 +33709,7 @@ async function qbAssignBranch(){
 
   // منسق متحرك: زي ما هو — نفس آلية branches.rep_name/rep_name2/rep_name3
   // جيب بيانات الفرع وشوف rep_name الفاضية
-  const [brData]=await fetch(
-    `${SUPABASE_URL}/rest/v1/branches?select=id,rep_name,rep_name2,rep_name3&id=eq.${brId}`,
-    {headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+  const [brData]=await mtBrRows({id:'eq.'+brId}).catch(()=>[]);
 
   if(!brData){err.textContent='تعذر جلب بيانات الفرع';err.style.display='block';return;}
 
@@ -33503,6 +33725,7 @@ async function qbAssignBranch(){
     headers:{...H,'Content-Type':'application/json','Prefer':'return=minimal'},
     body:JSON.stringify({[field]:repName})
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
 
   if(res.ok){
     ok.textContent=`✅ تم تعيين "${brName}" للمنسق`;
@@ -33534,9 +33757,7 @@ async function qbRemoveBranch(brId, brName, repName){
   const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
 
   // جيب بيانات الفرع
-  const [brData]=await fetch(
-    `${SUPABASE_URL}/rest/v1/branches?select=id,rep_name,rep_name2,rep_name3&id=eq.${brId}`,
-    {headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+  const [brData]=await mtBrRows({id:'eq.'+brId}).catch(()=>[]);
   if(!brData) return;
 
   // امسح الاسم من الحقل المناسب
@@ -33551,6 +33772,7 @@ async function qbRemoveBranch(brId, brName, repName){
     headers:{...H,'Content-Type':'application/json','Prefer':'return=minimal'},
     body:JSON.stringify(patch)
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
 
   if(res.ok){
     showToast(`🗑️ تم إزالة "${brName}" من المنسق`);
@@ -33578,6 +33800,7 @@ async function quickAddBranch(){
   const grp=rep?.group||rep?.grp||opt?.dataset?.grp||'giza';
   try{
     await sbInsert('branches',{branch_name:branch,route,grp,client_type:type,status:'active'});
+    mtBrInvalidate();   // الفرع اتضاف — الكاش يتبطل فورًا
     if(!BRANCHES_MAP[route]) BRANCHES_MAP[route]=[];
     if(!BRANCHES_MAP[route].includes(branch)) BRANCHES_MAP[route].push(branch);
     // حفظ في products_db عشان التطبيقات تشوفه
@@ -33627,10 +33850,7 @@ async function loadRoutes(){
     const routesList = routesRes.ok ? await routesRes.json() : [];
 
     // جيب الفروع من جدول branches (عشان نعد عدد الفروع لكل route) — النشطة بس، ومع limit عالي عشان محدش يتقطع
-    const branchesRes = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,status&status=eq.active&limit=10000`,{
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
-    });
-    const branchesList = branchesRes.ok ? await branchesRes.json() : [];
+    const branchesList = await mtBrRows({status:'eq.active'});
 
     // جيب أيضاً تخصيصات الفروع المحددة للمنسقين المتحركين (coord_route_assignments)
     // لأن المنسق "المتحرك" اللي معاه تخصيص فروع محدد بيشوف الفروع دي بس (مش كل فروع branches.route)
@@ -33779,10 +33999,7 @@ async function openRouteDetail(routeEncoded){
     document.getElementById('rd-supervisor').textContent = supervisor;
 
     // الفروع (من branches) مع المنسقين
-    const brRes = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,client_type,status,rep_name,rep_name2,rep_name3&route=eq.${encodeURIComponent(routeName)}&order=branch_name.asc`,{
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
-    });
-    const branches = brRes.ok ? await brRes.json() : [];
+    const branches = await mtBrRows({route:'eq.'+routeName}, {order:'branch_name.asc'}).catch(()=>[]);
     _rdCurrentRoute.branches = branches;
     document.getElementById('rd-branch-count').textContent = `(${branches.length} فرع)`;
 
@@ -33856,8 +34073,7 @@ async function checkRouteConflicts(){
     const repByName = {};
     reps.forEach(r=>{ if(r.name) repByName[r.name] = r; });
 
-    const brRes = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,route,grp,status,rep_name,rep_name2,rep_name3&order=branch_name.asc&limit=5000`,{headers:H});
-    const branches = brRes.ok ? await brRes.json() : [];
+    const branches = await mtBrRows({}, {order:'branch_name.asc'});
 
     const conflicts = [];
     branches.forEach(b=>{
@@ -33948,6 +34164,7 @@ async function moveBranchToRoute(branchId, branchName, newRoute, newGrp, newRepN
     if(newRepName!==undefined) patch.rep_name=newRepName||null;
     const idFilter = branchId ? `id=eq.${branchId}` : `branch_name=eq.${encodeURIComponent(branchName)}`;
     const patchRes = await fetch(`${SUPABASE_URL}/rest/v1/branches?${idFilter}`,{method:'PATCH',headers:H,body:JSON.stringify(patch)});
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     if(!patchRes.ok) return false;
 
     // امسح تخصيص المنسق القديم بس لنفس الفرع — من غير ما نلمس منسقين تانيين مشاركين في نفس الفرع
@@ -34062,8 +34279,7 @@ async function rdSaveRepOnBranch(brId, oldRep, routeName){
   const HG={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
   const H={...HG,'Content-Type':'application/json','Prefer':'return=minimal'};
   // جيب بيانات الفرع الحالية
-  const [br]=await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,grp,rep_name,rep_name2,rep_name3&id=eq.${brId}`,
-    {headers:HG}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+  const [br]=await mtBrRows({id:'eq.'+brId}).catch(()=>[]);
   if(!br) return;
 
   let slot='rep_name';
@@ -34096,6 +34312,7 @@ async function rdSaveRepOnBranch(brId, oldRep, routeName){
     const newRepType=nu?.user_type||'';
     if(newRepType.startsWith('ثابت')){
       ok = await fetch(`${SUPABASE_URL}/rest/v1/branches?id=eq.${brId}`,{method:'PATCH',headers:H,body:JSON.stringify({[slot]:null})}).then(r=>r.ok).catch(()=>false);
+      mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
       if(ok){
         await fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments`,{
           method:'POST', headers:H,
@@ -34104,6 +34321,7 @@ async function rdSaveRepOnBranch(brId, oldRep, routeName){
       }
     } else {
       ok = await fetch(`${SUPABASE_URL}/rest/v1/branches?id=eq.${brId}`,{method:'PATCH',headers:H,body:JSON.stringify({[slot]:newRep})}).then(r=>r.ok).catch(()=>false);
+      mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     }
   }
 
@@ -34119,8 +34337,7 @@ async function rdSaveRepOnBranch(brId, oldRep, routeName){
 
 async function rdRemoveRepFromBranch(brId, repName, routeName){
   const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json','Prefer':'return=minimal'};
-  const [br]=await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,rep_name,rep_name2,rep_name3&id=eq.${brId}`,
-    {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+  const [br]=await mtBrRows({id:'eq.'+brId}).catch(()=>[]);
   if(!br) return;
   const patch={};
   if(br.rep_name===repName)  patch.rep_name=null;
@@ -34129,6 +34346,7 @@ async function rdRemoveRepFromBranch(brId, repName, routeName){
   let ok=true;
   if(Object.keys(patch).length){
     ok=await fetch(`${SUPABASE_URL}/rest/v1/branches?id=eq.${brId}`,{method:'PATCH',headers:H,body:JSON.stringify(patch)}).then(r=>r.ok).catch(()=>false);
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
   }
   // امسح كمان أي تخصيص لنفس المنسق/الفرع من coord_route_assignments (المصدر الموحّد) — إزالة فعلية مش مجرد legacy
   await fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments?rep_name=eq.${encodeURIComponent(repName)}&branch_name=eq.${encodeURIComponent(br.branch_name)}`,{
@@ -34151,6 +34369,7 @@ async function toggleBranchStatus(id, newStatus, routeName){
       headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'},
       body: JSON.stringify({ status: newStatus })
     });
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     showToast(newStatus==='active' ? '✅ تم تفعيل الفرع' : '⏸️ تم إيقاف الفرع');
     openRouteDetail(encodeURIComponent(routeName));
   }catch(e){ alert('حدث خطأ: '+e.message); }
@@ -34163,6 +34382,7 @@ async function deleteBranchFromRoute(id, name, routeName){
       method:'DELETE',
       headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
     });
+    mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
     showToast('🗑️ تم حذف الفرع: '+name);
     openRouteDetail(encodeURIComponent(routeName));
   }catch(e){ alert('حدث خطأ: '+e.message); }
@@ -34379,6 +34599,7 @@ async function syncRoutesAndBranchesToSupabase(){
         },
         body: JSON.stringify(batch)
       });
+      mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
       if(!bRes.ok){ branchesOk=false; console.warn('branches batch failed', await bRes.text()); }
     }
 
@@ -34414,12 +34635,12 @@ async function exportRoutesPDF(){
     // جيب البيانات بالتوازي
     const [routesRes, branchesRes, repsRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/routes?select=name,grp&order=grp.asc,name.asc`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp,client_type,status&status=eq.active&order=route.asc,branch_name.asc`, {headers:H}),
+      mtBrRows({status:'eq.active'}, {order:'route.asc,branch_name.asc'}),
       fetch(`${SUPABASE_URL}/rest/v1/users?select=name,route,routes,user_type,grp&role=eq.rep&status=eq.active&name=neq.${encodeURIComponent('تحت التعيين')}`, {headers:H}),
     ]);
 
     const routesList  = routesRes.ok  ? await routesRes.json()  : [];
-    const branchesList= branchesRes.ok? await branchesRes.json(): [];
+    const branchesList= Array.isArray(branchesRes)? branchesRes: [];
     const repsList    = repsRes.ok    ? await repsRes.json()    : [];
 
     // map: route → [branches]
@@ -35429,18 +35650,17 @@ async function sprodOnBranchChange(){
     // جيب المنسقين اللي زاروا الفرع ده من products
     try{
       const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-      const res = await fetch(
-        `${SUPABASE_URL}/rest/v1/products?select=name&branch=eq.${encodeURIComponent(branch)}&limit=1000`,
-        {headers:H}
+      // v5.23: كانت limit=1000 على جدول فيه 72,136 صف → قايمة المنسقين كانت ناقصة
+      const data = await fetchAllRows(
+        `${SUPABASE_URL}/rest/v1/products?select=name&branch=eq.${encodeURIComponent(branch)}`, H, 1000, true
       );
-      const data = res.ok ? await res.json() : [];
       const names = [...new Set(data.map(p=>p.name).filter(Boolean))].sort();
       names.forEach(n=>{
         const o=document.createElement('option'); o.value=n; o.textContent=n; repSel.appendChild(o);
       });
       // لو منسق واحد بس — اختاره أوتوماتيك
       if(names.length === 1) repSel.value = names[0];
-    }catch(e){}
+    }catch(e){ mtFault('أصناف المنسق','منسقي الفرع (products)',e); }
   }
   sprodLoad();
 }
@@ -36545,13 +36765,13 @@ async function repInitModal(){
     fetch(`${SUPABASE_URL}/rest/v1/staff?select=name,grp,role,app_access&active=eq.true&order=name.asc`, {headers:H}),
     fetch(`${SUPABASE_URL}/rest/v1/groups?select=key_name,name,color,emoji&order=name.asc`, {headers:H}),
     fetch(`${SUPABASE_URL}/rest/v1/routes?select=name,grp&order=name.asc&limit=500`, {headers:H}),
-    fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp&status=eq.active&order=branch_name.asc&limit=2000`, {headers:H}),
+    mtBrRows({status:'eq.active'}, {order:'branch_name.asc'}).catch(()=>[]),
   ]);
 
   let staffData      = staffRes.ok    ? await staffRes.json()    : [];
   _repGroupsData     = grpsRes.ok     ? await grpsRes.json()     : [];
   _repRoutesData     = routesRes.ok   ? await routesRes.json()   : [];
-  _repBranchesData   = branchesRes.ok ? await branchesRes.json() : [];
+  _repBranchesData   = Array.isArray(branchesRes) ? branchesRes : [];
 
   // مناديب البيع لازم يتبعوا مشرفي المبيعات بس (app_access يحتوي 'sales-app')
   // مش مشرفي التنسيق (اللي app_access بتاعهم 'mansek-supervisor')
@@ -37295,12 +37515,8 @@ async function spLoadAll(){
     fetch(`${SUPABASE_URL}/rest/v1/products_db?select=value&key=eq.pdb`, {headers:H}),
     fetch(`${SUPABASE_URL}/rest/v1/sales_prices?select=*&order=snf_name.asc&limit=2000`, {headers:H}),
     fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=*&deleted_at=is.null&order=name.asc`, {headers:H}),
-    fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=*&order=branch_name.asc&limit=2000`, {headers:H}),
-    fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,grp,route&status=eq.active&order=branch_name.asc&limit=2000`, {headers:H}).then(async r=>{
-      if(!r.ok) return [];
-      const data = await r.json();
-      return [...new Map(data.map(b=>[b.branch_name, b])).values()];
-    }),
+    mtBcmRows({}, {order:'branch_name.asc'}),
+    mtBrRows({status:'eq.active'}, {order:'branch_name.asc'}).then(rows=>[...new Map(rows.map(b=>[b.branch_name, b])).values()]),
     fetch(`${SUPABASE_URL}/rest/v1/client_category_discounts?select=*&deleted_at=is.null&order=client_name.asc&limit=2000`, {headers:H}),
     fetch(`${SUPABASE_URL}/rest/v1/sales_promotions?select=*&deleted_at=is.null&order=date_from.desc&limit=2000`, {headers:H}),
   ]);
@@ -37653,6 +37869,7 @@ async function splDeleteClient(id, name){
   if(!confirm(`حذف العميل "${name}" وكل فروعه المربوطة؟`)) return;
   const H = {'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?client_name=eq.${encodeURIComponent(name)}`,{method:'DELETE',headers:H});
+  mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
   // حذف ناعم — بيعلّم العميل كمحذوف بدل ما يمسحه فعلياً من القاعدة
   await fetch(`${SUPABASE_URL}/rest/v1/sales_clients?id=eq.${id}`,{method:'PATCH',headers:H,body:JSON.stringify({deleted_at:new Date().toISOString()})});
   showToast('✅ تم الحذف'); await spLoadAll();
@@ -37729,6 +37946,7 @@ async function splSaveBranchMap(){
   const r = await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map`,{
     method:'POST', headers:H, body:JSON.stringify(payload)
   });
+  mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
   if(r.ok||r.status===201||r.status===204){
     msg.style.color='#065F46'; msg.textContent=`✅ تم ربط ${checked.length} فرع`;
     await spLoadAll();
@@ -37741,6 +37959,7 @@ async function splDeleteBranchMap(id, branch){
   if(!confirm(`إلغاء ربط "${branch}"؟`)) return;
   const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?id=eq.${id}`,{method:'DELETE',headers:H});
+  mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
   showToast('✅ تم إلغاء الربط'); await spLoadAll();
 }
 
@@ -37757,13 +37976,13 @@ async function cblLoadData(highlightBranch){
   try{
     const [clientsRes, bRes, mapRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=name,discount_pct&deleted_at=is.null&order=name.asc`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&status=eq.active&order=branch_name.asc&limit=3000`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=branch_name&limit=3000`, {headers:H}),
+      mtBrRows({status:'eq.active'}, {order:'branch_name.asc'}),
+      mtBcmRows(),
     ]);
     _cblClients   = clientsRes.ok ? await clientsRes.json() : [];
-    const bData   = bRes.ok ? await bRes.json() : [];
+    const bData   = Array.isArray(bRes) ? bRes : [];
     _cblBranches  = [...new Map((Array.isArray(bData)?bData:[]).map(b=>[b.branch_name,b])).values()];
-    _cblBranchMap = mapRes.ok ? await mapRes.json() : [];
+    _cblBranchMap = Array.isArray(mapRes) ? mapRes : [];
 
     const sel = document.getElementById('cbl-client');
     if(sel){
@@ -37852,6 +38071,7 @@ async function cblSaveBranchMap(){
   const r = await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map`,{
     method:'POST', headers:H, body:JSON.stringify(payload)
   });
+  mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
   if(r.ok||r.status===201||r.status===204){
     if(msg){ msg.style.color='#065F46'; msg.textContent=`✅ تم ربط ${checked.length} فرع`; }
     // لو تاب "أسعار الأصناف والخصومات" كان محمّل قبل كده في نفس الجلسة، حدّثه برضه عشان يفضل متزامن
@@ -37920,10 +38140,10 @@ async function sciLoadClients(){
   try{
     const [clientsRes, mapRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name&order=name.asc`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`, {headers:H}),
+      mtBcmRows(),
     ]);
     const clients = clientsRes.ok ? await clientsRes.json() : [];
-    const map     = mapRes.ok ? await mapRes.json() : [];
+    const map     = Array.isArray(mapRes) ? mapRes : [];
     _sciClientBranches = {};
     (Array.isArray(map)?map:[]).forEach(m=>{
       if(!m.client_name||!m.branch_name) return;
@@ -39456,8 +39676,7 @@ async function splSpecialInit(){
   if(!_splAllBranches.length){
     try{
       const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,grp&status=eq.active&order=branch_name.asc&limit=2000`,{headers:H});
-      _splAllBranches = res.ok ? await res.json() : [];
+      _splAllBranches = await mtBrRows({status:'eq.active'}, {order:'branch_name.asc'});
     }catch(e){ _splAllBranches=[]; }
   }
   const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
@@ -41247,18 +41466,25 @@ async function loadPrivateBranches(){
   const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
 
   // جيب الفروع والعملاء بالتوازي
-  let url = `${SUPABASE_URL}/rest/v1/branches?select=id,branch_name,route,grp,status&order=branch_name.asc&limit=2000`;
-  if(grp==='all') url += `&grp=in.(private_cairo,private_alex)`;
-  else url += `&grp=eq.${grp}`;
-  if(status!=='all') url += `&status=eq.${status}`;
+  const brParams = {grp: grp==='all' ? 'in.(private_cairo,private_alex)' : 'eq.'+grp};
+  if(status!=='all') brParams.status = 'eq.'+status;
 
-  const [brRes, mapRes] = await Promise.all([
-    fetch(url, {headers:H}),
-    fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=branch_name,client_name&limit=5000`, {headers:H}),
-  ]);
+  let brRes = [], mapRes = [];
+  try{
+    [brRes, mapRes] = await Promise.all([
+      mtBrRows(brParams, {order:'branch_name.asc'}),
+      mtBcmRows(),
+    ]);
+  }catch(e){
+    // v5.23: كاش الفروع/الربط فشل — نقول "ماتحملتش" بدل جدول فاضي
+    if(tbody) tbody.innerHTML = mtErrRow(7,'قائمة الفروع');
+    if(count) count.textContent = '—';
+    mtFault('أسواق خاصة','قائمة الفروع (branches)',e);
+    return;
+  }
 
-  _pbData = brRes.ok ? await brRes.json() : [];
-  const clientMap = mapRes.ok ? await mapRes.json() : [];
+  _pbData = Array.isArray(brRes) ? brRes : [];
+  const clientMap = Array.isArray(mapRes) ? mapRes : [];
 
   let data = _pbData;
   if(route!=='all') data = data.filter(b=>b.route===route);
@@ -41337,8 +41563,7 @@ async function pbOpenEdit(id, name, grp, route, clientName){
 
   // جيب map id للعميل
   const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-  const mapRes = await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?branch_name=eq.${encodeURIComponent(name)}&select=id`, {headers:H});
-  const mapData = mapRes.ok ? await mapRes.json() : [];
+  const mapData = await mtBcmRows({branch_name:'eq.'+name}).catch(()=>[]);
   document.getElementById('pb-edit-map-id').value = mapData[0]?.id||'';
 
   openModal('modal-pb-edit');
@@ -41361,6 +41586,8 @@ async function pbSaveEdit(){
     method:'PATCH', headers:H,
     body:JSON.stringify({branch_name:newName, grp, route})
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
+  mtBcmInvalidate();  // نفس الحفظ بيكتب branch_name في branch_client_map كمان
 
   // 2) تحديث أو إضافة العميل في branch_client_map
   if(client){
@@ -41369,17 +41596,20 @@ async function pbSaveEdit(){
         method:'PATCH', headers:H,
         body:JSON.stringify({client_name:client, branch_name:newName})
       });
+      mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
     } else {
       await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map`,{
         method:'POST', headers:{...H,'Prefer':'return=minimal'},
         body:JSON.stringify({branch_name:newName, client_name:client})
       });
+      mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
     }
   } else if(mapId){
     // لو شيل العميل → احذف الربط
     await fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?id=eq.${mapId}`,{
       method:'DELETE', headers:H
     });
+    mtBcmInvalidate();   // الكتابة على branch_client_map خلصت — الكاش يتبطل فورًا
   }
 
   showToast('✅ تم الحفظ');
@@ -41398,10 +41628,10 @@ async function pbExportPDF(){
 
   // جيب العملاء والمناديب
   const [mapRes, repsRes] = await Promise.all([
-    fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=branch_name,client_name&limit=5000`, {headers:H}),
+    mtBcmRows().catch(()=>[]),
     fetch(`${SUPABASE_URL}/rest/v1/users?role=eq.sales&level=eq.rep&grp=in.(private_cairo,private_alex)&select=name,route,grp&limit=500`, {headers:H}),
   ]);
-  const clientMap = mapRes.ok  ? await mapRes.json()  : [];
+  const clientMap = Array.isArray(mapRes)  ? mapRes  : [];
   const reps      = repsRes.ok ? await repsRes.json() : [];
 
   // فلتر البيانات
@@ -41501,6 +41731,7 @@ async function pbAddBranch(){
     method:'POST', headers:H,
     body:JSON.stringify({branch_name:name, grp, route, status:'active', client_type:'B'})
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
   if(r.ok||r.status===201||r.status===204){
     msg.style.color='#065F46'; msg.textContent='✅ تم إضافة الفرع';
     document.getElementById('pb-new-name').value='';
@@ -41515,6 +41746,7 @@ async function pbToggleStatus(id, currentStatus){
   await fetch(`${SUPABASE_URL}/rest/v1/branches?id=eq.${id}`,{
     method:'PATCH', headers:H, body:JSON.stringify({status:newStatus})
   });
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
   loadPrivateBranches();
 }
 
@@ -41522,6 +41754,7 @@ async function pbDelete(id, name){
   if(!confirm(`حذف الفرع "${name}"؟`)) return;
   const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   await fetch(`${SUPABASE_URL}/rest/v1/branches?id=eq.${id}`,{method:'DELETE',headers:H});
+  mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
   showToast('✅ تم الحذف'); loadPrivateBranches();
 }
 
@@ -42021,10 +42254,10 @@ async function sinvLoadClientFilter(){
   try{
     const [clientsRes, mapRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name&order=name.asc`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`, {headers:H}),
+      mtBcmRows(),
     ]);
     const clients = clientsRes.ok ? await clientsRes.json() : [];
-    const map     = mapRes.ok ? await mapRes.json() : [];
+    const map     = Array.isArray(mapRes) ? mapRes : [];
     _sinvClientBranches = {};
     (Array.isArray(map)?map:[]).forEach(m=>{
       if(!m.client_name||!m.branch_name) return;
@@ -44352,10 +44585,10 @@ async function stkcmpLoadClientFilter(){
   try{
     const [clientsRes, mapRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/sales_clients?select=id,name&order=name.asc`, {headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branch_client_map?select=client_name,branch_name&limit=5000`, {headers:H}),
+      mtBcmRows(),
     ]);
     const clients = clientsRes.ok ? await clientsRes.json() : [];
-    const map     = mapRes.ok ? await mapRes.json() : [];
+    const map     = Array.isArray(mapRes) ? mapRes : [];
     _stkcmpClientBranches = {};
     (Array.isArray(map)?map:[]).forEach(m=>{
       if(!m.client_name||!m.branch_name) return;
@@ -50117,8 +50350,7 @@ async function hmFetchGroupBranchesList(grp){
   if(_hmGroupBranchesCache[grp]) return _hmGroupBranchesCache[grp];
   try{
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&grp=eq.${encodeURIComponent(grp)}&status=eq.active&order=branch_name.asc&limit=2000`,{headers:H});
-    const data = res.ok ? await res.json() : [];
+    const data = await mtBrRows({grp:'eq.'+grp, status:'eq.active'}, {order:'branch_name.asc'});
     _hmGroupBranchesCache[grp] = [...new Set((Array.isArray(data)?data:[]).map(b=>b.branch_name).filter(Boolean))];
   }catch(e){ _hmGroupBranchesCache[grp] = []; }
   return _hmGroupBranchesCache[grp];
@@ -51501,18 +51733,18 @@ async function asrInit(force=false){
   try{
     const [repsRes, delRes, branchRes] = await Promise.all([
       fetch(`${SUPABASE_URL}/rest/v1/users?role=eq.sales&level=eq.rep&status=eq.active&name=neq.${encodeURIComponent('تحت التعيين')}&select=id,name,grp,grps,route,routes,user_type,day_off,supervisors&order=name.asc&limit=500`,{headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,delivery_date${mtLiveQS('sales_deliveries')}&order=delivery_date.desc&limit=5000`,{headers:H}),
-      fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route&limit=3000`,{headers:H}),
+      // v5.23: كانت limit=5000 (سقف السيرفر 1000) من 6,664 فاتورة → آخر زيارة لكل مندوب كانت بتتحسب ناقصة
+      fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,delivery_date${mtLiveQS('sales_deliveries')}&order=delivery_date.desc`,H,1000,true),
+      mtBrRows(),
     ]);
     _ASR_REPS = repsRes.ok ? await repsRes.json() : [];
     _ASR_LAST_DEL = {};
-    if(delRes.ok){
-      const deliveries = await delRes.json();
-      deliveries.forEach(d=>{ if(d.rep_name && d.delivery_date && !_ASR_LAST_DEL[d.rep_name]) _ASR_LAST_DEL[d.rep_name]=d.delivery_date; });
+    if(Array.isArray(delRes)){
+      delRes.forEach(d=>{ if(d.rep_name && d.delivery_date && !_ASR_LAST_DEL[d.rep_name]) _ASR_LAST_DEL[d.rep_name]=d.delivery_date; });
     }
     _ASR_ROUTE_BRANCHES = {};
-    if(branchRes.ok){
-      (await branchRes.json()).forEach(b=>{ if(!b.route) return; if(!_ASR_ROUTE_BRANCHES[b.route]) _ASR_ROUTE_BRANCHES[b.route]=[]; _ASR_ROUTE_BRANCHES[b.route].push(b.branch_name); });
+    if(Array.isArray(branchRes)){
+      branchRes.forEach(b=>{ if(!b.route) return; if(!_ASR_ROUTE_BRANCHES[b.route]) _ASR_ROUTE_BRANCHES[b.route]=[]; _ASR_ROUTE_BRANCHES[b.route].push(b.branch_name); });
     }
     const totalRoutes = new Set(_ASR_REPS.flatMap(r=>Array.isArray(r.routes)?r.routes:(r.route?[r.route]:[]))).size;
     const ph = document.getElementById('asr-header-sub');
@@ -52536,8 +52768,7 @@ async function admLoadBranchCoords(){
   if(Object.keys(_admBranchCoords).length > 0) return;
   try{
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,lat,lng&status=eq.active&limit=1000`,{headers:H});
-    const json = res.ok ? await res.json().catch(()=>[]) : [];
+    const json = await mtBrRows({status:'eq.active'});
     json.forEach(b=>{ if(b.branch_name&&b.lat&&b.lng) _admBranchCoords[b.branch_name]={lat:+b.lat,lng:+b.lng}; });
   } catch(e){ console.warn('admLoadBranchCoords:', e); }
 }
@@ -55640,8 +55871,9 @@ async function sevLoadContext(){
   let planBranches = [];
   if(plans.length){
     const ids = plans.map(p=>p.id).join(',');
-    planBranches = await fetch(`${SUPABASE_URL}/rest/v1/plan_branches?plan_id=in.(${ids})&limit=3000`,{headers:H})
-      .then(r=>r.ok?r.json():[]).catch(()=>[]);
+    // v5.23: كانت limit=3000 (سقف السيرفر 1000) من 3,951 بند → خطط كانت بتتقري ناقصة
+    try{ planBranches = await fetchAllRows(`${SUPABASE_URL}/rest/v1/plan_branches?plan_id=in.(${ids})`, H, 1000, true); }
+    catch(e){ planBranches = []; mtFault('تقييم المشرفين','بنود الخطط (plan_branches)',e); }
   }
 
   const attEdits = await fetch(`${SUPABASE_URL}/rest/v1/attendance_edits?date=gte.${start}&date=lte.${end}&select=*`,{headers:H})
@@ -55664,8 +55896,10 @@ async function sevLoadContext(){
   // النقص/سحب المرتجع بيتسجلوا فعليًا من تطبيقات فريق المبيعات، بس بنتابعهم هنا كمؤشر متابعة)
   const missingRows = await fetch(`${SUPABASE_URL}/rest/v1/missing?select=id,name,grp,created_at,status&created_at=gte.${start}T00:00:00&created_at=lte.${end}T23:59:59&limit=10000`,{headers:H})
     .then(r=>r.ok?r.json():[]).catch(()=>[]);
-  const returnsRows = await fetch(`${SUPABASE_URL}/rest/v1/returns?${mtLiveQSHead('returns')}&select=id,name,grp,created_at,status&created_at=gte.${start}T00:00:00&created_at=lte.${end}T23:59:59&limit=10000`,{headers:H})
-    .then(r=>r.ok?r.json():[]).catch(()=>[]);
+  // v5.23: كانت limit=10000 (سقف السيرفر 1000) من 11,192 مرتجع في الشهر → معيار الاستجابة كان بيطلع غلط
+  let returnsRows = [];
+  try{ returnsRows = await fetchAllRows(`${SUPABASE_URL}/rest/v1/returns?${mtLiveQSHead('returns')}&select=id,name,grp,created_at,status&created_at=gte.${start}T00:00:00&created_at=lte.${end}T23:59:59`, H, 1000, true); }
+  catch(e){ returnsRows = []; mtFault('تقييم المشرفين','مرتجعات الفريق في الأسبوع (returns)',e); }
 
   return {
     start, end, periodLabel, H, supGroups, plans, planBranches, attEdits, locs, ssoOrders, missingRows, returnsRows, holidayRows,
@@ -56602,7 +56836,7 @@ async function revLoadContext(){
   const [deliveries, returns, branchesRaw, targets, overrides, holidayRows, promos, prevDeliveries, prevReturns, carInventory, stockRequests] = await Promise.all([
     fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,branch_name,route,client_name,total_net,total_tax,delivery_date,items&delivery_date=gte.${start}&delivery_date=lte.${end}${mtLiveQS('sales_deliveries')}`, H),
     fetchAllRows(`${SUPABASE_URL}/rest/v1/sales_returns?select=rep_name,branch_name,route,total_net,total_tax,return_date,items&return_date=gte.${start}&return_date=lte.${end}${mtLiveQS('sales_returns')}`, H),
-    fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route&limit=3000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
+    mtBrRows().catch(()=>[]),
     fetch(`${SUPABASE_URL}/rest/v1/rep_targets?select=*${mtLiveQS('rep_targets')}&limit=2000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
     fetch(`${SUPABASE_URL}/rest/v1/rep_achieved_overrides?select=*&limit=2000`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
     fetch(`${SUPABASE_URL}/rest/v1/holidays?select=date,grp,exceptions&date=gte.${start}&date=lte.${end}`,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]),
@@ -58294,8 +58528,9 @@ async function plansLoad(mode = 'coord') {
     const ids = plans.map(p => p.id).join(',');
     if (!plans[0]._legacy) {
       // الجديد
-      const bUrl = `${SUPABASE_URL}/rest/v1/plan_branches?plan_id=in.(${ids})&order=branch_name.asc&limit=2000`;
-      allBranches = await fetch(bUrl, { headers: PLANS_H() }).then(r => r.ok ? r.json() : []).catch(() => []);
+      const bUrl = `${SUPABASE_URL}/rest/v1/plan_branches?plan_id=in.(${ids})&order=branch_name.asc`;
+      try{ allBranches = await fetchAllRows(bUrl, PLANS_H(), 1000, true); }
+      catch(e){ allBranches = []; mtFault('خطط التنسيق','بنود الخطط (plan_branches)',e); }
       // فلتر geo
       if (geoFilter !== 'all') allBranches = allBranches.filter(b => b.geo_status === geoFilter);
     } else {
@@ -59042,8 +59277,10 @@ async function teamPlansLoad(){
   let branches = [];
   if(plans.length){
     const ids = plans.map(p=>p.id).join(',');
-    const bRes = await fetch(`${SUPABASE_URL}/rest/v1/plan_branches?plan_id=in.(${ids})&limit=2000`,{headers:H})
-      .then(r=>r.ok?r.json().catch(()=>[]):[]).catch(()=>[]);
+    // v5.23: بترقيم صفحات — 3,951 بند فوق سقف الـ1000
+    let bRes = [];
+    try{ bRes = await fetchAllRows(`${SUPABASE_URL}/rest/v1/plan_branches?plan_id=in.(${ids})`, H, 1000, true); }
+    catch(e){ mtFault('خطط الفريق','بنود الخطط (plan_branches)',e); }
     branches = Array.isArray(bRes) ? bRes : [];
   }
 
@@ -59439,10 +59676,7 @@ async function buildSupInfoMap(plans){
     ).then(r=>r.ok?r.json():[]).catch(()=>[]);
 
     // جيب عدد الفروع والمنسقين لكل مجموعة/خط سير
-    const branchStats = await fetch(
-      `${SUPABASE_URL}/rest/v1/branches?select=route,grp`,
-      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}
-    ).then(r=>r.ok?r.json():[]).catch(()=>[]);
+    const branchStats = await mtBrRows().catch(()=>[]);
 
     const repStats = await fetch(
       `${SUPABASE_URL}/rest/v1/users?level=eq.rep&select=name,route,grp`,
@@ -63000,8 +63234,8 @@ async function advisorInit(){
     const H = {'apikey':SUPABASE_KEY,'Authorization':'Bearer '+SUPABASE_KEY,'Accept':'application/json'};
     const [cl, bmap, branchesRaw] = await Promise.all([
       fetch(SUPABASE_URL+'/rest/v1/sales_clients?select=name,client_type&order=name.asc&limit=200',{headers:H}).then(r=>r.json()).catch(()=>[]),
-      fetch(SUPABASE_URL+'/rest/v1/branch_client_map?select=branch_name,client_name&limit=5000',{headers:H}).then(r=>r.json()).catch(()=>[]),
-      fetch(SUPABASE_URL+'/rest/v1/branches?select=branch_name,route&order=route.asc&limit=5000',{headers:H}).then(r=>r.json()).catch(()=>[]),
+      mtBcmRows().catch(()=>[]),
+      mtBrRows({}, {order:'route.asc'}).catch(()=>[]),
     ]);
     (Array.isArray(bmap)?bmap:[]).forEach(m=>{
       if(!m.client_name||!m.branch_name) return;
@@ -63174,7 +63408,7 @@ async function advisorRun(){
       fetch(SUPABASE_URL+'/rest/v1/sales_clients?select=name,client_type,discount_pct&limit=200',{headers:H}).then(r=>r.json()).catch(()=>[]),
       // ══ بيانات جديدة ══
       fetch(SUPABASE_URL+'/rest/v1/staff?active=eq.true&select=name,role,grp,reports_to&order=role.asc&limit=100',{headers:H}).then(r=>r.json()).catch(()=>[]),
-      fetch(SUPABASE_URL+'/rest/v1/branches?status=eq.active&select=branch_name,route,grp,rep_name,rep_name2,rep_name3&order=grp.asc,route.asc&limit=3000',{headers:H}).then(r=>r.json()).catch(()=>[]),
+      mtBrRows({status:'eq.active'}, {order:'grp.asc,route.asc'}).catch(()=>[]),
       fetch(SUPABASE_URL+'/rest/v1/sales_plans_plus?select=id,staff_name,sector,created_at,week_start,week_end,status&order=created_at.desc&limit=60',{headers:H}).then(r=>r.json()).catch(()=>[]),
       fetchAllRows(SUPABASE_URL+'/rest/v1/sales_plan_items?select=plan_id,visit_date,area,client_name,rep_name,notes', H).catch(()=>[]),
       fetch(SUPABASE_URL+'/rest/v1/supply_requests?select=name,route,snf,qty,date,status,grp,note&order=created_at.desc&limit=300',{headers:H}).then(r=>r.json()).catch(()=>[]),
