@@ -1,4 +1,18 @@
-<!-- mansek-app.html v7.10 — 2026-12-11 -->
+<!-- mansek-app.html v7.11 — 2026-12-13 -->
+<!--
+  v7.11 — base md5 7618246c182fedf0ca4b6d01431f0025 (v7.10)
+  1) جدول messages: القراءة بقت على صفحات. السقف الحقيقي في api-coord هو 500 صف مش 1000
+     (اتقاس بنداء حقيقي على اللايف: 500 صف بالظبط، ids من 729 لـ 227، وأقدم رسالة 2026-07-20)،
+     والحماية العامة (PAGE_ROWS = 1000) مابتنطقش على 500 — فالرسائل كانت بتتقص بصمت من غير
+     أي تحذير، لا على الشاشة ولا في الكونسول.
+     coord.messages() بقت _readMessagesAll: بتطلب limit=1000 مع offset = 0, 500, 1000... (بيتقدّم
+     بعدد الصفوف اللي وصلت فعلاً) لحد ما السيرفر يرجّع صفحة فاضية. أول صفحة فشلت = القراءة فشلت (مش "مفيش رسائل")،
+     وصفحة بعدها فشلت = بترجّع اللي وصل + تحذير.
+  2) لو الدالة لسه بتتجاهل offset (زي اللايف دلوقتي) اللوب بيوقف عند أول صفحة مكررة، بيعلّم
+     مرة واحدة على الشاشة، وباقي الجلسة بيرجع لطلب واحد بس — من غير سبام كل 30 ثانية.
+  الكلاينت جاهز للترقيم، بس القايمة الكاملة مش هتظهر غير بعد ما دالة api-coord تتعدل وتترفع.
+  مفيش أي تغيير في الفلترة ولا في العرض ولا في الكتابة (mark-read / delete-messages / reply-message).
+-->
 <!--
   v7.10 — base md5 8d9759d770669c0ee0d28bc12377d24b (v7.9)
   1) skuOn و skuStock في طلب saveVisit بقوا عدد الأصناف (snf) المميزة اللي كميتها > 0 —
@@ -1547,6 +1561,62 @@ const mtApi = (() => {
     console.warn('[mtApi] ' + msg);
   }
 
+  // ── v7.11: قراءة الرسائل على صفحات — السقف الحقيقي في api-coord هو 500 صف ──
+  // اتقاس بنداء حقيقي على اللايف: action=messages بيرجّع 500 صف بالظبط، و limit=2 و
+  // offset=1000 و offset=2000 كلهم بيرجّعوا نفس الـ500 — يعني الدالة بتتجاهل الاتنين.
+  // الحماية اللي فوق (PAGE_ROWS = 1000) مابتنطقش على 500، فالرسائل كانت بتتقص بصمت.
+  const MSG_PAGE = 1000;
+  let _msgPagingOff = false;   // اتأكدنا إن السيرفر بيتجاهل offset → طلب واحد بس باقي الجلسة
+  let _msgCutWarned = false;   // التحذير مرة واحدة، مش كل 30 ثانية مع كل poll
+  function _warnMsgCut(shown, note){
+    if(_msgCutWarned) return;
+    _msgCutWarned = true;
+    const msg = 'الرسائل راجعة ' + shown + ' صف بس — ' + note;
+    try{ if(typeof window.sbGuardWarn === 'function') window.sbGuardWarn(msg); }
+    catch(e){ console.warn('sbGuardWarn failed:', e); }
+    console.warn('[mtApi] ' + msg);
+  }
+  async function _messagesPage(offset){
+    const u = new URL(`${_baseUrl}/api-coord`);
+    u.searchParams.set('action', 'messages');
+    u.searchParams.set('limit', String(MSG_PAGE));
+    u.searchParams.set('offset', String(offset));
+    const r = await fetch(u.toString(), {method:'GET', headers:{'x-app-key':_appKey,'Content-Type':'application/json'}});
+    if(!r.ok) throw new MtApiError('HTTP ' + r.status, r.status, 'api-coord', 'messages');
+    const j = await r.json();
+    if(!Array.isArray(j)) throw new MtApiError('رد مش صفوف', 0, 'api-coord', 'messages');
+    return j;
+  }
+  async function _readMessagesAll(){
+    // السيرفر بيتجاهل offset (اتأكد قبل كده) — مش مستاهل نطلب نفس الصفحة تاني كل مرة
+    if(_msgPagingOff) return _messagesPage(0);
+
+    const seen = new Set();
+    const rows = [];
+    let off = 0;
+    for(let guard = 0; guard < 60 && off < MAX_ROWS; guard++){
+      let part;
+      try{
+        part = await _messagesPage(off);
+      }catch(e){
+        if(!rows.length) throw e;   // أول صفحة فشلت → القراءة فشلت، مش "مفيش رسائل"
+        _warnMsgCut(rows.length, 'القراءة وقفت عند الصفحة ' + (guard + 1) + ' (' + (e && e.message ? e.message : e) + ')');
+        return rows;
+      }
+      if(!part.length) return rows;                        // صفحة فاضية = خلصت خلاص
+      const fresh = part.filter(m => !seen.has(String(m.id)));
+      if(!fresh.length){                                   // نفس الصفحة راجعة = الأوفست بيتجاهل
+        _msgPagingOff = true;
+        _warnMsgCut(rows.length, 'الدالة api-coord لسه مش بتدعم الترقيم، فالأقدم من كده مش ظاهر');
+        return rows;
+      }
+      fresh.forEach(m => { seen.add(String(m.id)); rows.push(m); });
+      off += part.length;   // بنتقدّم بعدد الصفوف اللي وصلت فعلاً، مش بحجم الطلب — السيرفر ممكن يقلّم limit
+    }
+    _warnMsgCut(rows.length, 'وصلنا لحد ' + MAX_ROWS + ' صف');
+    return rows;
+  }
+
   function init(baseUrl, appKey) {
     _baseUrl = baseUrl.replace(/\/+$/, '');
     _appKey = appKey;
@@ -1774,9 +1844,9 @@ const mtApi = (() => {
   // ─── Coord (api-coord) — جديد ──────────────────────────
 
   const coord = {
-    /** كل الرسائل */
+    /** كل الرسائل — v7.11: على صفحات لحد آخر رسالة (السقف القديم كان 500 صف بصمت) */
     messages() {
-      return call('api-coord', 'messages');
+      return _readMessagesAll();
     },
     /** تعليم رسالة مقروءة — POST */
     markRead(id, name) {
