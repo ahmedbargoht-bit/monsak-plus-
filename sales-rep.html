@@ -160,9 +160,60 @@
       }
     }
   }
+  // (13/12) مسار البروكسي api-table: التطبيق بيقرا الجداول عن طريق /functions/v1/api-table?table=...
+  // مش /rest/v1/ مباشرة، فالحماية القديمة كانت بتعدّيه من غير ما تشوفه — ونفس حد الـ 1000 صف
+  // كان بيقص الرد بصمت. هنا بنفس المنطق: لو الرد رجع 1000 صف بالظبط بنجيب الباقي بصفحات.
+  async function apiTableRead(input, init, url){
+    var method = String((init && init.method) || 'GET').toUpperCase();
+    if(method !== 'GET') return _f(input, init);
+    if(hget(init && init.headers, 'range') || /[?&]offset=/.test(url)) return _f(input, init);
+    var lm = url.match(/[?&]limit=(\d+)/), lim = lm ? +lm[1] : 0;
+    var res;
+    try{ res = await fRetry(input, init); }
+    catch(e){ if(navigator.onLine !== false) warnIncomplete('الاتصال بالسيرفر اتقطع — في بيانات ماتحملتش'); throw e; }
+    if(!res.ok){ if(res.status >= 500 || res.status === 400 || res.status === 404) warnIncomplete('في بيانات ماتحملتش من السيرفر (خطأ '+res.status+')'); return res; }
+    var data;
+    try{ data = await res.clone().json(); }catch(e){ return res; }
+    if(!Array.isArray(data)) return res;
+    if(lim && lim < PAGE){
+      if(lim >= 50 && data.length === lim) warnIncomplete('القايمة دي وصلت للحد الأقصى ('+lim+' صف) — ممكن يكون فيه صفوف زيادة ماتعرضتش');
+      return res;
+    }
+    if(data.length !== PAGE) return res;
+    var want = lim || MAX_ROWS;
+    var row = data[0] || {};
+    var keys = Object.keys(row).filter(function(k){ var v=row[k]; return v===null || typeof v!=='object'; });
+    var base = delParam(url, 'limit');
+    var om = base.match(/[?&]order=([^&]*)/);
+    var have = om ? decodeURIComponent(om[1]).split(',').map(function(s){ return s.split('.')[0].trim(); }) : [];
+    var tie = (keys.indexOf('id')>=0 ? ['id'] : keys).filter(function(k){ return have.indexOf(k)<0; });
+    var ordered = base;
+    if(tie.length) ordered = setParam(base, 'order', (om ? om[1]+',' : '') + tie.map(encodeURIComponent).join(','));
+    var all = data.slice(), prevFirst = (data[0] && data[0].id != null) ? ('id:'+data[0].id) : JSON.stringify(data[0] || null);
+    for(var off = PAGE; off < want; off += PAGE){
+      var n = Math.min(PAGE, want-off), r;
+      try{ r = await fRetry(setParam(setParam(ordered,'limit',n),'offset',off), init); }
+      catch(e){ console.warn('[sbGuard] api-table', e); return res; }
+      if(!r.ok){ console.warn('[sbGuard] api-table تعذّر تحميل باقي الصفوف:', r.status, url); return res; }
+      var part;
+      try{ part = await r.json(); }catch(e){ return res; }
+      if(!Array.isArray(part)) return res;
+      if(part.length){
+        var first = (part[0] && part[0].id != null) ? ('id:'+part[0].id) : JSON.stringify(part[0]);
+        // لو السيرفر تجاهل offset ورجّع نفس الصفحة تاني، منكمّلش عشان مانكررش صفوف
+        if(first === prevFirst){ console.warn('[sbGuard] api-table مابيرجعش صفحات (offset متجاهل):', url); return res; }
+        prevFirst = first;
+      }
+      all.push.apply(all, part);
+      if(part.length < n) break;
+    }
+    if(lim && all.length === lim) warnIncomplete('القايمة دي وصلت للحد الأقصى ('+lim+' صف) — ممكن يكون فيه صفوف زيادة ماتعرضتش');
+    return new Response(JSON.stringify(all), {status:200, headers:{'Content-Type':'application/json'}});
+  }
   window.fetch = async function(input, init){
     if(typeof input !== 'string' && !(input instanceof URL)) return _f(input, init);
     var url = String(input);
+    if(/\/functions\/v1\/api-table(\?|$)/.test(url)) return apiTableRead(input, init, url);
     var m = url.match(/\/rest\/v1\/(rpc\/)?([A-Za-z0-9_]+)/);
     if(!m) return _f(input, init);
     var isRpc = !!m[1], method = String((init && init.method) || 'GET').toUpperCase();
