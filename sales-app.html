@@ -3106,6 +3106,18 @@ async function sbGet(table, params={}, opts={}){
   }catch(e){ return []; }
 }
 
+// نفس sbGet بس بترجّع كل الصفوف عن طريق sbFetchAll بدل سقف ثابت —
+// للقراءات اللي ممكن تعدّي 1000 صف (زي بنود خطة أسبوع فيها فروع كتير).
+async function sbGetAll(table, params={}, opts={}){
+  let url = `${SUPABASE_URL}/rest/v1/${table}?select=*`;
+  Object.entries(params).forEach(([k,v])=>{
+    if(v!==undefined && v!==null && v!=='') url+=`&${k}=eq.${encodeURIComponent(v)}`;
+  });
+  if(opts.order) url+=`&order=${opts.order}`;
+  const rows = await sbFetchAll(url);
+  return Array.isArray(rows) ? rows : [];
+}
+
 // Supabase/PostgREST بيرجع بحد أقصى 1000 صف في أي طلب واحد حتى لو الـ limit المطلوب أكبر —
 // أي زيادة عن كده بتتقطع بصمت من غير أي error. دالة عامة بتاخد URL كامل جاهز (مبني بفلاتر ديناميكية)
 // وبتجيب كل الصفحات مع بعض بدل الاعتماد على limit ثابت.
@@ -3113,7 +3125,7 @@ async function sbGet(table, params={}, opts={}){
 // عشان الشاشة تعرف تقول "التحميل اتقطع" بدل ما تعرض أرقام ناقصة في صمت.
 async function sbFetchAll(baseUrl, headers, meta){
   const H = headers || {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
-  const pageSize=1000, hardCap=50000;
+  const pageSize=1000, hardCap=100000;
   let all=[], offset=0, failed=false, capped=false, requests=0;
   while(offset<hardCap){
     const sep = baseUrl.includes('?') ? '&' : '?';
@@ -3141,7 +3153,7 @@ async function sbFetchAll(baseUrl, headers, meta){
 function sbCutMsg(meta, what){
   if(!meta || (!meta.failed && !meta.capped)) return '';
   return meta.capped
-    ? `تحميل ${what} وقف عند سقف 50,000 صف — ضيّق الفترة الزمنية`
+    ? `تحميل ${what} وقف عند سقف 100,000 صف — ضيّق الفترة الزمنية`
     : `تحميل ${what} اتقطع قبل ما يخلص (${meta.rows||0} صف وصل)`;
 }
 function sbCutWarn(meta, what){
@@ -3614,19 +3626,19 @@ async function loadSplashAlerts(){
   if(!grps){ if(alertsEl) alertsEl.innerHTML=''; return; }
 
   try{
-    const _spMeta={};
+    const _spMeta={}, _spMetaR={}, _spMetaM={};
     const [rets, miss, prods] = await Promise.all([
-      // مرتجعات جديدة اليوم
-      fetch(`${SUPABASE_URL}/rest/v1/returns?grp=in.(${grps})&status=eq.new&select=id`,
-        {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]),
+      // مرتجعات جديدة اليوم — كانت fetch عادية بسقف Supabase الصامت 1000 → sbFetchAll صريحة
+      sbFetchAll(`${SUPABASE_URL}/rest/v1/returns?grp=in.(${grps})&status=eq.new&select=id&order=id.asc`,null,_spMetaR),
       // نواقص اليوم
-      fetch(`${SUPABASE_URL}/rest/v1/missing?grp=in.(${grps})&created_at=gte.${today}T00:00:00&select=id`,
-        {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}}).then(r=>r.ok?r.json():[]),
+      sbFetchAll(`${SUPABASE_URL}/rest/v1/missing?grp=in.(${grps})&created_at=gte.${today}T00:00:00&select=id&order=id.asc`,null,_spMetaM),
       // أصناف قرب انتهاء الصلاحية
       sbFetchAll(`${SUPABASE_URL}/rest/v1/products?grp=in.(${grps})&select=snf,date_shelf,months_shelf,date_stock,months_stock&order=created_at.desc`,null,_spMeta),
     ]);
 
     sbCutWarn(_spMeta, 'أصناف الصلاحية');
+    sbCutWarn(_spMetaR, 'مرتجعات تحتاج سحب');
+    sbCutWarn(_spMetaM, 'نواقص اليوم');
     const retCount  = Array.isArray(rets) ? rets.length : 0;
     const missCount = Array.isArray(miss) ? miss.length : 0;
 
@@ -3732,7 +3744,7 @@ async function checkPromoBanner(){
           const grps = cu.groups||[];
           const grpFilter = grps.map(g=>encodeURIComponent(g)).join(',');
           const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
-          const branches = await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&grp=in.(${grpFilter})&status=neq.inactive`,{headers:H}).then(x=>x.ok?x.json():[]).catch(()=>[]);
+          const branches = await sbFetchAll(`${SUPABASE_URL}/rest/v1/branches?select=branch_name&grp=in.(${grpFilter})&status=neq.inactive&order=branch_name.asc`,H);
           myBranches = branches.map(b=>b.branch_name||'');
         }
         const matched = await pbMatchTargetClients(clients, myBranches);
@@ -4174,8 +4186,11 @@ async function rbEnsurePrices(){
   if(_rbPrices && _rbPrices.length) return;
   try{
     const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/sales_prices?select=*&order=snf_name.asc&limit=2000`, {headers:H});
-    _rbPrices = r.ok ? await r.json() : (_rbPrices||[]);
+    // كان limit=2000 (وسقف Supabase بيرد 1000 بس) → sbFetchAll صريحة
+    const _prcMeta={};
+    const rows = await sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_prices?select=*&order=snf_name.asc,id.asc`, H, _prcMeta);
+    sbCutWarn(_prcMeta, 'أسعار الأصناف');
+    _rbPrices = (Array.isArray(rows) && rows.length) ? rows : (_rbPrices||[]);
   }catch(e){ console.warn('rbEnsurePrices error', e); }
 }
 function rbPriceFor(name){
@@ -5687,17 +5702,20 @@ async function apLoad(){
   // جيب خطط المبيعات حسب الصلاحية
   let url;
   if(cu.level==='gm'){
-    url = `${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&order=supervisor_name.asc&limit=100`;
+    url = `${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&order=supervisor_name.asc,id.asc`;
   } else if(cu.level==='manager'){
     // مدير البيع — يشوف كل خطط المشرفين في نفس الأسبوع
-    url = `${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&order=supervisor_name.asc&limit=200`;
+    url = `${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&order=supervisor_name.asc,id.asc`;
   } else {
     // مشرف — يشوف خطته فقط
     const encodedName = encodeURIComponent(cu.name);
-    url = `${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&supervisor_name=eq.${encodedName}&limit=5`;
+    url = `${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&supervisor_name=eq.${encodedName}&order=id.asc`;
   }
 
-  const plans = await fetch(url,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+  // سقوف 100/200/5 اتشالت — sbFetchAll صريحة
+  const _apMeta={};
+  const plans = await sbFetchAll(url,H,_apMeta);
+  sbCutWarn(_apMeta, 'خطط الأسبوع');
 
   // فلتر المشرف
   const supSel = document.getElementById('ap-sup-filter');
@@ -5717,8 +5735,11 @@ async function apLoad(){
   let allItems = [];
   if(filtered.length){
     const ids = filtered.map(p=>p.id).join(',');
-    const itemsUrl = `${SUPABASE_URL}/rest/v1/weekly_plan_items?select=*&plan_id=in.(${ids})&order=day_date.asc&limit=3000`;
-    allItems = await fetch(itemsUrl,{headers:H}).then(r=>r.ok?r.json():[]).catch(()=>[]);
+    // كان limit=3000 ثابت → sbFetchAll صريحة (خطة الأسبوع ممكن تعدّي السقف ده)
+    const itemsUrl = `${SUPABASE_URL}/rest/v1/weekly_plan_items?select=*&plan_id=in.(${ids})&order=day_date.asc,id.asc`;
+    const _apItemsMeta={};
+    allItems = await sbFetchAll(itemsUrl,H,_apItemsMeta);
+    sbCutWarn(_apItemsMeta, 'بنود خطط الأسبوع');
   }
 
   _apPlans = filtered;
@@ -6135,14 +6156,15 @@ async function loadPlan(){
   if(cu.level==='gm' || cu.level==='manager'){
     // GM ومدير البيع — يشوفوا كل الخطط
     try{
-      const url=`${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&order=supervisor_name.asc&limit=200`;
-      const res=await fetch(url,{headers:H});
-      const allPlans = res.ok ? await res.json().catch(()=>[]) : [];
+      const url=`${SUPABASE_URL}/rest/v1/weekly_plans?select=*&week_start=eq.${ws}&order=supervisor_name.asc,id.asc`;
+      const _gmPlansMeta={};
+      const allPlans = await sbFetchAll(url,H,_gmPlansMeta);
+      sbCutWarn(_gmPlansMeta, 'خطط الأسبوع');
       currentPlan = allPlans[0]||null;
       planItems = [];
       for(const p of allPlans){
         if(p.id){
-          const items = await sbGet('weekly_plan_items',{plan_id:p.id},{order:'day_date.asc',limit:500});
+          const items = await sbGetAll('weekly_plan_items',{plan_id:p.id},{order:'day_date.asc'});
           planItems = planItems.concat(items);
         }
       }
@@ -6154,7 +6176,7 @@ async function loadPlan(){
   }
 
   // مشرف مبيعات — جيب أو أنشئ خطته
-  let plans = await sbGet('weekly_plans',{supervisor_name:cu.name, week_start:ws},{limit:5});
+  let plans = await sbGetAll('weekly_plans',{supervisor_name:cu.name, week_start:ws},{order:'id.asc'});
   // جيب أحدث خطة مش مرفوضة
   let activePlan = (plans||[]).find(p=>p.status!=='rejected');
   if(!activePlan){
@@ -6166,7 +6188,7 @@ async function loadPlan(){
     currentPlan = activePlan;
   }
   if(currentPlan?.id){
-    planItems = await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc',limit:500});
+    planItems = await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc'});
   }
   renderPlanDays();
   checkPlanAlerts();
@@ -6668,7 +6690,7 @@ async function saveTaskToPlan(){
     target_coord:   payload.target_coord  || 0,
   };
   await sbPost('weekly_plan_items', safePayload);
-  planItems = await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc',limit:200});
+  planItems = await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc'});
   renderPlanDays();
   closeModal('modal-task');
   // reset fields
@@ -6726,7 +6748,7 @@ async function executeTask(status){
   });
   // تحديث نقاط الخطة
   if(currentPlan?.id){
-    const allItems = await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{limit:200});
+    const allItems = await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'id.asc'});
     const totalPts = allItems.filter(i=>i.status==='done').reduce((s,i)=>s+(TASK_POINTS[i.task_type]||0),0);
     const rate = allItems.length>0?allItems.filter(i=>i.status==='done').length/allItems.length*100:0;
     await fetch(`${SUPABASE_URL}/rest/v1/weekly_plans?id=eq.${currentPlan.id}`,{
@@ -6735,7 +6757,7 @@ async function executeTask(status){
       body: JSON.stringify({total_points:totalPts, completion_rate:rate})
     });
   }
-  planItems = await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc',limit:200});
+  planItems = await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc'});
   renderPlanDays();
   closeModal('modal-execute');
   showToast(`✓ تم التنفيذ! +${pts} نقطة`,'ok');
@@ -6767,7 +6789,7 @@ async function saveModification(){
     headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=minimal'},
     body: JSON.stringify(patch)
   });
-  planItems = await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc',limit:200});
+  planItems = await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc'});
   renderPlanDays();
   closeModal('modal-modify');
   showToast('تم تعديل المهمة مع حفظ سبب التعديل','ok');
@@ -8290,26 +8312,21 @@ async function srSelectRoute(routeObj, chipEl){
   if(branches.length){
     try{
       const H = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
-      const [r, sr] = await Promise.all([
-        fetch(`${SUPABASE_URL}/rest/v1/branches?branch_name=in.(${branches.map(b=>`"${b}"`).join(',')})&select=branch_name,rep_name,grp&limit=500`,{headers:H}),
-        fetch(`${SUPABASE_URL}/rest/v1/grp_supervisors?select=grp,supervisor`,{headers:H})
+      // القراءتين بقوا sbFetchAll صريحة (branches عليها 1,038 صف، والسقف الثابت 500 مكان خطر)
+      const [data, supData] = await Promise.all([
+        sbFetchAll(`${SUPABASE_URL}/rest/v1/branches?branch_name=in.(${branches.map(b=>`"${b}"`).join(',')})&select=branch_name,rep_name,grp&order=branch_name.asc`,H),
+        sbFetchAll(`${SUPABASE_URL}/rest/v1/grp_supervisors?select=grp,supervisor&order=grp.asc`,H)
       ]);
       const grpSupMap = {};
-      if(sr.ok){
-        const supData = await sr.json().catch(()=>[]);
-        (Array.isArray(supData)?supData:[]).forEach(s=>{ if(s.grp) grpSupMap[s.grp]=s.supervisor||'—'; });
-      }
-      if(r.ok){
-        const data = await r.json();
-        data.forEach(b=>{
-          const supName = grpSupMap[b.grp] || '—';
-          _srBranchData[b.branch_name] = {
-            rep_name:        b.rep_name || '—',
-            supervisor_name: supName
-          };
-          if(supName!=='—') _srCurrentSupervisor = supName;
-        });
-      }
+      (Array.isArray(supData)?supData:[]).forEach(s=>{ if(s.grp) grpSupMap[s.grp]=s.supervisor||'—'; });
+      (Array.isArray(data)?data:[]).forEach(b=>{
+        const supName = grpSupMap[b.grp] || '—';
+        _srBranchData[b.branch_name] = {
+          rep_name:        b.rep_name || '—',
+          supervisor_name: supName
+        };
+        if(supName!=='—') _srCurrentSupervisor = supName;
+      });
     }catch(e){}
   }
 
@@ -8733,8 +8750,9 @@ async function rptOnGrpChange(){
   rptClear(); rptShowLoc();
   if(!g) return;
   try{
-    const r=await fetch(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp,rep_name,rep_name2,rep_name3,lat,lng&grp=eq.${encodeURIComponent(g)}&limit=3000`,{headers:_rHdr(),cache:'no-store'});
-    const d=await r.json(); _rptBranchRows=Array.isArray(d)?d:[];
+    // كان limit=3000 → sbFetchAll صريحة
+    const d=await sbFetchAll(`${SUPABASE_URL}/rest/v1/branches?select=branch_name,route,grp,rep_name,rep_name2,rep_name3,lat,lng&grp=eq.${encodeURIComponent(g)}&order=branch_name.asc`,_rHdr());
+    _rptBranchRows=Array.isArray(d)?d:[];
   }catch(e){ _rptBranchRows=[]; }
   const routes=[...new Map(_rptBranchRows.filter(b=>b.route).map(b=>[_rNorm(b.route),b.route])).values()].sort((a,b)=>a.localeCompare(b,'ar'));
   routes.forEach(x=>{ const o=document.createElement('option'); o.value=x; o.textContent=x; rs.appendChild(o); });
@@ -8764,6 +8782,23 @@ function rptShowLoc(){
   box.innerHTML=`<a href="https://www.google.com/maps/search/?api=1&query=${lat},${lng}" target="_blank" rel="noopener" style="display:flex;align-items:center;gap:6px;font-size:13px;font-weight:700;color:#1A73E8;background:#EAF2FE;border:1px solid #BBD3F8;border-radius:9px;padding:8px 12px;text-decoration:none"><i class="ti ti-map-pin"></i> لوكيشن الفرع — افتح في خرائط جوجل</a>`;
 }
 function rptOnBranchChange(){ rptShowLoc(); rptPreview(); }
+// أصناف آخر تقرير منسق لفرع.
+// كان limit=600 ثابت على products (72,060 صف). أكبر تقرير منسق دلوقتي 67 صف (من 4,517 تقرير)،
+// يعني السقف مش بيقطع النهارده — بس هو سقف ثابت على جدول بيكبر، ونفس عيب الـ1000.
+// بقى: صف التقرير الأحدث، وبعده كل صفوفه بـ sbFetchAll.
+async function rptBranchProducts(encBn){
+  const _m={};
+  const top = await fetch(`${SUPABASE_URL}/rest/v1/products?select=visit_id,name,created_at&branch=eq.${encBn}&order=created_at.desc,id.desc&limit=1`,{headers:_rHdr()})
+    .then(r=>r.ok?r.json():[]).catch(()=>[]);
+  if(!Array.isArray(top) || !top.length) return [];
+  const t0 = top[0];
+  const since = new Date(new Date(t0.created_at).getTime()-7*86400000).toISOString();
+  const u = `${SUPABASE_URL}/rest/v1/products?select=name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at&branch=eq.${encBn}&created_at=gte.${encodeURIComponent(since)}&order=created_at.desc,id.desc`;
+  const rows = await sbFetchAll(u,null,_m);
+  sbCutWarn(_m, 'تقرير المنسق للفرع');
+  return Array.isArray(rows) ? rows : [];
+}
+
 async function rptPreview(){
   const bn=document.getElementById('rpt-branch')?.value||'';
   const st=document.getElementById('rpt-status'), box=document.getElementById('rpt-result');
@@ -8773,11 +8808,11 @@ async function rptPreview(){
   try{
     const enc=encodeURIComponent, H={headers:_rHdr()};
     const coords=(()=>{ const b=_rptBranchRows.find(x=>x.branch_name===bn); return b?[b.rep_name,b.rep_name2,b.rep_name3].filter(Boolean):[]; })();
-    const [pr, dr]=await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/products?select=name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at&branch=eq.${enc(bn)}&order=created_at.desc&limit=600`,H),
-      fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,delivery_date,items&deleted_at=is.null&branch_name=eq.${enc(bn)}&order=delivery_date.desc&limit=60`,H),
+    const [prod, dr]=await Promise.all([
+      rptBranchProducts(enc(bn)),
+      fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,delivery_date,items&deleted_at=is.null&branch_name=eq.${enc(bn)}&order=delivery_date.desc,id.desc&limit=60`,H),
     ]);
-    const prod=pr.ok?await pr.json():[]; let dels=dr.ok?await dr.json():[];
+    let dels=dr.ok?await dr.json():[];
     if(!dels.length){
       const pat=_rNorm(bn).split(' ').join('*');
       const r2=await fetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?select=rep_name,delivery_date,items&deleted_at=is.null&branch_name=ilike.*${enc(pat)}*&order=delivery_date.desc&limit=60`,H);
@@ -8800,8 +8835,14 @@ async function rptPreview(){
     } else {
       // مفيش فواتير تسليم من التطبيق للفرع ده → نرجع لآخر فاتورة مسجّلة في ملفات فواتير MT (جريد) بنفس اسم الموقع
       try{
-        const r3=await fetch(`${SUPABASE_URL}/rest/v1/tamr_sales_items?select=rep,invoice_date,item,qty_piece,qty_carton&customer_site=eq.${enc(bn)}&order=invoice_date.desc&limit=200`,H);
-        const t=r3.ok?await r3.json():[];
+        // كان limit=200 على كل التواريخ → بقى: آخر تاريخ فاتورة، وبعدين كل بنود الفاتورة بـ sbFetchAll
+        const _tm={};
+        const r3=await fetch(`${SUPABASE_URL}/rest/v1/tamr_sales_items?select=invoice_date&customer_site=eq.${enc(bn)}&order=invoice_date.desc&limit=1`,H);
+        const _lastRow=r3.ok?(await r3.json().catch(()=>[])):[];
+        const t=(Array.isArray(_lastRow)&&_lastRow.length)
+          ? await sbFetchAll(`${SUPABASE_URL}/rest/v1/tamr_sales_items?select=rep,invoice_date,item,qty_piece,qty_carton&customer_site=eq.${enc(bn)}&invoice_date=eq.${encodeURIComponent(_lastRow[0].invoice_date)}&order=invoice_date.desc,id.desc`,H,_tm)
+          : [];
+        sbCutWarn(_tm, 'فواتير MT للفرع');
         if(Array.isArray(t)&&t.length){
           const d0=t[0].invoice_date, docs=t.filter(x=>x.invoice_date===d0), im={};
           docs.forEach(x=>{ const n=(x.item||'').trim(); if(n) im[n]=(im[n]||0)+(+x.qty_piece||0); });
@@ -10864,7 +10905,7 @@ async function saveDayVisit(){
     });
   }
 
-  planItems = await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc',limit:500});
+  planItems = await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc'});
   renderPlanDays();
   renderDayItems(selectedDay);
   shUpdateKPI();
@@ -10911,7 +10952,7 @@ async function saveDayRep(){
     task_type:'rep_follow', status:'pending',
     route, rep_name:rep, visit_type:goals, notes:note,
   });
-  planItems=await sbGet('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc',limit:500});
+  planItems=await sbGetAll('weekly_plan_items',{plan_id:currentPlan.id},{order:'day_date.asc,id.asc'});
   renderPlanDays(); renderDayItems(selectedDay); shUpdateKPI();
   closeModal('modal-day-rep');
   showToast('✅ تم إضافة متابعة المندوب');
@@ -11085,8 +11126,8 @@ async function loadAchievedPanel(){
     const data=r.ok?await r.json().catch(()=>[]):[];
     if(data.length){
       sppPlan=data[0];
-      const ir=await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=eq.${sppPlan.id}&select=*&order=visit_date.asc&limit=500`,{headers:H});
-      sppItems=ir.ok?await ir.json().catch(()=>[]):[];
+      // كان limit=500 → sbGetAll صريحة
+      sppItems=await sbGetAll('sales_plan_items',{plan_id:sppPlan.id},{order:'visit_date.asc,id.asc'});
     }
   }catch(e){}
 
@@ -12815,8 +12856,11 @@ async function tpExportPDF(){
   const ids=_teamPlansList.map(p=>`"${p.id}"`).join(',');
   let allItems=[];
   try{
-    const r=await fetch(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc&limit=3000`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
-    allItems=r.ok?await r.json().catch(()=>[]):[];
+    // كان limit=3000 والجدول فيه 3,292 صف (والفلتر بياخد خطط الأسبوع) → sbFetchAll صريحة
+    const _tpMeta={};
+    const rows=await sbFetchAll(`${SUPABASE_URL}/rest/v1/sales_plan_items?plan_id=in.(${ids})&select=*&order=visit_date.asc,id.asc`,null,_tpMeta);
+    allItems=Array.isArray(rows)?rows:[];
+    sbCutWarn(_tpMeta, 'بنود خطط الفريق');
   }catch(e){}
   const now=new Date().toLocaleDateString('ar-EG');
   const ST={draft:'مسودة',submitted:'📤 بانتظار مدير البيع',approved_manager:'⏳ بانتظار GM',approved:'🏆 معتمدة',rejected:'❌ مرفوضة'};
@@ -13810,7 +13854,7 @@ async function mkAll(path){
   let out=[], off=0;
   while(off<30000){
     const r = await fetch(`${SUPABASE_URL}/rest/v1/${path}${path.includes('?')?'&':'?'}limit=1000&offset=${off}`,{headers:mkH()});
-    if(!r.ok) break;
+    if(!r.ok){ try{ if(typeof window.sbGuardWarn==='function') window.sbGuardWarn('تحميل بيانات السوق اتقطع — في بيانات ناقصة'); }catch(_){} break; }
     const j = await r.json().catch(()=>[]);
     if(!Array.isArray(j)) break;
     out = out.concat(j);
@@ -13848,7 +13892,7 @@ async function mkLoad(force){
       mkAll(`branches?select=branch_name,route,grp,rep_name,status,lat,lng&order=branch_name.asc${gIn}`),
       mkAll(`field_support_logs?select=branch_name,supervisor_name,rep_name,support_type,visit_date,created_at&branch_name=not.is.null&order=created_at.desc${gIn}`),
       mkAll(`sales_deliveries?select=branch_name,rep_name,delivery_date,total_net&deleted_at=is.null&delivery_date=gte.${since}&order=delivery_date.desc,id.desc${gIn}`),
-      mkAll(`visits?select=branch,date,name,created_at&branch=not.is.null&order=date.desc${gIn}`)
+      mkAll(`visits?select=branch,date,name,created_at&branch=not.is.null&order=date.desc,created_at.desc,id.desc${gIn}`)
     ]);
     MK.branches = brs;
     MK.sup = {}; logs.forEach(l=>{ if(l.branch_name && !MK.sup[l.branch_name]) MK.sup[l.branch_name] = l; });
@@ -14019,8 +14063,8 @@ async function mkDetailHTML(bn){
   const deliv = (MK.deliv[bn]||[]);
   const rep = (MK.rep[bn]||{}).rep_name || (MK.branches.find(b=>b.branch_name===bn)||{}).rep_name || '';
 
-  // آخر تقرير منسق: أصناف الرف/المخزن
-  const prod = await mkJ(`products?select=name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at&branch=eq.${enc}&order=created_at.desc&limit=600`);
+  // آخر تقرير منسق: أصناف الرف/المخزن — كان limit=600 ثابت → كل صفوف التقرير الأحدث
+  const prod = await rptBranchProducts(enc);
   let rDate = '', rName = '', items = [];
   if(prod.length){
     const cdt = t=>t?new Date(new Date(t).getTime()+2*3600000).toISOString().slice(0,10):'';
@@ -14046,8 +14090,9 @@ async function mkDetailHTML(bn){
 
   // مرتجعات الفرع + النواقص + التقييمات
   const [rets, miss, rates] = await Promise.all([
-    mkJ(`returns?select=snf,qty,reason,pulled,pulled_at,created_at,rep_name&branch=eq.${enc}&order=created_at.desc&limit=300`),
-    mkJ(`missing?select=snf,delivered&branch=eq.${enc}&limit=500`),
+    // السقوف 300/500 كانت بتقطع فعلاً (هايبر بنده - قها 383 مرتجع، سبينيس النزهة 677 ناقص) → mkAll بترقم
+    mkAll(`returns?select=snf,qty,reason,pulled,pulled_at,created_at,rep_name&branch=eq.${enc}&order=created_at.desc,id.desc`),
+    mkAll(`missing?select=snf,delivered&branch=eq.${enc}&order=id.asc`),
     mkJ(`sales_visit_ratings?select=*&branch_name=eq.${enc}&order=created_at.desc&limit=5`)
   ]);
   const pend = rets.filter(r=>!r.pulled);
