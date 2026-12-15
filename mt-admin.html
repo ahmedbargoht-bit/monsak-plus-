@@ -38025,8 +38025,25 @@ async function sciLoadClients(){
     try{ const r = await fetch(`${SUPABASE_URL}/rest/v1/sales_client_jareed_map?select=app_client,jareed_customer&limit=5000`, {headers:H}); jm = r.ok ? await r.json() : []; }catch(e){}
     const jr = {}; (Array.isArray(jm)?jm:[]).forEach(m=>{ (jr[m.app_client]=jr[m.app_client]||[]).push(m.jareed_customer); });
     _sciJr = jr;
+    // (15/12/2026) النداء ده كان بيبلع الخطأ: catch فاضي، ولو r2.ok مش true بيرجع [] — فقايمة
+    // عملاء جريد كانت تطلع ناقصة من غير أي كلام على الشاشة. بقى mtFault + تنبيه ظاهر على الشاشة.
     let jrOnly = [];
-    try{ const r2 = await fetch(`${SUPABASE_URL}/rest/v1/rpc/sci_jareed_only_customers`, {method:'POST', headers:{...H,'Content-Type':'application/json'}, body:'{}'}); jrOnly = r2.ok ? await r2.json() : []; }catch(e){}
+    try{
+      const r2 = await fetch(`${SUPABASE_URL}/rest/v1/rpc/sci_jareed_only_customers`, {method:'POST', headers:{...H,'Content-Type':'application/json'}, body:'{}'});
+      if(!r2.ok) throw new Error('sci_jareed_only_customers HTTP ' + r2.status);
+      const jrRows = await r2.json();
+      if(!Array.isArray(jrRows)) throw new Error('sci_jareed_only_customers رد غير متوقع');
+      jrOnly = jrRows;
+      // لو نجح بعد فشل سابق: نشيل التنبيه القديم عشان مايفضلش كلام غلط على الشاشة
+      const _oldJrNote = document.getElementById('mtfn-scijr'); if(_oldJrNote) _oldJrNote.remove();
+    }catch(e){
+      jrOnly = [];
+      mtFault('أصناف المبيعات','عملاء جريد اللي مالهمش عميل في التطبيق (sci_jareed_only_customers)', e);
+      try{
+        mtFaultNote(document.getElementById('sci-client')?.closest('.sci-f'), 'scijr',
+          '⚠️ قايمة عملاء جريد ماتحمّلتش — العملاء اللي في جريد بس مش هيظهروا في القايمة دي. اضغط تحديث');
+      }catch(_){}
+    }
     _sciJrOnly = new Map((Array.isArray(jrOnly)?jrOnly:[]).map(x=>[x.customer, +x.sites||0]));
     _sciClientOpts = names.map(n=>{
       const count = _sciClientBranches[n] ? _sciClientBranches[n].size : 0, j = jr[n]||[];
@@ -53282,29 +53299,38 @@ async function approveSalesPlan(planId){
     'apikey': SUPABASE_KEY,
     'Authorization': `Bearer ${SB_TOKEN || SUPABASE_KEY}`,
     'Content-Type': 'application/json',
-    'Prefer': 'return=minimal'
+    'Prefer': 'return=representation'
   };
   const now = new Date().toISOString();
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/weekly_plans?id=eq.${planId}`, {
-    method: 'PATCH',
-    headers: H,
-    body: JSON.stringify({
-      status: 'approved',
-      area_approved: true,
-      merch_approved: true,
-      area_approved_at: now,
-      merch_approved_at: now,
-      approved_by: CU?.name || 'admin'
-    })
-  });
-  if(res.ok){
-    showToast('✅ تم اعتماد الخطة');
-    // تحديث الـ cache محلياً
-    if(_salesPlansCache[planId]) _salesPlansCache[planId].status = 'approved';
-    loadSalesPlans();
-  } else {
-    showToast('❌ فشل الاعتماد — حاول مرة أخرى', 'err');
+  // (15/12/2026) نفس تصليح دفعة الخطط: try/catch على الـfetch + return=representation
+  // + mtWriteCheck (صف واحد بالظبط)، ومفيش توست نجاح لو السيرفر ماسجّلش.
+  let res;
+  try{
+    res = await fetch(`${SUPABASE_URL}/rest/v1/weekly_plans?id=eq.${planId}`, {
+      method: 'PATCH',
+      headers: H,
+      body: JSON.stringify({
+        status: 'approved',
+        area_approved: true,
+        merch_approved: true,
+        area_approved_at: now,
+        merch_approved_at: now,
+        approved_by: ADMIN_DISPLAY_NAME
+      })
+    });
+  }catch(e){
+    showToast('❌ ماتحفظش — حاول تاني (النت قطع)', 5000);
+    return;
   }
+  const chk = await mtWriteCheck(res);
+  if(!chk.ok){
+    showToast(`❌ ماتحفظش — حاول تاني (${chk.why})`, 6000);
+    return;
+  }
+  showToast('✅ تم اعتماد الخطة');
+  // تحديث الـ cache محلياً
+  if(_salesPlansCache[planId]) _salesPlansCache[planId].status = 'approved';
+  loadSalesPlans();
 }
 
 async function rejectSalesPlan(planId){
@@ -53313,20 +53339,28 @@ async function rejectSalesPlan(planId){
     'apikey': SUPABASE_KEY,
     'Authorization': `Bearer ${SB_TOKEN || SUPABASE_KEY}`,
     'Content-Type': 'application/json',
-    'Prefer': 'return=minimal'
+    'Prefer': 'return=representation'
   };
-  const res = await fetch(`${SUPABASE_URL}/rest/v1/weekly_plans?id=eq.${planId}`, {
-    method: 'PATCH',
-    headers: H,
-    body: JSON.stringify({ status: 'rejected' })
-  });
-  if(res.ok){
-    showToast('❌ تم رفض الخطة');
-    if(_salesPlansCache[planId]) _salesPlansCache[planId].status = 'rejected';
-    loadSalesPlans();
-  } else {
-    showToast('فشل الرفض — حاول مرة أخرى', 'err');
+  // (15/12/2026) نفس تصليح approveSalesPlan بالظبط.
+  let res;
+  try{
+    res = await fetch(`${SUPABASE_URL}/rest/v1/weekly_plans?id=eq.${planId}`, {
+      method: 'PATCH',
+      headers: H,
+      body: JSON.stringify({ status: 'rejected' })
+    });
+  }catch(e){
+    showToast('❌ ماتحفظش — حاول تاني (النت قطع)', 5000);
+    return;
   }
+  const chk = await mtWriteCheck(res);
+  if(!chk.ok){
+    showToast(`❌ ماتحفظش — حاول تاني (${chk.why})`, 6000);
+    return;
+  }
+  showToast('❌ تم رفض الخطة');
+  if(_salesPlansCache[planId]) _salesPlansCache[planId].status = 'rejected';
+  loadSalesPlans();
 }
 
 function openPlanDetail(planId){
