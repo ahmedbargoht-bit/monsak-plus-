@@ -2786,6 +2786,20 @@ input:focus,select:focus,textarea:focus{outline:none;border-color:var(--navy)}
 <div class="modal-overlay" id="modal-visit" style="display:none"></div>
 </div>
 
+<!-- ══════════════════════════════════════════════════════════════════════════ -->
+<!-- sales-app v2.1 — 2026-12-15 — base md5 763e29eddc15aa8a9772f7dc443171ae (v2.0)
+     الخطوة 3 من خطة أمان الباسوردات: الدخول وتغيير الباسورد بقوا على السيرفر.
+     1) doLogin: بيقرا صف users بأعمدة صريحة من غير pass_hash، والتحقق من الباسورد
+        بـ rpc/verify_pass_name {p_name,p_input}. شرط الدور زي ما هو (sales/supervisor)
+        والحساب الموقوف بيتمنع.
+     2) فرعي staff و sales_staff اتشالوا خالص — مش مجرد مقارنة الباسورد: staff مفيهوش
+        عمود pass_hash (400 على طلب العمود)، و sales_staff فاضي، فمابيدخّلوش حد أصلاً،
+        وسيبهم من غير باسورد كان هيبقى تجاوز دخول.
+     3) changePassword: rpc/change_pass_name {p_name,p_old,p_new} — false ← "كلمة المرور
+        الحالية غلط". مفيش قراءة ولا كتابة لـ pass_hash في الملف.
+     4) passMatches (مقارنة الباسورد في المتصفح) اتشالت — مبقاش ليها أي مستخدم.
+     pass_hash مش موجود في أي طلب في الملف كله. -->
+<!-- ══════════════════════════════════════════════════════════════════════════ -->
 <script>
 // ══════════════════════════════════════════════════════════════
 // CONFIG
@@ -3349,21 +3363,14 @@ async function syncBranchesFromDB(){
 
 // مطابقة كلمة المرور: بتقبل النص العادي (الوضع الحالي) وكمان المشفّر bcrypt ($2...) عن طريق دالة قاعدة البيانات
 // check_pass — تجهيزًا لتشفير كلمات المرور بدون ما الدخول يقف في أي مرحلة.
-async function passMatches(stored, input){
-  stored = (stored==null) ? '' : String(stored);
-  input  = (input==null) ? '' : String(input);
-  if(stored === input) return stored !== '' || input !== '';
-  if(!stored.startsWith('$2')) return false;
-  try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/check_pass`, {
-      method:'POST',
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
-      body: JSON.stringify({p_stored: stored, p_input: input})
-    });
-    return r.ok ? (await r.json()) === true : false;
-  }catch(e){ return false; }
-}
-
+// ── v2.1 (15/12/2026): الدخول بقى على السيرفر — الباسورد مابيتقارنش في المتصفح ──────
+// فرعي الدخول من staff و sales_staff اتشالوا خالص، والسبب:
+//   • staff مافيهوش عمود pass_hash أصلاً (طلب العمود بأسماء صريحة بيرجّع 400 من PostgREST)،
+//     فالكود القديم كان بيقارن undefined ويرجّع false — يعني الفرع ده مابيدخّلش حد.
+//   • sales_staff فيه العمود بس فاضي في كل الصفوف، فبريض مابيدخّلش حد.
+//   • لو سيبنا الفرعين من غير مقارنة باسورد كانوا هيبقوا تجاوز دخول لأي اسم موجود فيهم،
+//     فالأمان إنهم يتشالوا.
+// المجموعات (grp) لسه بتتجاب من staff بعد الدخول زي ما كانت — المصدر الرسمي مالمسش.
 async function doLogin(){
   const name = document.getElementById('l-name').value;
   const pass = document.getElementById('l-pass').value;
@@ -3375,109 +3382,66 @@ async function doLogin(){
 
   const H_login = {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`};
 
-  // جرب أولاً من staff (المصدر الرسمي في لوحة التحكم)
-  let staffMain = null;
-  try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/staff?name=eq.${encodeURIComponent(name)}&active=eq.true&select=id,name,grp,role&limit=1`,{headers:H_login});
-    const d = r.ok ? await r.json() : [];
-    if(d.length && await passMatches(d[0].pass_hash||'',pass)) staffMain = d[0];
-  }catch(e){}
-
-  // جرب من sales_staff (legacy)
-  let staffUser = null;
-  if(!staffMain){
-    try{
-      const r = await fetch(`${SUPABASE_URL}/rest/v1/sales_staff?name=eq.${encodeURIComponent(name)}&select=id,name,role,sector,active,pass_hash&limit=1`,{headers:H_login});
-      const d = r.ok ? await r.json() : [];
-      if(d.length && d[0].active && await passMatches(d[0].pass_hash||'',pass)) staffUser = d[0];
-    }catch(e){}
-  }
-
-  // fallback لـ users — لازم يشمل role='supervisor' مش 'sales' بس. لوحة التحكم (تاب
-  // "المشرفون والمديرون" — addSupervisor/editSupervisor) بتسجّل كل المشرفين (تنسيق ومبيعات
-  // مع بعض) بـ role='supervisor' في جدول users دايمًا، وماتسجلش pass_hash في جدول staff
-  // خالص. فكان أي مشرف مبيعات (زي "مشرف المجموعة") متضاف من الشاشة دي مايقدرش يدخل أبداً
-  // حتى بالباسورد الصحيح، لأن الفلتر القديم role='sales' مكانش بيلاقي سجله. نفس المنطق
-  // (role in supervisor,sales) مستخدم فعليًا في loadSupervisors() بلوحة التحكم.
+  // 1) صف المستخدم من users — من غير pass_hash
   let user = null;
-  if(!staffMain && !staffUser){
-    try{
-      const r = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(name)}&role=in.(sales,supervisor)&select=id,name,level,groups,supervisors,status,pass_hash&limit=1`,{headers:H_login});
-      const fresh = r.ok ? await r.json() : [];
-      user = fresh[0];
-    }catch(e){}
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(name)}&role=in.(sales,supervisor)&select=id,name,level,groups,supervisors,status&limit=1`,{headers:H_login});
+    if(!r.ok) throw new Error('HTTP '+r.status);   // خطأ سيرفر ≠ اسم مش موجود
+    const fresh = await r.json();
+    user = (Array.isArray(fresh) && fresh.length) ? fresh[0] : null;
+  }catch(e){
+    err.style.display='block';
+    err.textContent = /^HTTP/.test(String(e && e.message))
+      ? 'تعذّر التحقق من السيرفر ('+e.message+') — حاول تاني'
+      : 'تعذّر الاتصال بالسيرفر — حاول تاني';
+    btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول'; return;
+  }
+  if(!user){
+    err.style.display='block'; err.textContent='هذا الاسم غير مسجل في النظام';
+    btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول'; return;
   }
 
-  // تحقق من كلمة المرور
-  if(!staffMain && !staffUser && (!user||!(await passMatches(user.pass_hash||'',pass)))){
+  // 2) التحقق من كلمة المرور — دالة القاعدة rpc/verify_pass_name (نفس اللي تطبيق المشرف بيستخدمها)
+  let passOk = false;
+  try{
+    const rv = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_pass_name`,{
+      method:'POST',
+      headers:Object.assign({'Content-Type':'application/json'}, H_login),
+      body: JSON.stringify({p_name:name, p_input:pass})
+    });
+    if(!rv.ok) throw new Error('HTTP '+rv.status);
+    passOk = (await rv.json()) === true;
+  }catch(e){
+    err.style.display='block'; err.textContent='تعذّر التحقق من السيرفر — حاول تاني';
+    btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول'; return;
+  }
+  if(!passOk){
     err.style.display='block'; err.textContent='كلمة المرور غلط';
     btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول'; return;
   }
-  if(!staffMain && !staffUser && user?.status==='inactive'){
+  if(user.status==='inactive'){
     err.style.display='block'; err.textContent='هذا الحساب موقوف';
     btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول'; return;
   }
 
-  // بناء كائن المستخدم
-  if(staffMain){
-    // staff table: grp هو array PostgreSQL {private_cairo,...}
-    const grp = Array.isArray(staffMain.grp) ? staffMain.grp
-      : (staffMain.grp||'').replace(/[{}"']/g,'').split(',').map(s=>s.trim()).filter(Boolean);
-    const roleMap = {gm:'gm', sales_manager:'manager', hyper_sup:'sup', group_sup:'sup', merch_sup:'sup', special_sup:'sup', hyper_sales_sup:'sup'};
-    const level = staffMain.role==='gm' ? 'gm' : (staffMain.role||'').includes('manager') ? 'manager' : 'sup';
-    cu = {
-      id:         staffMain.id,
-      name:       staffMain.name,
-      level,
-      role:       staffMain.role,
-      groups:     level==='gm' ? Object.keys(GROUPS) : grp,
-      sector:     grp.join(','),
-      supervisors:[],
-      job_title:  level==='gm'?'GM':level==='manager'?'مدير بيع':'مشرف بيع',
-      from_staff: true,
-      staff_id:   staffMain.id,
-      _src:       'staff',
-      _rowId:     staffMain.id,
-      _name:      staffMain.name,
-    };
-  } else if(staffUser){
-    const roleMap = {sales_gm:'gm', sales_manager:'manager', sales_sup:'sup'};
-    const level   = roleMap[staffUser.role] || 'sup';
-    const sectors = (staffUser.sector||'').split(',').map(s=>s.trim()).filter(Boolean);
-    cu = {
-      id:         staffUser.id,
-      name:       staffUser.name,
-      level,
-      role:       staffUser.role,
-      groups:     level==='gm' ? Object.keys(GROUPS) : sectors,
-      sector:     staffUser.sector||'',
-      supervisors:[],
-      job_title:  level==='gm'?'GM':level==='manager'?'مدير بيع':'مشرف بيع',
-      from_staff: true,
-      staff_id:   staffUser.id,
-      _src:       'sales_staff',
-      _rowId:     staffUser.id,
-      _name:      staffUser.name,
-    };
-  } else {
-    cu = {
-      id:         user.id,
-      name:       user.name,
-      level:      (user.level||'sup').trim().toLowerCase(),
-      role:       user.level==='gm'?'sales_gm':user.level==='manager'?'sales_manager':'sales_sup',
-      groups:     (user.level||'').trim().toLowerCase()==='gm'
-        ? Object.keys(GROUPS)
-        : (user.groups||'').split(',').map(g=>g.trim()).filter(Boolean),
-      sector:     user.groups||'',
-      supervisors:(user.supervisors||'').split(',').map(s=>s.trim()).filter(Boolean),
-      job_title:  user.level==='gm'?'GM':user.level==='manager'?'مدير بيع':'مشرف بيع',
-      from_staff: false,
-      staff_id:   null,
-      _src:       'users',
-      _rowId:     user.id,
-      _name:      user.name,
-    };
-  }
+  // بناء كائن المستخدم — من صف users
+  cu = {
+    id:         user.id,
+    name:       user.name,
+    level:      (user.level||'sup').trim().toLowerCase(),
+    role:       user.level==='gm'?'sales_gm':user.level==='manager'?'sales_manager':'sales_sup',
+    groups:     (user.level||'').trim().toLowerCase()==='gm'
+      ? Object.keys(GROUPS)
+      : (user.groups||'').split(',').map(g=>g.trim()).filter(Boolean),
+    sector:     user.groups||'',
+    supervisors:(user.supervisors||'').split(',').map(s=>s.trim()).filter(Boolean),
+    job_title:  user.level==='gm'?'GM':user.level==='manager'?'مدير بيع':'مشرف بيع',
+    from_staff: false,
+    staff_id:   null,
+    _src:       'users',
+    _rowId:     user.id,
+    _name:      user.name,
+  };
 
   // ✅ دايمًا جيب الـ groups من staff table (المصدر الرسمي من لوحة التحكم)
   if(cu.level!=='gm'){
@@ -3499,6 +3463,7 @@ async function doLogin(){
   navBootstrapApply(); // تطبيق ترتيب/إخفاء التابات المحفوظ (مشترك بين الأجهزة)
   btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول';
 }
+
 
 function showScreen(id){
   document.querySelectorAll('.screen').forEach(s=>{
@@ -8612,6 +8577,7 @@ async function loadExpiry(){
 // ══════════════════════════════════════════════════════════════
 // SETTINGS
 // ══════════════════════════════════════════════════════════════
+// ── v2.1 (15/12/2026): تغيير الباسورد على السيرفر — rpc/change_pass_name ──────
 async function changePassword(){
   const oldP=document.getElementById('cp-old').value;
   const new1=document.getElementById('cp-new1').value;
@@ -8621,47 +8587,32 @@ async function changePassword(){
   if(!oldP||!new1||!new2){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='أكمل كل الحقول';return;}
   if(new1!==new2){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمتا المرور لا تتطابقان';return;}
   if(String(new1).length<6){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمة المرور لازم 6 حروف على الأقل';return;}
-  // الباسورد بيتغيّر في نفس الجدول ونفس الصف اللي الدخول اتعمل منه (staff / sales_staff / users)
-  const srcTable = (cu && cu._src) ? cu._src : 'users';
-  const rowId    = (cu && cu._rowId!=null) ? cu._rowId : null;
-  const who      = (cu && (cu._name || cu.name)) || '';
-  // جدول staff مافيهوش عمود pass_hash أصلاً (طلب العمود بيرجّع 400 من PostgREST)، فبنطلب الأعمدة الموجودة بس
-  const fresh=await sbGet(srcTable, rowId!=null?{id:rowId}:{name:who},{limit:1, select: srcTable==='staff' ? 'id' : 'id,pass_hash'});
-  if(!fresh[0]||!(await passMatches(fresh[0].pass_hash||'',oldP))){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمة المرور الحالية غلط';return;}
-  const filter=rowId!=null?`id=eq.${rowId}`:`name=eq.${encodeURIComponent(who)}`;
-  // الحفظ لازم يتأكد من رد السيرفر: مانقولش «تم» غير لو صف واحد اتعدّل فعلًا
-  let saved=null, errTxt='';
+  if(!cu||!cu.name){msg.style.display='block';msg.style.color='#C0392B';msg.textContent='مفيش جلسة — ادخل تاني';return;}
+
+  // التحقق من القديم والتغيير الاتنين بيتموا جوّه الدالة في القاعدة (بترجع true أو false)
+  let okPass=false, httpErr='';
   try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/${srcTable}?${filter}&select=id`,{
-      method:'PATCH',
-      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Prefer':'return=representation'},
-      body: JSON.stringify({pass_hash:new1})
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/change_pass_name`,{
+      method:'POST',
+      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`},
+      body: JSON.stringify({p_name: cu.name, p_old: oldP, p_new: new1})
     });
-    if(!r.ok){
-      try{ errTxt=(await r.text()).slice(0,140); }catch(e){}
-      msg.style.display='block';msg.style.color='#C0392B';
-      msg.textContent='❌ لم يتم الحفظ'+(errTxt?(' — '+errTxt):'');
-      return;
-    }
-    const rows = await r.json().catch(()=>[]);
-    saved = Array.isArray(rows) ? rows.length : 0;
+    if(!r.ok){ httpErr='HTTP '+r.status; throw new Error(httpErr); }
+    okPass = (await r.json()) === true;
   }catch(e){
     msg.style.display='block';msg.style.color='#C0392B';
-    msg.textContent='❌ تعذّر الاتصال — لم يتم الحفظ';
+    msg.textContent='❌ تعذّر الاتصال بالسيرفر — لم يتم الحفظ'+(httpErr?(' ('+httpErr+')'):'');
     return;
   }
-  if(saved!==1){
-    msg.style.display='block';msg.style.color='#C0392B';
-    msg.textContent = (saved===0)
-      ? '❌ لم يتم الحفظ — مفيش صف اتعدّل'
-      : ('⚠️ اتعدّل '+saved+' صف — راجع مع الإدارة');
+  if(!okPass){
+    msg.style.display='block';msg.style.color='#C0392B';msg.textContent='كلمة المرور الحالية غلط';
     return;
   }
   msg.style.display='block';msg.style.color='#1A7A4A';msg.textContent='✅ تم تغيير كلمة المرور';
   document.getElementById('cp-old').value='';document.getElementById('cp-new1').value='';document.getElementById('cp-new2').value='';
 }
 
-// ══════════════════════════════════════════════════════════════
+
 // BADGES
 // ══════════════════════════════════════════════════════════════
 async function loadBadges(){
