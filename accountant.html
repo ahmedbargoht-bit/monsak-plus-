@@ -475,9 +475,10 @@ td.ctr{text-align:center;white-space:nowrap}
             <select id="up-kind" onchange="acctUpKind(true)">
               <option value="custinv">جريد — فواتير عملاء بدون فرع</option>
               <option value="custret">مرتجعات</option>
+              <option value="stmt">كشف حساب عملاء</option>
             </select>
           </div>
-          <div>
+          <div id="up-mode-wrap">
             <label class="pick-lbl" for="up-mode">وضع الرفع</label>
             <select id="up-mode" onchange="acctUpMode(true)">
               <option value="add">إضافة / تحديث</option>
@@ -486,18 +487,34 @@ td.ctr{text-align:center;white-space:nowrap}
             <div class="up-mode-note" id="up-mode-note"></div>
           </div>
         </div>
-        <div class="up-file">
-          <label class="btn btn-blue btn-sm" for="up-file"><i class="ti ti-file-spreadsheet"></i> اختار ملف الإكسل</label>
-          <input type="file" id="up-file" accept=".xlsx,.xls" onchange="acctUpPick()"/>
-          <span class="up-fname" id="up-fname">مفيش ملف مختار</span>
+        <div id="up-single">
+          <div class="up-file">
+            <label class="btn btn-blue btn-sm" for="up-file"><i class="ti ti-file-spreadsheet"></i> اختار ملف الإكسل</label>
+            <input type="file" id="up-file" accept=".xlsx,.xls" onchange="acctUpPick()"/>
+            <span class="up-fname" id="up-fname">مفيش ملف مختار</span>
+          </div>
+          <div class="up-note">الشهر والفترة بيتحددوا من تواريخ الملف — مفيش اختيار شهر هنا.</div>
+          <div class="up-prog" id="up-prog" style="display:none"><i id="up-prog-i"></i></div>
+          <div class="up-prog-txt" id="up-prog-txt" style="display:none"></div>
+          <div class="up-acts">
+            <button class="btn btn-green" id="up-start" onclick="acctUpStart()"><i class="ti ti-upload"></i> ابدأ الرفع</button>
+          </div>
         </div>
-        <div class="up-note">الشهر والفترة بيتحددوا من تواريخ الملف — مفيش اختيار شهر هنا.</div>
-        <div class="up-prog" id="up-prog" style="display:none"><i id="up-prog-i"></i></div>
-        <div class="up-prog-txt" id="up-prog-txt" style="display:none"></div>
-        <div class="up-acts">
-          <button class="btn btn-green" id="up-start" onclick="acctUpStart()"><i class="ti ti-upload"></i> ابدأ الرفع</button>
+
+        <div id="up-stmt" style="display:none">
+          <div class="up-file">
+            <label class="btn btn-blue btn-sm" for="up-stmt-files"><i class="ti ti-files"></i> اختار كشوف (أكتر من ملف)</label>
+            <input type="file" id="up-stmt-files" accept=".xlsx,.xls" multiple onchange="acctStmtPick()"/>
+            <span class="up-fname" id="up-stmt-fname">مفيش ملفات مختارة</span>
+          </div>
+          <div class="up-note">كل ملف لفرع واحد — الفرع والفترة بيتقروا من أول سطر في الملف نفسه.</div>
+          <div class="up-acts">
+            <button class="btn btn-green" id="up-stmt-start" onclick="acctStmtStart()"><i class="ti ti-upload"></i> ابدأ الرفع</button>
+          </div>
         </div>
       </div>
+
+      <div id="up-stmt-list"></div>
 
       <div class="card" id="up-prev" style="display:none">
         <div class="card-h">
@@ -2230,6 +2247,12 @@ function acctUpKind(user){
     }else UP.mode = 'add';
     upModeNote(null);
   }
+  const isStmt = (UP.kind === 'stmt');
+  const mw = upEl('up-mode-wrap'), sg = upEl('up-single'), st = upEl('up-stmt');
+  if(mw) mw.style.display = isStmt ? 'none' : '';
+  if(sg) sg.style.display = isStmt ? 'none' : '';
+  if(st) st.style.display = isStmt ? '' : 'none';
+  if(isStmt) upModeNote('كشف الحساب بيتقبل أكتر من ملف — كل ملف لفرع واحد، والفرع والفترة من الملف نفسه.');
   if(user) upMaybeInvalidate();
 }
 function acctUpMode(user){
@@ -2587,6 +2610,406 @@ function acctUpReset(){
   const form = upEl('up-form');
   if(form) form.style.display = '';
   acctUpKind();
+}
+
+
+/* ══════════════════════════════════════════════════════════════
+   كشف حساب عملاء (kind = stmt) — أكتر من ملف، كل ملف لفرع واحد
+   كل النداءات: acct_stmt_begin / _chunk / _preview / _commit / _cancel
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── 1) محلل الكشف: منقولة بالحرف من mt-admin ─────────────────── */
+/* ══════════════════════════════════════════════════════════════
+   محلل كشف حساب العملاء — منقولة بالحرف من mt-admin
+   المصدر: mt-admin.html بصمة c80f669d91ad23061babfd4be67166c5
+   السطور 67467..67567 زي ما هي، من غير أي تعديل.
+   ══════════════════════════════════════════════════════════════ */
+const STM_MONTHS={'يناير':1,'فبراير':2,'مارس':3,'ابريل':4,'مايو':5,'يونيو':6,'يونيه':6,'يوليو':7,'يوليه':7,'اغسطس':8,'سبتمبر':9,'اكتوبر':10,'نوفمبر':11,'ديسمبر':12};
+function stmN(t){ return String(t==null?'':t).replace(/[أإآ]/g,'ا').replace(/ة/g,'ه').replace(/ى/g,'ي').replace(/ـ/g,'').replace(/[٠-٩]/g,d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/\s+/g,' ').trim(); }
+function stmYM(y,m){ return `${y}-${String(m).padStart(2,'0')}-01`; }
+// الشهر/الفترة اللي يخصها الخصم من الوصف. docDate = تاريخ التسجيل 'YYYY-MM-DD'
+function stmParsePeriod(descr, docDate){
+  const t=stmN(descr); if(!t) return null;
+  const dy=+docDate.slice(0,4), dm=+docDate.slice(5,7);
+  // 1) فترة صريحة: من شهر 6/2025 حتى شهر 12/2025
+  let r=t.match(/من\s*(?:شهر)?\s*(\d{1,2})\s*[\/.]\s*(20\d{2})\s*(?:حتي|الي|لحد|ل|-)\s*(?:شهر)?\s*(\d{1,2})\s*[\/.]\s*(20\d{2})/);
+  if(r && +r[1]>=1 && +r[1]<=12 && +r[3]>=1 && +r[3]<=12){ const a=stmYM(+r[2],+r[1]), b=stmYM(+r[4],+r[3]); return a<=b?{from:a,to:b}:{from:b,to:a}; }
+  // 2) الجزء اللي يخص الفترة: فواتير > مسحوبات > "عن ..." > استحقاق > الوصف كله
+  const cut=word=>{ const i=t.indexOf(word); if(i<0) return null; let s=t.slice(i+word.length); const k=s.indexOf('استحقاق'); if(k>=0) s=s.slice(0,k); return s; };
+  const segs=[];
+  const fw=cut('فواتير'); if(fw!=null) segs.push([fw,true]);
+  const ms=cut('مسحوبات'); if(ms!=null) segs.push([ms,true]);
+  const an=t.search(/(^|\s)عن\s/), ai=t.indexOf('استحقاق');
+  if(an>=0 && (ai<0||an<ai)) segs.push([ai>an?t.slice(an,ai):t.slice(an),false]);
+  if(ai>=0) segs.push([t.slice(ai+7),true]);
+  segs.push([t,false]);
+  let abs=null;
+  for(const [sg,bare] of segs){ const a=stmMonthsIn(sg,bare,dy,dm); if(a.length){ abs=a; break; } }
+  if(!abs){ const yy=t.match(/(?:عام|سنه)\s*(20\d{2})/); if(yy) return {from:stmYM(+yy[1],1), to:stmYM(+yy[1],12)}; return null; }
+  abs=[...new Set(abs)].sort((a,b)=>a-b);
+  for(let i=1;i<abs.length;i++) if(abs[i]!==abs[i-1]+1) return null; // مش متصلين ← مراجعة
+  const f=abs[0], l=abs[abs.length-1];
+  return {from:stmYM(Math.floor(f/12),f%12+1), to:stmYM(Math.floor(l/12),l%12+1)};
+}
+// الشهور كأرقام مطلقة (سنة×12 + شهر−1)
+function stmMonthsIn(seg, bareNums, dy, dm){
+  const out=[], bare=[]; let year=null;
+  Object.keys(STM_MONTHS).forEach(n=>{ if(new RegExp('(^|[\\s/+و\\-(])'+n+'($|[\\s/+و\\-)])').test(seg)) bare.push(STM_MONTHS[n]); });
+  const Q={'الاول':1,'الثاني':2,'الثالث':3,'الرابع':4}; let qm, qre=/الربع\s*(الاول|الثاني|الثالث|الرابع)/g;
+  while((qm=qre.exec(seg))){ const q=Q[qm[1]]; bare.push(q*3-2,q*3-1,q*3); }
+  const takeRun=run=>{
+    run=run.replace(/(\d{1,2})\s*[\/.]\s*(20\d{2})/g,(x,m,y)=>{ m=+m; if(m>=1&&m<=12){ out.push(+y*12+m-1); year=year||+y; } return ' '; });
+    (run.match(/\d+/g)||[]).forEach(x=>{ const v=+x; if(x.length===4&&v>=2015&&v<=2040) year=year||v; else if(x.length<=2&&v>=1&&v<=12) bare.push(v); });
+  };
+  let re=/شه(?:ر|ور)\s*([\d\s\/.+و]+)/g, mm, hit=false;
+  while((mm=re.exec(seg))){ hit=true; takeRun(mm[1]); }
+  if(!hit){ const p=/(\d{1,2})\s*[\/.]\s*(20\d{2})/g; while((mm=p.exec(seg))){ const v=+mm[1]; if(v>=1&&v<=12){ hit=true; out.push(+mm[2]*12+v-1); } } }
+  if(!hit && bareNums && !bare.length && !out.length){ const m2=seg.match(/^\s*([\d\s\/.+و]+)/); if(m2) takeRun(m2[1]); }
+  if(!year && bare.length){ const y=seg.match(/(?:^|\D)(20\d{2})(?:\D|$)/); if(y) year=+y[1]; }
+  // شهر من غير سنة: لو فيه سنة واحدة مذكورة ومفيش أزواج تانية ← هي؛ غير كده: الشهر ≤ شهر التسجيل = نفس السنة، أكبر = السنة اللي فاتت
+  const oneYear = year && !out.length;
+  bare.forEach(m=>out.push(((oneYear?year:(m<=dm?dy:dy-1))*12)+m-1));
+  return out;
+}
+function stmDedType(descr){
+  const t=stmN(descr);
+  if(/فرق مسحوبات/.test(t)) return 'contract'; // تسوية عقد
+  if(/مرتجع/.test(t)) return 'returns';
+  if(/فرق|فروق|خطا|مكرر|عدم توريد|المتسبب/.test(t)) return 'ops';
+  if(/دعم|مناسب|مجلات|مجله|افتتاح|رسوم|صور|صفحات|عرض|اعلان/.test(t)) return 'marketing';
+  if(/عقد|استحقاق|استقطاع|خصم|شرائح|سنوي|شيك|مسحوبات|اشعار/.test(t)) return 'contract';
+  return 'other';
+}
+function stmDate(v){
+  if(v==null||v==='') return null;
+  if(v instanceof Date && !isNaN(v)) return new Date(v.getTime()-v.getTimezoneOffset()*60000+12*3600e3).toISOString().slice(0,10);
+  if(typeof v==='number'){ const d=new Date(Math.round((v-25569)*864e5)+12*3600e3); return d.toISOString().slice(0,10); }
+  const m=String(v).match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/); if(m) return `${m[3]}-${m[2].padStart(2,'0')}-${m[1].padStart(2,'0')}`;
+  const m2=String(v).match(/(\d{4})-(\d{2})-(\d{2})/); return m2?m2[0]:null;
+}
+function stmHash(s){ let h=5381; for(let i=0;i<s.length;i++) h=((h<<5)+h+s.charCodeAt(i))|0; return (h>>>0).toString(36); }
+// rows = مصفوفة صفوف (header:1). بيرجع {branch, from, to, lines, err}
+function stmParseRows(rows){
+  const num=v=>typeof v==='number'?v:(v==null||v===''?0:(+String(v).replace(/,/g,'')||0));
+  let branch=null, from=null, to=null, cust=null, code=null; const lines=[];
+  for(const r of rows){
+    if(!r || !r.length) continue;
+    const c0=r[0];
+    if(typeof c0==='string' && c0.indexOf('كشف حساب عملاء')>=0){
+      const m=c0.match(/-\s*اجل\s*-\s*(.+?)\s*-\s*جني/); if(m) branch=m[1].replace(/\s+$/,'');
+      to=stmDate(r[1]); from=stmDate(r[3]); continue;
+    }
+    if(r[7]==='إسم العميل :' || r[7]==='اسم العميل :'){ cust=String(r[6]||'').trim(); code=String(r[4]||''); if(!branch&&r[0]) branch=String(r[0]); continue; }
+    if(!cust || typeof c0!=='string' || !c0.trim()) continue;
+    const descr=c0.trim(); let date=stmDate(r[12]);
+    const L={customer:cust, cust_code:code, descr, doc_date:date, inv_branch:String(r[9]||'').trim(), doc_no:String(r[10]||'').trim(), permit_no:String(r[11]==null?'':r[11]),
+      balance:num(r[1]), deducted:num(r[2]), added:num(r[3]), bounced_col:num(r[4]), bounced:num(r[5]), chq:num(r[6]), cash:num(r[7]), net:num(r[8]), seq:num(r[13])};
+    if(/^رصيد\s*إ?افتتاح/.test(descr.replace('إ','ا'))||descr.indexOf('رصيد إفتتاحى')===0){ L.kind='open'; L.doc_date=from; }
+    else if(descr.indexOf('فاتورة مبيعات')===0) L.kind='inv';
+    else if(descr.indexOf('مرتجع فاتورة')===0) L.kind='ret';
+    else if(L.deducted) L.kind='ded';
+    else if(L.cash||L.chq||L.bounced||L.bounced_col) L.kind='pay';
+    else L.kind='other';
+    if(!L.doc_date) continue;
+    if(L.kind==='ded'||(L.deducted&&L.kind!=='inv'&&L.kind!=='ret')){
+      const p=stmParsePeriod(descr, L.doc_date);
+      L.ded_type=stmDedType(descr);
+      if(p){ L.p_from=p.from; L.p_to=p.to; L.p_src='auto'; }
+      else if(L.ded_type==='ops'||L.ded_type==='returns'||L.ded_type==='other'||Math.abs(L.deducted)<500){ L.p_from=L.p_to=L.doc_date.slice(0,8)+'01'; L.p_src='date'; } // غلطات تشغيل/مبالغ صغيرة ← على شهر التسجيل
+      else { L.p_from=L.p_to=null; L.p_src='none'; }
+    }
+    L.line_key=stmHash([branch,cust,L.permit_no,L.doc_date,Math.round(L.deducted*100),descr].join('|'));
+    lines.push(L);
+  }
+  if(!branch||!from||!to) return {err:'الملف مش بشكل "كشف حساب عملاء فرع معين خلال فترة"'};
+  return {branch, from, to, lines};
+}
+if(typeof module!=='undefined') module.exports={stmParseRows,stmParsePeriod,stmDedType,stmN};
+
+
+
+/* ── 2) الحالة ────────────────────────────────────────────────── */
+const STMT_CHUNK = 1000;
+const STMT = { items: [], busy: false };
+
+const STMT_ERR = {
+  MONTH_LOCKED: 'الشهر ده مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه',
+  PERIOD_TOO_LONG: 'الكشف بيغطي أكتر من شهرين',
+  EMPTY_FILE: 'الملف فاضي',
+  BAD_PERIOD: 'الفترة غلط',
+  BAD_BRANCH: 'الفرع مش واضح في الملف',
+  BAD_CHUNK: 'فيه مشكلة في دفعة السطور — جرّب تاني',
+  LOG_NOT_FOUND: 'الرفعة دي مش موجودة، ابدأ من جديد',
+  UPLOAD_NOT_LOADING: 'الرفعة دي مش جاهزة للحفظ، ابدأ من جديد',
+  ROWS_MISMATCH: 'عدد السطور مش مطابق — ابدأ من جديد',
+  OUT_OF_PERIOD: 'فيه سطور برا الفترة',
+  BIG_DELETE_NOT_CONFIRMED: 'لازم تأكد الاستبدال الكبير',
+  NET: 'مفيش اتصال بالسيرفر'
+};
+function stmtErrText(code, extra){
+  const c = String(code || '');
+  let t = STMT_ERR[c];
+  if(!t) t = 'حصل خطأ (' + c + ')، جرّب تاني ولو تكرر بلّغ أحمد';
+  if(c === 'MONTH_LOCKED' && extra) t = 'الشهر ' + extra + ' مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه';
+  return t;
+}
+function stmtFail(it, e){
+  const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+  if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+  it.state = 'err';
+  it.err = (e && e.code === 'STOP') ? (e.msg || 'الملف مش بالشكل المطلوب') : stmtErrText(code, it.monthName);
+  acctStmtRender();
+}
+
+/* ── 3) قراءة الملفات ─────────────────────────────────────────── */
+function acctStmtPick(){
+  const inp = upEl('up-stmt-files');
+  const nm = upEl('up-stmt-fname');
+  const fs2 = (inp && inp.files) ? Array.prototype.slice.call(inp.files) : [];
+  /* معاينات مفتوحة قبل تبديل الملفات: نلغيها على السيرفر من غير ما نستنى النتيجة */
+  (STMT.items || []).forEach(old=>{
+    if(old && old.state === 'preview' && old.logId){
+      try{ acctRpc('acct_stmt_cancel', {p_token:S.token, p_log:old.logId}).catch(function(){}); }catch(e){}
+    }
+  });
+  STMT.items = fs2.map(f=>{
+    const it = {file:f, name:(f && f.name) || 'ملف', state:'picked'};
+    it.name = it.name;
+    return it;
+  });
+  if(nm){
+    nm.textContent = fs2.length ? (fs2.length + ' ملف: ' + fs2.map(f=>f.name).join('، ')) : 'مفيش ملفات مختارة';
+    nm.className = fs2.length ? 'up-fname has' : 'up-fname';
+  }
+  acctStmtRender();
+}
+
+/* ── 4) السلسلة: parse → begin → chunks → preview (ملف ملف) ───── */
+async function acctStmtStart(){
+  if(STMT.busy) return;
+  const inp = upEl('up-stmt-files');
+  if(!STMT.items.length){
+    const fs2 = (inp && inp.files) ? Array.prototype.slice.call(inp.files) : [];
+    if(!fs2.length){ showToast('اختار ملف أو أكتر الأول'); return; }
+    STMT.items = fs2.map(f=>({file:f, name:(f && f.name) || 'ملف', state:'picked'}));
+  }
+  STMT.busy = true;
+  const btn = upEl('up-stmt-start'); if(btn) btn.disabled = true;
+  try{
+    for(let i=0;i<STMT.items.length;i++){
+      const it = STMT.items[i];
+      if(it.state === 'done' || it.state === 'cancelled' || it.state === 'preview') continue;
+      it.state = 'working'; it.err = ''; it.preview = null; it.logId = ''; it.bigOk = false;
+      acctStmtRender();
+      try{
+        /* قراءة وتحليل */
+        it.state = 'parsing';
+        acctStmtRender();
+        const aoa = await upReadSheet(it.file);
+        if(!aoa || !aoa.length) throw upCode('EMPTY_FILE');
+        const parsed = acctStmtParse(aoa);
+        if(!parsed || parsed.err) throw upStop(stmtParseMsg(parsed && parsed.err));
+        it.branch = parsed.branch;
+        it.from = parsed.from;
+        it.to = parsed.to;
+        it.lines = Array.isArray(parsed.lines) ? parsed.lines : [];
+        it.monthName = '';
+        if(!it.lines.length) throw upCode('EMPTY_FILE');
+
+        /* begin */
+        it.state = 'uploading';
+        acctStmtRender();
+        const bRaw = await acctRpc('acct_stmt_begin', {
+          p_token:S.token, p_branch:it.branch, p_from:it.from, p_to:it.to,
+          p_file:it.name, p_rows:it.lines.length
+        });
+        const b = upObj(bRaw);
+        let logId = upField(b, ['log_id','p_log_id','id']);
+        if(logId == null) logId = upScalar(bRaw);
+        if(logId == null || logId === '') throw upStop('السيرفر مرجّعش رقم الرفعة — جرّب تاني');
+        it.logId = logId;
+        it.uploadId = upField(b, ['upload_id','p_upload_id']) || '';
+
+        /* chunks */
+        const parts = Math.ceil(it.lines.length / STMT_CHUNK);
+        for(let p=0;p<parts;p++){
+          const part = it.lines.slice(p*STMT_CHUNK, (p+1)*STMT_CHUNK);
+          it.prog = (p+1) + ' من ' + parts;
+          acctStmtRender();
+          await acctRpc('acct_stmt_chunk', {p_token:S.token, p_log:it.logId, p_lines:part});
+          await upTick();
+        }
+
+        /* preview */
+        it.state = 'previewing';
+        acctStmtRender();
+        const pvRaw = await acctRpc('acct_stmt_preview', {p_token:S.token, p_log:it.logId});
+        it.preview = upObj(pvRaw);
+        it.prog = '';
+        it.state = 'preview';
+        acctStmtRender();
+      }catch(e){
+        it.prog = '';
+        stmtFail(it, e);
+      }
+    }
+  }finally{
+    STMT.busy = false;
+    const b2 = upEl('up-stmt-start'); if(b2) b2.disabled = false;
+    acctStmtRender();
+  }
+}
+function stmtParseMsg(err){
+  const e = String(err || '');
+  if(STMT_ERR[e]) return STMT_ERR[e];
+  if(e === 'header_not_found') return 'الملف مش بالشكل المطلوب لكشف الحساب';
+  if(/\s/.test(e)) return e;                 // رسالة جاهزة من المحلل نفسه
+  return 'الملف مش بالشكل المطلوب لكشف الحساب (' + e + ')';
+}
+function acctStmtParse(aoa){
+  if(typeof stmParseRows !== 'function') throw upStop('محلل الكشف لسه مش متثبت في النسخة دي');
+  return stmParseRows(aoa);
+}
+
+/* ── 5) الرسم ─────────────────────────────────────────────────── */
+function stmtNum(v){ return upN(v); }
+function stmtMoney(v){ return upMoney(v); }
+function acctStmtRender(){
+  const box = upEl('up-stmt-list'); if(!box) return;
+  if(!STMT.items.length){ box.innerHTML = ''; return; }
+  box.innerHTML = STMT.items.map((it, i)=>{
+    const nm = acctEsc(it.name || 'ملف');
+    let h = '<div class="card up-stmt-card"><div class="card-h"><div class="card-t"><i class="ti ti-file-spreadsheet"></i> ' + nm + '</div>'
+          + '<span class="count-chip">' + acctEsc(stmtStateLabel(it)) + '</span></div>';
+    if(it.branch || it.from){
+      h += '<div class="up-head">الفرع: <b>' + acctEsc(it.branch || '—') + '</b> · الفترة: <b>' + upD(it.from) + ' — ' + upD(it.to) + '</b>'
+         + (it.lines ? ' · سطور الملف: <b>' + upN(it.lines.length) + '</b>' : '') + '</div>';
+    }
+    if(it.state === 'parsing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنحلل الملف…</div>';
+    if(it.state === 'uploading') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنبعت السطور… ' + acctEsc(it.prog || '') + '</div>';
+    if(it.state === 'previewing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنجيب المعاينة…</div>';
+    if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctEsc(it.err || 'حصل خطأ') + '</div>';
+    if(it.state === 'preview' && it.preview) h += acctStmtPreviewHtml(it, i);
+    if(it.state === 'done') h += '<div class="up-ok">' + acctEsc(it.doneMsg || 'اتحفظ') + '</div>';
+    if(it.state === 'cancelled') h += '<div class="up-warnbox">اتلغى — مفيش حاجة اتكتبت للملف ده.</div>';
+    return h + '</div>';
+  }).join('');
+}
+function stmtStateLabel(it){
+  switch(it.state){
+    case 'picked': return 'جاهز للرفع';
+    case 'parsing': return 'بيتحلل';
+    case 'uploading': return 'بيتبعت';
+    case 'previewing': return 'معاينة';
+    case 'preview': return 'مستني تأكيد';
+    case 'done': return 'اتحفظ';
+    case 'cancelled': return 'اتلغى';
+    case 'err': return 'فيه مشكلة';
+    default: return '—';
+  }
+}
+function acctStmtPreviewHtml(it, i){
+  const pv = it.preview || {};
+  const nw = pv.new || {}, old = pv.old || {};
+  const rowsInFile = Number(pv.rows_in_file);
+  const newLines = Number(nw.lines);
+  const outP = Number(pv.out_of_period) || 0;
+  const mismatch = (!isNaN(rowsInFile) && !isNaN(newLines)) ? (rowsInFile !== newLines) : true;
+  const big = !!pv.big_delete;
+  const unmatched = Number(pv.unmatched) || 0;
+
+  let h = '';
+  h += '<div class="up-cmp">'
+     + '<div class="' + (mismatch ? 'bad' : 'ok') + '">سطور الملف: <b>' + upN(rowsInFile) + '</b> · السطور اللي السيرفر شافها: <b>' + upN(newLines) + '</b></div>'
+     + '<div class="' + (outP > 0 ? 'bad' : 'ok') + '">سطور برا الفترة: <b>' + upN(outP) + '</b> · مكررة: <b>' + upN(pv.dup_keys) + '</b></div>'
+     + '</div>';
+
+  h += '<div class="up-kv">'
+     + '<div><b>' + upN(nw.lines) + '</b><span>سطور الملف</span></div>'
+     + '<div><b>' + upN(old.lines) + '</b><span>سطور موجودة حاليًا</span></div>'
+     + '<div><b>' + stmtMoney(nw.net) + '</b><span>صافي الملف</span></div>'
+     + '<div><b>' + stmtMoney(old.net) + '</b><span>الصافي الحالي</span></div>'
+     + '<div><b>' + stmtMoney(nw.deducted) + '</b><span>خصومات الملف</span></div>'
+     + '<div><b>' + stmtMoney(old.deducted) + '</b><span>الخصومات الحالية</span></div>'
+     + '<div' + (unmatched > 0 ? ' class="warn"' : '') + '><b>' + upN(unmatched) + '</b><span>هتتمسح ومش في الملف</span></div>'
+     + '<div><b>' + upN(nw.customers) + '</b><span>عملاء</span></div>'
+     + '</div>';
+
+  if(mismatch){
+    h += '<div class="up-blk"><b>الحفظ متعطل</b>عدد سطور الملف مش مطابق للي السيرفر استلمه — ابدأ الرفع من جديد.</div>';
+  }
+  if(outP > 0){
+    h += '<div class="up-blk"><b>الحفظ متعطل</b>' + STMT_ERR.OUT_OF_PERIOD + ' (' + upN(outP) + ' سطر) — صلّح الملف الأول.</div>';
+  }
+  if(big){
+    h += '<div class="up-big">هتتمسح <b>' + upN(unmatched) + '</b> سطر موجودين ومش في الملف الجديد. ده استبدال كبير للفترة.'
+       + '<label class="up-chk"><input type="checkbox" ' + (it.bigOk ? 'checked' : '') + ' onchange="acctStmtBig(' + i + ', this.checked)"/> أنا متأكد إني عايز أستبدل الفترة</label>'
+       + '</div>';
+  }
+  const canSave = !mismatch && !outP && (!big || it.bigOk) && !STMT.busy;
+  h += '<div class="up-acts">'
+     + '<button class="btn btn-green" ' + (canSave ? '' : 'disabled') + ' onclick="acctStmtCommit(' + i + ')"><i class="ti ti-check"></i> حفظ</button>'
+     + '<button class="btn btn-ghost" ' + (STMT.busy ? 'disabled' : '') + ' onclick="acctStmtCancel(' + i + ')"><i class="ti ti-x"></i> إلغاء</button>'
+     + '</div>';
+  return h;
+}
+function acctStmtBig(i, checked){
+  const it = STMT.items[i]; if(!it) return;
+  it.bigOk = !!checked;
+  acctStmtRender();
+}
+
+/* ── 6) الحفظ والإلغاء ───────────────────────────────────────── */
+async function acctStmtCommit(i){
+  const it = STMT.items[i]; if(!it || STMT.busy || it.state !== 'preview') return;
+  const pv = it.preview || {}, nw = pv.new || {};
+  const rowsInFile = Number(pv.rows_in_file), newLines = Number(nw.lines);
+  if(!isNaN(rowsInFile) && !isNaN(newLines) && rowsInFile !== newLines){ showToast('الحفظ متعطل: عدد السطور مش مطابق', 4500); return; }
+  if(Number(pv.out_of_period) > 0){ showToast('الحفظ متعطل: ' + STMT_ERR.OUT_OF_PERIOD, 4500); return; }
+  if(pv.big_delete && !it.bigOk){ showToast(STMT_ERR.BIG_DELETE_NOT_CONFIRMED, 4500); return; }
+
+  STMT.busy = true; acctStmtRender();
+  try{
+    const rRaw = await acctRpc('acct_stmt_commit', {
+      p_token:S.token, p_log:it.logId, p_confirm_big: !!it.bigOk
+    });
+    const r = upObj(rRaw);
+    const added = upField(r, ['added']);
+    const replaced = upField(r, ['replaced']);
+    const after = upField(r, ['rows_after']);
+    let msg = 'اتحفظ';
+    if(added != null || replaced != null || after != null){
+      msg = 'اتحفظ: اتضاف ' + upN(added) + ' سطر، اتبدل ' + upN(replaced) + '، بقى ' + upN(after) + ' في الفترة';
+    }
+    msg += ' — ' + (it.branch || '—') + ' · ' + acctFmtD(it.from) + ' — ' + acctFmtD(it.to);
+    it.doneMsg = msg;
+    it.state = 'done';
+  }catch(e){
+    const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+    if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+    it.err = stmtErrText(code);
+    it.state = 'err';
+  }finally{
+    STMT.busy = false;
+    acctStmtRender();
+  }
+}
+async function acctStmtCancel(i){
+  const it = STMT.items[i]; if(!it || STMT.busy) return;
+  if(it.state !== 'preview'){ it.state = 'cancelled'; acctStmtRender(); return; }
+  STMT.busy = true; acctStmtRender();
+  try{
+    await acctRpc('acct_stmt_cancel', {p_token:S.token, p_log:it.logId});
+    it.state = 'cancelled';
+  }catch(e){
+    const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+    if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+    it.state = 'cancelled';
+    showToast('اتلغى محليًا — السيرفر مرجّع ' + code, 4000);
+  }finally{
+    STMT.busy = false;
+    acctStmtRender();
+  }
 }
 
 
