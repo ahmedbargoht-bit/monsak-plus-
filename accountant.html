@@ -181,6 +181,14 @@ td.ctr{text-align:center;white-space:nowrap}
   .kpis{max-width:520px}
 }
 
+/* ══ الضريبة ══ */
+.badge-exempt{display:inline-block;background:#E8F5E9;color:#1B5E20;border:1px solid #BFE3C3;
+  border-radius:20px;padding:2px 10px;font-size:10px;font-weight:800;margin-left:5px;white-space:nowrap}
+.badge-notax{display:inline-block;background:#F3EBDD;color:#7A4A00;border:1px solid #E8DCC4;
+  border-radius:20px;padding:1px 7px;font-size:9.5px;font-weight:800;margin-right:4px;white-space:nowrap}
+.pl-cards{display:none}
+@media(max-width:600px){ .pl-table-wrap{display:none} .pl-cards{display:block} }
+
 /* ══ تاب رفع الشيتات ══ */
 .up-mode-note{font-size:10.5px;color:var(--text2);font-weight:700;margin-top:5px;line-height:1.7}
 .up-file{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:12px}
@@ -425,6 +433,7 @@ td.ctr{text-align:center;white-space:nowrap}
         </div>
 
         <div id="pl-summary" class="pl-summary" style="display:none"></div>
+        <div id="pl-cards" class="pl-cards"></div>
         <div id="pl-loading" class="pl-loading" style="display:none"><i class="ti ti-loader"></i> جاري التحميل…</div>
         <div id="pl-error" class="pl-error" style="display:none">
           <span>حصل خطأ في تحميل أصناف العميل، حاول تاني</span>
@@ -892,6 +901,8 @@ async function acctLoad(){
     special: Array.isArray(d.special) ? d.special : [],
     general: Array.isArray(d.general) ? d.general : [],
     promos:  Array.isArray(d.promos)  ? d.promos  : [],
+    tax:     (d.tax && typeof d.tax === 'object' && !Array.isArray(d.tax)) ? d.tax : {},
+    exempt_clients: Array.isArray(d.exempt_clients) ? d.exempt_clients.map(String) : [],
     as_of:   d.as_of || ''
   };
 
@@ -941,10 +952,53 @@ function acctBuildSelect(){
 }
 
 /* ── تحديد العرض الحالي ────────────────────────────────────── */
+/* ── الضريبة ─────────────────────────────────────────────────── */
+function acctTaxMap(){
+  const t = S.data && S.data.tax;
+  return (t && typeof t === 'object' && !Array.isArray(t)) ? t : {};
+}
+function acctExemptNames(){
+  const a = S.data && S.data.exempt_clients;
+  return Array.isArray(a) ? a.map(String) : [];
+}
+function acctIsExemptName(n){
+  const nm = String(n == null ? '' : n).trim();
+  if(!nm) return false;
+  return acctExemptNames().indexOf(nm) >= 0;
+}
+/* نسبة الضريبة والسعر قبل/بعد — من غير أي حساب لو النسبة أو السعر مش موجودين */
+function acctItemTax(it, v){
+  v = v || {};
+  let before = null;
+  const pv = (it && it.price);
+  if(pv != null && pv !== ''){ const n = Number(pv); if(!isNaN(n)) before = n; }
+
+  let pct = null, exempt = false;
+  if(v.exempt){ pct = 0; exempt = true; }
+  else if(it && it.tax_pct != null && it.tax_pct !== ''){
+    const n = Number(it.tax_pct);
+    if(!isNaN(n)) pct = n;
+  }
+  else if(v.taxMap && it && it.name != null){
+    const k = String(it.name);
+    if(Object.prototype.hasOwnProperty.call(v.taxMap, k)){
+      const n = Number(v.taxMap[k]);
+      if(!isNaN(n)) pct = n;
+    }
+  }
+  const after = (before == null || pct == null) ? null : Math.round(before * (1 + pct/100) * 100) / 100;
+  return {before: before, pct: pct, after: after, exempt: exempt};
+}
+function acctTaxCell(p){
+  if(p == null) return '—';
+  return acctPct(p) + '%';
+}
+
 function acctResolveView(key){
   const d = S.data || {special:[],general:[],promos:[]};
   const k = String(key || 'gen');
   let items=[], title='القايمة العامة', clients=null, showClientCol=false;
+  let taxMap = null, exempt = false, exemptNames = [];
 
   if(k.indexOf('sp|') === 0){
     const sp = d.special[+k.slice(3)] || {};
@@ -952,10 +1006,14 @@ function acctResolveView(key){
     title = String(sp.name || 'قايمة خاصة');
     clients = (Array.isArray(sp.clients) ? sp.clients : []).map(String);
     showClientCol = true;
+    taxMap = acctTaxMap();                              // نسبة الضريبة للقوايم الخاصة بالاسم
+    exemptNames = clients.filter(acctIsExemptName);
+    exempt = clients.length > 0 && exemptNames.length === clients.length;
   } else {
-    items = d.general.slice();
+    items = d.general.slice();                          // النسبة جاية جوه كل صنف (tax_pct)
   }
-  return {key:k, kind:'list', title:title, items:items, clients:clients, showClientCol:showClientCol};
+  return {key:k, kind:'list', title:title, items:items, clients:clients, showClientCol:showClientCol,
+          taxMap:taxMap, exempt:exempt, exemptNames:exemptNames};
 }
 
 /* ── عميل: أصنافه وأسعاره الفعلية من acct_client_items ───────── */
@@ -967,8 +1025,11 @@ function acctItemType(it){
 }
 function acctClientView(name, d){
   const items = (Array.isArray(d && d.items) ? d.items : []).map(it=>({
-    name: it && it.name, price: (it && it.price), type: acctItemType(it)
+    name: it && it.name, price: (it && it.price),
+    tax_pct: (it && it.tax_pct != null) ? it.tax_pct : null,
+    type: acctItemType(it)
   }));
+  const ex = !!(d && d.tax_exempt === true);
   return {
     key:'cx|' + name, kind:'client', title:name, items:items,
     clients:[name], showClientCol:false,
@@ -976,7 +1037,8 @@ function acctClientView(name, d){
     branches: d && d.branches,
     known: !(d && d.known_client === false),
     discounts: (d && Array.isArray(d.discounts)) ? d.discounts : [],
-    clientDiscount: (d && d.client_discount)
+    clientDiscount: (d && d.client_discount),
+    exempt: ex, exemptNames: ex ? [String(name)] : []
   };
 }
 // التصدير ممنوع طول ما العميل بيحمّل أو تحميله فشل (مفيش نتيجة محمّلة فعلاً ليه)
@@ -998,7 +1060,9 @@ function acctClientState(mode){
   const tw=document.querySelector('.pl-table-wrap');
   const ld=document.getElementById('pl-loading');
   const er=document.getElementById('pl-error');
+  const cd=document.getElementById('pl-cards');
   if(tw) tw.style.display = (mode==='table') ? '' : 'none';
+  if(cd) cd.style.display = (mode==='table') ? '' : 'none';
   if(ld) ld.style.display = (mode==='loading') ? 'block' : 'none';
   if(er) er.style.display = (mode==='error') ? 'flex' : 'none';
   if(mode!=='table'){
@@ -1124,9 +1188,24 @@ function acctPromosFor(view){
 /* ── رسم الأصناف ───────────────────────────────────────────── */
 function acctRenderHead(isClient){
   const h=document.getElementById('pl-head'); if(!h) return;
-  h.innerHTML = isClient
-    ? '<tr><th>الصنف</th><th style="width:110px">السعر</th><th style="width:150px">النوع</th></tr>'
-    : '<tr><th>الصنف</th><th style="width:130px">السعر</th></tr>';
+  const base = '<tr><th>الصنف</th>'
+    + '<th style="width:125px">السعر قبل الضريبة</th>'
+    + '<th style="width:95px">الضريبة %</th>'
+    + '<th style="width:130px">السعر بعد الضريبة</th>';
+  h.innerHTML = isClient ? (base + '<th style="width:140px">النوع</th></tr>') : (base + '</tr>');
+}
+function acctRenderItemCards(list, v, isClient){
+  const box = document.getElementById('pl-cards'); if(!box) return;
+  if(!list.length){ box.innerHTML = ''; return; }
+  box.innerHTML = list.map(it=>{
+    const t = acctItemTax(it, v);
+    let h = '<div class="pr-card"><div class="pr-card-top"><b>' + acctEsc((it && it.name) || '—') + '</b></div>'
+          + '<div class="pr-card-row"><span>السعر قبل الضريبة</span><span class="v-price">' + acctEsc(acctPrice(t.before)) + '</span></div>'
+          + '<div class="pr-card-row"><span>الضريبة</span><span>' + acctEsc(acctTaxCell(t.pct)) + '</span></div>'
+          + '<div class="pr-card-row"><span>السعر بعد الضريبة</span><span class="v-price">' + acctEsc(acctPrice(t.after)) + '</span></div>';
+    if(isClient) h += '<div class="pr-card-row"><span>النوع</span><span>' + acctEsc((it && it.type) || '—') + '</span></div>';
+    return h + '</div>';
+  }).join('');
 }
 function acctRenderItems(){
   const tb=document.getElementById('pl-items'); if(!tb) return;
@@ -1136,7 +1215,7 @@ function acctRenderItems(){
   const q = qEl ? String(qEl.value||'').trim().toLowerCase() : '';
   const all = Array.isArray(v.items) ? v.items : [];
   const list = q ? all.filter(it=>String((it && it.name) || '').toLowerCase().indexOf(q) >= 0) : all;
-  const cols = isClient ? 3 : 2;
+  const cols = isClient ? 5 : 4;
 
   const cnt=document.getElementById('pl-count');
   if(cnt) cnt.textContent = q ? (list.length + ' من ' + all.length) : acctCnt(all.length,'item');
@@ -1148,14 +1227,49 @@ function acctRenderItems(){
     else if(isClient) msg = (v.known === false) ? 'العميل ده مش مسجّل' : 'مفيش أصناف للعميل ده دلوقتي';
     else msg = 'القايمة فاضية';
     tb.innerHTML = '<tr><td colspan="' + cols + '" class="empty">' + msg + '</td></tr>';
+    acctRenderItemCards([], v, isClient);
+    acctRenderSummary(v);
     return;
   }
   tb.innerHTML = list.map(it=>{
+    const t = acctItemTax(it, v);
     let row = '<tr><td class="nm">' + acctEsc((it && it.name) || '—') + '</td>'
-            + '<td class="pr">' + acctEsc(acctPrice(it && it.price)) + '</td>';
+            + '<td class="pr">' + acctEsc(acctPrice(t.before)) + '</td>'
+            + '<td class="ctr">' + acctEsc(acctTaxCell(t.pct)) + '</td>'
+            + '<td class="pr">' + acctEsc(acctPrice(t.after)) + '</td>';
     if(isClient) row += '<td style="font-size:11px;color:var(--text2);white-space:nowrap">' + acctEsc((it && it.type) || '') + '</td>';
     return row + '</tr>';
   }).join('');
+  acctRenderItemCards(list, v, isClient);
+  acctRenderSummary(v);
+}
+/* ── ملخص الصفحة: زي ما هو + عدّاد الأصناف اللي عليها ضريبة + علامة الإعفاء ── */
+function acctRenderSummary(v){
+  const sm = document.getElementById('pl-summary'); if(!sm) return;
+  v = v || {};
+  const isClient = v.kind === 'client';
+  const items = Array.isArray(v.items) ? v.items : [];
+  const taxN = items.filter(it=>{ const t = acctItemTax(it, v); return t.pct != null && t.pct > 0; }).length;
+  const taxTxt = ' · عليها ضريبة: ' + acctCnt(taxN,'item');
+
+  if(isClient){
+    if(!items.length){ sm.style.display = 'none'; return; }
+    let t = '';
+    if(v.exempt) t += '<span class="badge-exempt">معفى</span> ' + acctEsc(v.title || '') + ' — ';
+    t += acctEsc(acctCnt(items.length,'item'))
+      + ' — فواتير آخر 60 يوم (من ' + acctEsc(acctFmtD(v.from)) + ' إلى ' + acctEsc(acctFmtD(v.to)) + ')'
+      + ' + المضاف يدويًا + قوايمه الخاصة' + taxTxt;
+    sm.innerHTML = t;
+    sm.style.display = 'block';
+    return;
+  }
+  if(v.exempt && v.exemptNames && v.exemptNames.length){
+    sm.innerHTML = '<span class="badge-exempt">معفى</span> ' + acctEsc(v.exemptNames.join('، '))
+      + ' — القايمة دي معفية من الضريبة' + taxTxt;
+    sm.style.display = 'block';
+    return;
+  }
+  sm.style.display = 'none';
 }
 
 /* ── رسم شاشة العميل ──────────────────────────────────────── */
@@ -1163,17 +1277,6 @@ function acctRenderClient(){
   const v = S.view || {};
   acctClientState('table');
   acctRenderHead(true);
-
-  const sm = document.getElementById('pl-summary');
-  if(sm){
-    if(v.items && v.items.length){
-      sm.style.display = 'block';
-      sm.innerHTML = acctEsc(acctCnt(v.items.length,'item'))
-        + ' — فواتير آخر 60 يوم (من ' + acctEsc(acctFmtD(v.from)) + ' إلى ' + acctEsc(acctFmtD(v.to)) + ')'
-        + ' + المضاف يدويًا + قوايمه الخاصة';
-    } else sm.style.display = 'none';
-  }
-
   acctRenderItems();
   acctRenderDiscounts();
   acctRenderPromos();
@@ -1215,7 +1318,7 @@ function acctPromoRowCells(r, withClient){
   const p = r.p, gen = (r.client == null);
   const cells = ['<td class="nm">' + acctEsc(p.item || '—') + (gen ? ' <span class="badge-gen">عرض عام</span>' : '') + '</td>'];
   if(withClient) cells.push('<td>' + acctEsc(r.client || '—') + '</td>');
-  cells.push('<td class="pr">' + acctEsc(acctPromoValue(p)) + '</td>');
+  cells.push('<td class="pr">' + acctEsc(acctPromoValue(p)) + ' <span class="badge-notax">بدون ضريبة</span></td>');
   cells.push('<td class="ctr">' + acctEsc(acctTypeLabel(p.type)) + '</td>');
   cells.push('<td class="ctr">' + acctEsc(acctFmtD(p.from)) + '</td>');
   cells.push('<td class="ctr">' + acctEsc(acctFmtD(p.to)) + '</td>');
@@ -1252,7 +1355,7 @@ function acctPromoCard(r, withClient){
   let h = '<div class="pr-card">'
     + '<div class="pr-card-top"><b>' + acctEsc(p.item || '—') + (gen ? ' <span class="badge-gen">عرض عام</span>' : '') + '</b>'
     + '<span class="st st-' + r.st.k + '">' + r.st.label + '</span></div>'
-    + '<div class="pr-card-row"><span>سعر العرض</span><span class="v-price">' + acctEsc(acctPromoValue(p)) + '</span></div>'
+    + '<div class="pr-card-row"><span>سعر العرض</span><span class="v-price">' + acctEsc(acctPromoValue(p)) + ' <span class="badge-notax">بدون ضريبة</span></span></div>'
     + '<div class="pr-card-row"><span>النوع</span><span>' + acctEsc(acctTypeLabel(p.type)) + '</span></div>';
   if(withClient) h += '<div class="pr-card-row"><span>العميل</span><span>' + acctEsc(r.client || 'عام') + '</span></div>';
   h += '<div class="pr-card-row"><span>الفترة</span><span>من ' + acctEsc(acctFmtD(p.from))
@@ -1264,12 +1367,16 @@ function acctPromoCard(r, withClient){
 /* ── اسم الملف ─────────────────────────────────────────────── */
 function acctExportItems(v, asText){
   const isClient = v && v.kind === 'client';
-  const head = isClient ? ['الصنف','السعر','النوع'] : ['الصنف','السعر'];
+  const head = ['الصنف','السعر قبل الضريبة','الضريبة %','السعر بعد الضريبة'];
+  if(isClient) head.push('النوع');
   const rows = (v && v.items ? v.items : []).map(it=>{
     const nm = String((it && it.name) || '—');
-    const pv = (it && it.price);
-    const pr = (pv == null || pv === '') ? '—' : (asText ? acctPrice(pv) : acctNumCell(pv));
-    return isClient ? [nm, pr, String((it && it.type) || '')] : [nm, pr];
+    const t = acctItemTax(it, v);
+    const numCell = x => (x == null) ? '—' : (asText ? acctPrice(x) : acctNumCell(x));
+    const pctCell = (t.pct == null) ? '—' : (asText ? (acctPct(t.pct) + '%') : acctNumCell(t.pct));
+    const row = [nm, numCell(t.before), pctCell, numCell(t.after)];
+    if(isClient) row.push(String((it && it.type) || ''));
+    return row;
   });
   return {head:head, rows:rows, isClient:isClient};
 }
@@ -1287,6 +1394,7 @@ function acctMetaLine(){
   let out = 'بيانات حتى ' + acctFmtD(S.data && S.data.as_of) + ' · العنصر: ' + (v.title || '—');
   if(v.kind === 'client' && v.from && v.to)
     out += ' · فواتير آخر 60 يوم (من ' + acctFmtD(v.from) + ' إلى ' + acctFmtD(v.to) + ')';
+  if(v.exempt) out += ' · معفى من الضريبة';
   return out;
 }
 
@@ -1306,7 +1414,7 @@ function acctExportXlsx(){
     const p = r.p;
     const row = [ p.item || '—' ];
     if(withClient) row.push(r.client || '—');
-    row.push(acctPromoValue(p), acctTypeLabel(p.type), acctFmtD(p.from), acctFmtD(p.to), p.notes || '', r.st.label);
+    row.push(acctPromoValue(p) + ' (بدون ضريبة)', acctTypeLabel(p.type), acctFmtD(p.from), acctFmtD(p.to), p.notes || '', r.st.label);
     return row;
   });
   const sub = acctMetaLine() + ' · ' + acctCnt(items.length,'item') + ' · ' + acctCnt(promos.length,'promo');
@@ -1336,7 +1444,7 @@ function acctExportPdf(){
     const p = r.p;
     const row = [ p.item || '—' ];
     if(withClient) row.push(r.client || '—');
-    row.push(acctPromoValue(p), acctTypeLabel(p.type), acctFmtD(p.from), acctFmtD(p.to), p.notes || '', r.st.label);
+    row.push(acctPromoValue(p) + ' (بدون ضريبة)', acctTypeLabel(p.type), acctFmtD(p.from), acctFmtD(p.to), p.notes || '', r.st.label);
     return row;
   });
 
