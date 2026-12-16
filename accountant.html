@@ -134,6 +134,19 @@ td.ctr{text-align:center;white-space:nowrap}
 .st-ending{background:#FFF3E0;color:#E65100;border:1px solid #FFCC80}
 .badge-gen{display:inline-block;background:#F3EBDD;color:#7A4A00;border:1px solid #E8DCC4;
   border-radius:20px;padding:2px 8px;font-size:9.5px;font-weight:800;margin-right:4px;white-space:nowrap}
+.pl-summary{background:#F7F2E8;border:1px solid var(--border);border-radius:9px;padding:8px 12px;
+  font-size:11.5px;font-weight:700;color:#5B4630;margin-bottom:10px;line-height:1.8}
+.pl-loading{text-align:center;padding:26px 12px;color:var(--text2);font-size:12.5px;font-weight:700}
+.pl-loading i{display:inline-block;animation:plspin 1s linear infinite;margin-left:6px}
+@keyframes plspin{to{transform:rotate(360deg)}}
+.pl-error{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  background:#FFEBEE;border:1px solid #F5C2C7;border-radius:10px;padding:12px 14px;margin-bottom:10px;
+  color:#B71C1C;font-size:12.5px;font-weight:700}
+.pl-disc{background:#F7F2E8;border:1px solid var(--border);border-radius:11px;padding:11px 13px;margin-top:12px}
+.pl-disc-t{font-size:12px;font-weight:800;color:var(--navy);margin-bottom:8px}
+.pl-disc-body{display:flex;gap:7px;flex-wrap:wrap}
+.pl-chip{background:#FFF3E0;color:#8A4B00;border:1px solid #FFCC80;border-radius:20px;
+  padding:4px 11px;font-size:11px;font-weight:800;white-space:nowrap}
 .pr-cards{display:none}
 .pr-card{background:#FFFDF8;border:1px solid var(--border);border-radius:11px;padding:10px 12px;margin-bottom:8px}
 .pr-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;flex-wrap:wrap}
@@ -324,8 +337,8 @@ td.ctr{text-align:center;white-space:nowrap}
           <div class="card-t"><i class="ti ti-list-details"></i> القوائم والأسعار</div>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             <button class="btn btn-ghost btn-sm" onclick="acctRefresh()"><i class="ti ti-refresh"></i> تحديث</button>
-            <button class="btn btn-ghost btn-sm" onclick="acctExportXlsx()"><i class="ti ti-file-spreadsheet"></i> Excel</button>
-            <button class="btn btn-ghost btn-sm" onclick="acctExportPdf()"><i class="ti ti-file-type-pdf"></i> PDF</button>
+            <button class="btn btn-ghost btn-sm" id="btn-xlsx" onclick="acctExportXlsx()"><i class="ti ti-file-spreadsheet"></i> Excel</button>
+            <button class="btn btn-ghost btn-sm" id="btn-pdf" onclick="acctExportPdf()"><i class="ti ti-file-type-pdf"></i> PDF</button>
           </div>
         </div>
 
@@ -354,11 +367,21 @@ td.ctr{text-align:center;white-space:nowrap}
           <span class="count-chip" id="pl-count">—</span>
         </div>
 
-        <div class="tbl-wrap">
+        <div id="pl-summary" class="pl-summary" style="display:none"></div>
+        <div id="pl-loading" class="pl-loading" style="display:none"><i class="ti ti-loader"></i> جاري التحميل…</div>
+        <div id="pl-error" class="pl-error" style="display:none">
+          <span>حصل خطأ في تحميل أصناف العميل، حاول تاني</span>
+          <button class="btn btn-ghost btn-sm" onclick="acctClientRetry()"><i class="ti ti-refresh"></i> إعادة المحاولة</button>
+        </div>
+        <div class="tbl-wrap pl-table-wrap">
           <table style="min-width:300px">
-            <thead><tr><th>الصنف</th><th style="width:130px">السعر</th></tr></thead>
+            <thead id="pl-head"><tr><th>الصنف</th><th style="width:130px">السعر</th></tr></thead>
             <tbody id="pl-items"><tr><td colspan="2" class="empty">—</td></tr></tbody>
           </table>
+        </div>
+        <div id="pl-disc" class="pl-disc" style="display:none">
+          <div class="pl-disc-t">خصومات مسجّلة للعميل</div>
+          <div class="pl-disc-body" id="pl-disc-body"></div>
         </div>
 
         <div class="sec-h">
@@ -564,7 +587,8 @@ const ACCT_URL = 'https://tneeosrbxedexsrigapg.supabase.co';
 const ACCT_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InRuZWVvc3JieGVkZXhzcmlnYXBnIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzkxMTcxMTQsImV4cCI6MjA5NDY5MzExNH0.JHXgJ6EeDcdeofD5HShRnWvwPazCIfY7q7pCC2GMOFw';
 const SESS_KEY = 'acct_sess_v1';
 
-const S = { token:'', user:'', name:'', data:null, sel:'gen', view:null };
+const S = { token:'', user:'', name:'', data:null, sel:'gen', view:null,
+            clients:[], clientCache:{}, clientName:'', reqSeq:0, clientReady:false };
 
 /* ── أدوات ─────────────────────────────────────────────────── */
 function acctEsc(v){
@@ -750,25 +774,44 @@ function acctSessionEnd(){
 /* ── تحميل القوائم (نداء واحد) ─────────────────────────────── */
 async function acctLoad(){
   if(!S.token){ acctShowLogin('انتهت الجلسة — ادخل تاني'); return; }
+
+  // (1) القوايم — النداء الأساسي: فشله بيوقف الصفحة
+  let d;
   try{
-    const d = await acctRpc('acct_pricelists', {p_token:S.token});
-    S.data = {
-      special: Array.isArray(d.special) ? d.special : [],
-      general: Array.isArray(d.general) ? d.general : [],
-      promos:  Array.isArray(d.promos)  ? d.promos  : [],
-      as_of:   d.as_of || ''
-    };
-    acctBuildSelect();
-    acctPick();
+    d = await acctRpc('acct_pricelists', {p_token:S.token});
   }catch(e){
     if(e.code==='SESSION_INVALID'){ acctSessionEnd(); return; }
     if(e.code==='NET'){ showToast('❌ مفيش اتصال بالسيرفر'); return; }
     showToast('❌ حصل خطأ في تحميل القوائم، حاول تاني', 5000);
+    return;
   }
+  S.data = {
+    special: Array.isArray(d.special) ? d.special : [],
+    general: Array.isArray(d.general) ? d.general : [],
+    promos:  Array.isArray(d.promos)  ? d.promos  : [],
+    as_of:   d.as_of || ''
+  };
+
+  // (2) قايمة العملاء — نداء منفصل: فشله مايبوظش القوايم ولا العروض
+  S.clients = [];
+  try{
+    const cl = await acctRpc('acct_clients', {p_token:S.token});
+    S.clients = (Array.isArray(cl) ? cl : (Array.isArray(cl && cl.clients) ? cl.clients : []))
+                  .map(String).filter(Boolean);
+  }catch(e){
+    if(e.code==='SESSION_INVALID'){ acctSessionEnd(); return; }
+    S.clients = [];
+    showToast(e.code==='NET' ? '❌ مفيش اتصال بالسيرفر' : '❌ مقدرتش أحمّل قايمة العملاء', 5000);
+  }
+
+  acctBuildSelect();
+  acctPick();
 }
+
 async function acctRefresh(){
   if(!S.token){ acctShowLogin('انتهت الجلسة — ادخل تاني'); return; }
   showToast('جاري التحديث...', 1500);
+  S.clientCache = {};          // «تحديث» يمسح كاش العملاء
   await acctLoad();
 }
 
@@ -776,42 +819,20 @@ async function acctRefresh(){
 function acctBuildSelect(){
   const sel=document.getElementById('pl-select'); if(!sel) return;
   const d = S.data || {special:[],general:[],promos:[]};
-  const opts = ['<option value="gen">القايمة العامة</option>'];
 
-  // القوايم الخاصة
+  const lists = ['<option value="gen">القايمة العامة</option>'];
   d.special.forEach((sp,i)=>{
     const nm = String((sp && sp.name) || ('قايمة ' + (i+1)));
-    opts.push('<option value="sp|' + i + '">' + acctEsc(nm) + '</option>');
+    lists.push('<option value="sp|' + i + '">' + acctEsc(nm) + '</option>');
   });
 
-  // عميل لكل قايمة — العميل اللي في أكتر من قايمة ليه مدخل في كل قايمة
-  d.special.forEach((sp,i)=>{
-    const nm = String((sp && sp.name) || ('قايمة ' + (i+1)));
-    const cl = Array.isArray(sp && sp.clients) ? sp.clients : [];
-    cl.forEach(c=>{
-      if(c==null || c==='') return;
-      const name=String(c);
-      opts.push('<option value="cl|' + i + '|' + acctEsc(name) + '">' + acctEsc(name) + ' — ' + acctEsc(nm) + '</option>');
-    });
-  });
+  const clients = (S.clients || []).map(c=>'<option value="cx|' + acctEsc(c) + '">' + acctEsc(c) + '</option>');
 
-  // عملاء ظاهرين في العروض بس ومش في أي قايمة خاصة
-  const inList = {};
-  d.special.forEach(sp=>{
-    (Array.isArray(sp && sp.clients) ? sp.clients : []).forEach(c=>{ if(c!=null && c!=='') inList[String(c)]=1; });
-  });
-  const extra = [];
-  d.promos.forEach(p=>{
-    const c = p && p.client;
-    if(c==null || c==='') return;
-    const k=String(c);
-    if(inList[k] || extra.indexOf(k)>=0) return;
-    extra.push(k);
-  });
-  extra.forEach(c=>{ opts.push('<option value="clp|' + acctEsc(c) + '">' + acctEsc(c) + '</option>'); });
+  let html = '<optgroup label="القوايم">' + lists.join('') + '</optgroup>';
+  if(clients.length) html += '<optgroup label="العملاء">' + clients.join('') + '</optgroup>';
+  sel.innerHTML = html;
 
-  sel.innerHTML = opts.join('');
-  const has = k => opts.some(o=>o.indexOf('value="' + k + '"') >= 0);
+  const has = k => !!sel.querySelector('option[value="' + k.replace(/"/g,'\\"') + '"]');
   if(S.sel && has(S.sel)) sel.value = S.sel;
   else { sel.value='gen'; S.sel='gen'; }
 }
@@ -822,37 +843,127 @@ function acctResolveView(key){
   const k = String(key || 'gen');
   let items=[], title='القايمة العامة', clients=null, showClientCol=false;
 
-  if(k === 'gen'){
-    items = d.general.slice();
-  } else if(k.indexOf('sp|') === 0){
+  if(k.indexOf('sp|') === 0){
     const sp = d.special[+k.slice(3)] || {};
     items = Array.isArray(sp.products) ? sp.products.slice() : [];
     title = String(sp.name || 'قايمة خاصة');
     clients = (Array.isArray(sp.clients) ? sp.clients : []).map(String);
     showClientCol = true;
-  } else if(k.indexOf('cl|') === 0){
-    const parts = k.split('|');
-    const sp = d.special[+parts[1]] || {};
-    const c  = parts.slice(2).join('|');
-    items = Array.isArray(sp.products) ? sp.products.slice() : [];
-    title = c; clients = [c];
-  } else if(k.indexOf('clp|') === 0){
-    const c = k.slice(4);
+  } else {
     items = d.general.slice();
-    title = c; clients = [c];
   }
-  return {key:k, title:title, items:items, clients:clients, showClientCol:showClientCol};
+  return {key:k, kind:'list', title:title, items:items, clients:clients, showClientCol:showClientCol};
+}
+
+/* ── عميل: أصنافه وأسعاره الفعلية من acct_client_items ───────── */
+function acctItemType(it){
+  const src = String((it && it.price_src) || '');
+  if(src === 'new')  return 'سعر جديد';
+  if(src === 'list') return 'قايمة: ' + String((it && it.list) || '—');
+  return '';
+}
+function acctClientView(name, d){
+  const items = (Array.isArray(d && d.items) ? d.items : []).map(it=>({
+    name: it && it.name, price: (it && it.price), type: acctItemType(it)
+  }));
+  return {
+    key:'cx|' + name, kind:'client', title:name, items:items,
+    clients:[name], showClientCol:false,
+    from: d && d.from, to: d && d.to,
+    branches: d && d.branches,
+    known: !(d && d.known_client === false),
+    discounts: (d && Array.isArray(d.discounts)) ? d.discounts : [],
+    clientDiscount: (d && d.client_discount)
+  };
+}
+// التصدير ممنوع طول ما العميل بيحمّل أو تحميله فشل (مفيش نتيجة محمّلة فعلاً ليه)
+function acctExportBlocked(){
+  const v = S.view || {};
+  if(v.kind !== 'client') return false;
+  return S.clientReady !== true;     // علامة صريحة: true بس بعد نجاح acct_client_items للعميل الحالي
+}
+function acctSyncExportBtns(){
+  const block = acctExportBlocked();
+  ['btn-xlsx','btn-pdf'].forEach(id=>{
+    const b = document.getElementById(id); if(!b) return;
+    b.disabled = block;
+    b.style.opacity = block ? '.45' : '';
+    b.style.cursor  = block ? 'not-allowed' : '';
+  });
+}
+function acctClientState(mode){
+  const tw=document.querySelector('.pl-table-wrap');
+  const ld=document.getElementById('pl-loading');
+  const er=document.getElementById('pl-error');
+  if(tw) tw.style.display = (mode==='table') ? '' : 'none';
+  if(ld) ld.style.display = (mode==='loading') ? 'block' : 'none';
+  if(er) er.style.display = (mode==='error') ? 'flex' : 'none';
+  if(mode!=='table'){
+    const sm=document.getElementById('pl-summary'); if(sm) sm.style.display='none';
+    const dc=document.getElementById('pl-disc');    if(dc) dc.style.display='none';
+    // نمسح عدّادات العرض القديم عشان مايفضلش رقم قايمة تانية على الشاشة
+    const k1=document.getElementById('kpi-items'); if(k1) k1.textContent='—';
+    const c1=document.getElementById('pl-count');  if(c1) c1.textContent='—';
+  }
+  acctSyncExportBtns();
+}
+async function acctLoadClient(name, force){
+  const key = String(name);
+  const seq = ++S.reqSeq;
+  if(!force && S.clientCache[key]){
+    S.view = acctClientView(key, S.clientCache[key]);
+    S.clientReady = true;                       // النتيجة موجودة ومحمّلة فعلاً
+    acctRenderClient();
+    return;
+  }
+  S.clientReady = false;
+  acctClientState('loading');
+  try{
+    const d = await acctRpc('acct_client_items', {p_token:S.token, p_client:key});
+    if(seq !== S.reqSeq) return;                 // الاختيار اتغيّر — اتجاهل الرد القديم
+    S.clientCache[key] = d;
+    S.view = acctClientView(key, d);
+    S.clientReady = true;                        // نجح — التصدير بقى مسموح
+    acctRenderClient();
+  }catch(e){
+    if(seq !== S.reqSeq) return;
+    S.clientReady = false;
+    if(e.code==='SESSION_INVALID'){ acctSessionEnd(); return; }
+    acctClientState('error');
+  }
+}
+function acctClientRetry(){
+  if(S.clientName) acctLoadClient(S.clientName, true);
 }
 
 function acctPick(){
   const sel=document.getElementById('pl-select'); if(!sel) return;
   S.sel = sel.value || 'gen';
-  S.view = acctResolveView(S.sel);
   const asof=document.getElementById('as-of');
   if(asof) asof.innerHTML = 'بيانات حتى <b>' + acctEsc(S.data && S.data.as_of ? acctFmtD(S.data.as_of) : '—') + '</b>';
   const q=document.getElementById('pl-search'); if(q) q.value='';
+
+  if(S.sel.indexOf('cx|') === 0){
+    S.clientName = S.sel.slice(3);
+    S.clientReady = false;
+    S.reqSeq++;                                   // أي رد قديم يتجاهل
+    S.view = {key:S.sel, kind:'client', title:S.clientName, items:[], clients:[S.clientName]};
+    acctRenderHead(true);
+    acctRenderPromos();                           // العروض جاية من acct_pricelists
+    acctSyncExportBtns();
+    acctLoadClient(S.clientName, false);
+    return;
+  }
+
+  S.clientName = '';
+  S.clientReady = false;
+  S.reqSeq++;
+  S.view = acctResolveView(S.sel);
+  acctClientState('table');
+  acctRenderHead(false);
   acctRenderItems();
   acctRenderPromos();
+  acctSyncExportBtns();
 }
 function acctSearch(){ acctRenderItems(); }
 function acctTab(){ /* تاب «رفع الشيتات» معطّل لحد ما يتفتح */ }
@@ -908,26 +1019,87 @@ function acctPromosFor(view){
 }
 
 /* ── رسم الأصناف ───────────────────────────────────────────── */
+function acctRenderHead(isClient){
+  const h=document.getElementById('pl-head'); if(!h) return;
+  h.innerHTML = isClient
+    ? '<tr><th>الصنف</th><th style="width:110px">السعر</th><th style="width:150px">النوع</th></tr>'
+    : '<tr><th>الصنف</th><th style="width:130px">السعر</th></tr>';
+}
 function acctRenderItems(){
   const tb=document.getElementById('pl-items'); if(!tb) return;
   const v = S.view || {items:[]};
+  const isClient = v.kind === 'client';
   const qEl = document.getElementById('pl-search');
   const q = qEl ? String(qEl.value||'').trim().toLowerCase() : '';
   const all = Array.isArray(v.items) ? v.items : [];
   const list = q ? all.filter(it=>String((it && it.name) || '').toLowerCase().indexOf(q) >= 0) : all;
+  const cols = isClient ? 3 : 2;
 
   const cnt=document.getElementById('pl-count');
   if(cnt) cnt.textContent = q ? (list.length + ' من ' + all.length) : acctCnt(all.length,'item');
   const k1=document.getElementById('kpi-items'); if(k1) k1.textContent = String(all.length);
 
   if(!list.length){
-    tb.innerHTML = '<tr><td colspan="2" class="empty">' + (all.length ? 'مفيش نتايج للبحث' : 'القايمة فاضية') + '</td></tr>';
+    let msg;
+    if(all.length) msg = 'مفيش نتايج للبحث';
+    else if(isClient) msg = (v.known === false) ? 'العميل ده مش مسجّل' : 'مفيش أصناف للعميل ده دلوقتي';
+    else msg = 'القايمة فاضية';
+    tb.innerHTML = '<tr><td colspan="' + cols + '" class="empty">' + msg + '</td></tr>';
     return;
   }
   tb.innerHTML = list.map(it=>{
-    return '<tr><td class="nm">' + acctEsc((it && it.name) || '—') + '</td>'
-         + '<td class="pr">' + acctEsc(acctPrice(it && it.price)) + '</td></tr>';
+    let row = '<tr><td class="nm">' + acctEsc((it && it.name) || '—') + '</td>'
+            + '<td class="pr">' + acctEsc(acctPrice(it && it.price)) + '</td>';
+    if(isClient) row += '<td style="font-size:11px;color:var(--text2);white-space:nowrap">' + acctEsc((it && it.type) || '') + '</td>';
+    return row + '</tr>';
   }).join('');
+}
+
+/* ── رسم شاشة العميل ──────────────────────────────────────── */
+function acctRenderClient(){
+  const v = S.view || {};
+  acctClientState('table');
+  acctRenderHead(true);
+
+  const sm = document.getElementById('pl-summary');
+  if(sm){
+    if(v.items && v.items.length){
+      sm.style.display = 'block';
+      sm.innerHTML = acctEsc(acctCnt(v.items.length,'item'))
+        + ' — فواتير آخر 60 يوم (من ' + acctEsc(acctFmtD(v.from)) + ' إلى ' + acctEsc(acctFmtD(v.to)) + ')'
+        + ' + المضاف يدويًا + قوايمه الخاصة';
+    } else sm.style.display = 'none';
+  }
+
+  acctRenderItems();
+  acctRenderDiscounts();
+  acctRenderPromos();
+}
+
+/* ── خصومات مسجّلة للعميل ─────────────────────────────────── */
+function acctPct(v){
+  const n = Number(v);
+  return isNaN(n) ? String(v==null?'':v) : String(n);
+}
+function acctRenderDiscounts(){
+  const box = document.getElementById('pl-disc');
+  const body = document.getElementById('pl-disc-body');
+  if(!box || !body) return;
+  const v = S.view || {};
+  if(v.kind !== 'client'){ box.style.display='none'; body.innerHTML=''; return; }
+
+  const chips = [];
+  const cd = Number(v.clientDiscount);
+  if(!isNaN(cd) && cd > 0) chips.push('<span class="pl-chip">خصم عام: ' + acctEsc(acctPct(v.clientDiscount)) + '%</span>');
+  (v.discounts || []).forEach(d=>{
+    if(!d) return;
+    const cat = String(d.cat || '—');
+    chips.push('<span class="pl-chip">' + acctEsc(cat) + ': ' + acctEsc(acctPct(d.pct)) + '%</span>');
+  });
+
+  if(!chips.length){ box.style.display='none'; body.innerHTML=''; return; }
+  body.innerHTML = chips.join('');
+  box.style.display = 'block';
 }
 
 /* ── رسم العروض ────────────────────────────────────────────── */
@@ -987,6 +1159,17 @@ function acctPromoCard(r, withClient){
 }
 
 /* ── اسم الملف ─────────────────────────────────────────────── */
+function acctExportItems(v, asText){
+  const isClient = v && v.kind === 'client';
+  const head = isClient ? ['الصنف','السعر','النوع'] : ['الصنف','السعر'];
+  const rows = (v && v.items ? v.items : []).map(it=>{
+    const nm = String((it && it.name) || '—');
+    const pv = (it && it.price);
+    const pr = (pv == null || pv === '') ? '—' : (asText ? acctPrice(pv) : acctNumCell(pv));
+    return isClient ? [nm, pr, String((it && it.type) || '')] : [nm, pr];
+  });
+  return {head:head, rows:rows, isClient:isClient};
+}
 function acctFileBase(){
   const v = S.view || {};
   const nm = String(v.title || 'القايمة')
@@ -997,18 +1180,24 @@ function acctFileBase(){
   return 'قايمة_' + nm + '_' + acctToday();
 }
 function acctMetaLine(){
-  return 'بيانات حتى ' + acctFmtD(S.data && S.data.as_of) + ' · العنصر: ' + ((S.view && S.view.title) || '—');
+  const v = S.view || {};
+  let out = 'بيانات حتى ' + acctFmtD(S.data && S.data.as_of) + ' · العنصر: ' + (v.title || '—');
+  if(v.kind === 'client' && v.from && v.to)
+    out += ' · فواتير آخر 60 يوم (من ' + acctFmtD(v.from) + ' إلى ' + acctFmtD(v.to) + ')';
+  return out;
 }
 
 /* ── تصدير إكسيل ───────────────────────────────────────────── */
 function acctExportXlsx(){
+  if(acctExportBlocked()){ showToast('استنى أصناف العميل تتحمّل', 3000); return; }
   const v = S.view;
   if(!v || !S.data){ showToast('حمّل القوائم الأول'); return; }
   if(typeof XLSX === 'undefined'){ showToast('مكتبة Excel لسه بتتحمّل، حاول تاني بعد لحظة'); return; }
 
   const withClient = !!v.showClientCol;
   const headP = acctPromoHead(withClient);
-  const items = (v.items||[]).map(it=>[ String((it && it.name) || '—'), acctNumCell(it && it.price) ]);
+  const ex = acctExportItems(v, false);
+  const items = ex.rows;
   const promos = acctPromosFor(v);
   const rowsP = promos.map(r=>{
     const p = r.p;
@@ -1022,7 +1211,7 @@ function acctExportXlsx(){
 
   rpxDeliver('xlsx', async()=>{
     const wb = XLSX.utils.book_new(); wb.Workbook={Views:[{RTL:true}]};
-    rpxSheet(wb, 'الأسعار', title, sub, ['الصنف','السعر'], items, null, rpxColWidths(['الصنف','السعر'], items));
+    rpxSheet(wb, 'الأسعار', title, sub, ex.head, items, null, rpxColWidths(ex.head, items));
     if(rowsP.length) rpxSheet(wb, 'العروض', 'العروض — ' + v.title, sub, headP, rowsP, null, rpxColWidths(headP, rowsP));
     const arr = XLSX.write(wb, {bookType:'xlsx', type:'array', cellStyles:true});
     return new Blob([arr], {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
@@ -1031,12 +1220,14 @@ function acctExportXlsx(){
 
 /* ── تصدير PDF ─────────────────────────────────────────────── */
 function acctExportPdf(){
+  if(acctExportBlocked()){ showToast('استنى أصناف العميل تتحمّل', 3000); return; }
   const v = S.view;
   if(!v || !S.data){ showToast('حمّل القوائم الأول'); return; }
 
   const withClient = !!v.showClientCol;
   const headP = acctPromoHead(withClient);
-  const items = (v.items||[]).map(it=>[ String((it && it.name) || '—'), acctPrice(it && it.price) ]);
+  const exP = acctExportItems(v, true);
+  const items = exP.rows;
   const promos = acctPromosFor(v);
   const rowsP = promos.map(r=>{
     const p = r.p;
@@ -1060,7 +1251,7 @@ function acctExportPdf(){
   const note = notes.join(' · ');
 
   const secs = [];
-  secs.push({title:'الأسعار', sub:'(' + acctCnt(items.length,'item') + ')', head:['الصنف','السعر'], rows:itTake, alignR:[0]});
+  secs.push({title:'الأسعار', sub:'(' + acctCnt(items.length,'item') + ')', head:exP.head, rows:itTake, alignR:exP.head.map((_,i)=>i)});
   if(prTake.length) secs.push({title:'العروض', sub:'(' + acctCnt(rowsP.length,'promo') + ')', head:headP, rows:prTake, alignR:headP.map((_,i)=>i)});
 
   const title = 'قايمة الأسعار — ' + (v.title || '—');
