@@ -2982,6 +2982,53 @@ async function supRpcJson(fn, body){
   }catch(e){ return null; }
 }
 
+// ── التوكن على السيرفر: في الذاكرة بس — مش localStorage ولا sessionStorage ──
+let SUP_TOKEN = null;
+
+// نداء دالة سيرفر وبيرجّع الرد زي ما هو، وبيرمي خطأ بنص الرد لو فشل
+// (محتاجين نص الخطأ عشان نفرّق بين unauthorized و not allowed)
+async function supRpc(fn, body){
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`,{
+    method:'POST',
+    headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
+    body:JSON.stringify(body||{})
+  });
+  if(!r.ok){ let t=''; try{ t=await r.text(); }catch(e){} throw new Error(t || ('HTTP '+r.status)); }
+  const txt = await r.text().catch(()=>'');
+  if(!txt) return null;
+  try{ return JSON.parse(txt); }catch(e){ return txt; }
+}
+
+// لو التوكن مش موجود (مثلاً بعد ريفريش الصفحة) بنطلب الباسورد مرة واحدة — ومابيتخزنش في أي مكان
+async function supEnsureToken(){
+  if(SUP_TOKEN) return true;
+  if(!cu || !cu.name){ showToast('الجلسة انتهت، سجّل دخول تاني'); return false; }
+  const p = prompt('اكتب الباسورد عشان تأكّد العملية');
+  if(p===null || p===''){ showToast('العملية اتلغت'); return false; }
+  try{
+    const tok = await supRpc('sup_login', {p_name: cu.name, p_pass: String(p)});
+    if(tok){ SUP_TOKEN = String(tok); return true; }
+  }catch(e){}
+  showToast('الباسورد غلط');
+  return false;
+}
+
+// تغيير حالة مندوب — على السيرفر، بمفتاح التوكن
+async function supSetRepStatus(repId, newStatus){
+  if(!(await supEnsureToken())) return false;
+  try{
+    const row = await supRpc('sup_set_rep_status', {p_token: SUP_TOKEN, p_rep_id: Number(repId), p_status: newStatus});
+    return !!row;
+  }catch(e){
+    const msg = String((e && e.message) || e || '');
+    const low = msg.toLowerCase();
+    if(low.indexOf('unauthorized')>=0){ SUP_TOKEN = null; showToast('الجلسة انتهت، سجّل دخول تاني'); }
+    else if(low.indexOf('not allowed')>=0){ showToast('مش مسموح — المنسق ده مش من مجموعتك'); }
+    else { showToast('❌ '+msg.slice(0,120)); }
+    return false;
+  }
+}
+
 async function sbPatch(table, filter, data){
   try{
     const r = await fetch(`${SUPABASE_URL}/rest/v1/${table}?${filter}`,{
@@ -3111,20 +3158,6 @@ function onSupChange(){
 }
 
 let _smartRefreshTimer = null;
-// مطابقة كلمة المرور: بتقبل النص العادي (الوضع الحالي) وكمان المشفّر bcrypt ($2...) عن طريق دالة قاعدة البيانات
-// check_pass — تجهيزًا لتشفير كلمات المرور بدون ما الدخول يقف في أي مرحلة.
-// (12/12) الباسورد مابقاش بيسافر للمتصفح. بنبعت اللي المستخدم كتبه للسيرفر وهو اللي يقارن.
-async function verifyPassName(userName, input){
-  if(!userName || input==null || input==='') return false;
-  try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_pass_name`, {
-      method:'POST',
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`,'Content-Type':'application/json'},
-      body: JSON.stringify({p_name: String(userName), p_input: String(input)})
-    });
-    return r.ok ? (await r.json()) === true : false;
-  }catch(e){ return false; }
-}
 
 async function doLogin(){
   const name = document.getElementById('l-sup').value;
@@ -3133,7 +3166,13 @@ async function doLogin(){
   if(!name||!pass){err.style.display='block';err.textContent='اختر اسمك وأدخل الباسورد';return;}
 
   const sup = SUPERVISORS.find(s=>s.name===name);
-  if(!sup || !(await verifyPassName(sup.name,pass))){err.style.display='block';err.textContent='اسم المشرف أو الباسورد غلط';return;}
+  let loginTok = null;
+  if(sup){
+    try{ loginTok = await supRpc('sup_login', {p_name: sup.name, p_pass: String(pass)}); }
+    catch(e){ loginTok = null; }
+  }
+  if(!sup || !loginTok){err.style.display='block';err.textContent='اسم المشرف أو الباسورد غلط';return;}
+  SUP_TOKEN = String(loginTok);
 
   // فحص الحظر: لو حالة المشرف موقوفة، امنع الدخول وأظهر شاشة الحظر
   // نتحقق من القيمة الطازجة من السيرفر (وليس النسخة المحلية القديمة فقط)
@@ -3307,7 +3346,8 @@ function closePromoBanner(){
 }
 
 
-function logout(){
+async function logout(){
+  if(SUP_TOKEN){ const _t = SUP_TOKEN; SUP_TOKEN = null; try{ await supRpc('sup_logout', {p_token:_t}); }catch(e){} }
   cu=null; cachedVisits=[]; cachedAttendance=[]; cachedLogs=[]; cachedRepUsers=[];
   _stopBlockWatch();
   if(_smartRefreshTimer){ clearInterval(_smartRefreshTimer); _smartRefreshTimer=null; }
@@ -3735,16 +3775,23 @@ async function toggleRepStatus(id, name, isActive){
   const action = isActive ? 'إيقاف' : 'تفعيل';
   if(!confirm(`${action} المنسق "${name}"؟${isActive?'\nلن يستطيع الدخول للتطبيق حتى تعيد تفعيله.':''}`)) return;
 
-  const filter = (id!=null && id!=='null')
-    ? `id=eq.${id}`
-    : `name=eq.${encodeURIComponent(name)}&role=eq.rep`;
-  const ok = await sbPatch('users', filter, { status: newStatus });
+  // الـid بييجي من القايمة؛ لو ناقص (أو النص 'null') بنجيبه بقراءة عادية قبل الكتابة
+  let repId = (id!=null && id!=='null' && id!=='') ? id : null;
+  if(repId===null){
+    try{
+      const rr = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(name)}&role=eq.rep&select=id&limit=1`,
+        {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
+      const rows = rr.ok ? await rr.json() : [];
+      if(Array.isArray(rows) && rows[0]) repId = rows[0].id;
+    }catch(e){}
+    if(repId===null){ showToast('تعذّر تحديد المنسق — حدّث القايمة وجرّب تاني'); return; }
+  }
+  const ok = await supSetRepStatus(repId, newStatus);
   if(ok){
     showToast(isActive ? `تم إيقاف "${name}"` : `تم تفعيل "${name}"`);
     loadMyReps();   // أعد تحميل القائمة
-  }else{
-    showToast('تعذّر تغيير الحالة — تحقق من الاتصال');
   }
+  // لو فشلت: الرسالة اتعرضت جوه supSetRepStatus (جلسة/صلاحية/خطأ) — مفيش رسالة عامة فوقيها
 }
 
 
