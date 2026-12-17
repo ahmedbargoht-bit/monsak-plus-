@@ -11612,16 +11612,11 @@ async function createSupervisor(){
     user_type: role,
     role: role,
     status:'active',
-    created_at:new Date().toISOString(),
     ...(empCode ? {emp_code: empCode} : {})
   };
   try{
-    const res=await fetch(`${SUPABASE_URL}/rest/v1/users`,{
-      method:'POST',
-      headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
-      body:JSON.stringify(payload)
-    });
-    if(res.ok){
+    const res=await usersWrite('insert', null, payload);
+    if(res){
       showCreateMsg('cs-msg',true,'✅ تم إنشاء المنسق بنجاح على Supabase!');
       document.getElementById('cs-name').value='';
       document.getElementById('cs-username').value='';
@@ -11629,12 +11624,7 @@ async function createSupervisor(){
       document.getElementById('cs-route').value='';
       if(document.getElementById('cs-empcode')) document.getElementById('cs-empcode').value='';
     } else {
-      const err=await res.text();
-      if(err.includes('duplicate')||err.includes('unique')){
-        showCreateMsg('cs-msg',false,'⚠️ اسم المستخدم مستخدم بالفعل — جرب اسماً آخر');
-      } else {
-        showCreateMsg('cs-msg',false,'❌ فشل الإنشاء: '+err.substring(0,120));
-      }
+      showCreateMsg('cs-msg',false,'❌ فشل الإنشاء — الاسم ممكن يكون مستخدم بالفعل، جرّب اسماً آخر');
     }
   }catch(e){ showCreateMsg('cs-msg',false,'❌ خطأ في الاتصال: '+e.message); }
 }
@@ -11934,10 +11924,14 @@ async function deleteEntity(table, filter, name, title, reloadFn){
           }
         }
       }
-      const res=await fetch(`${SUPABASE_URL}/rest/v1/${table}?${filter}`,{
-        method:'DELETE',
-        headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
-      });
+    if(table==='users'){
+      const _m=/id=eq\.([0-9]+)/.exec(String(filter||''));
+      const res = _m ? await usersWrite('delete', _m[1], null) : null;
+      if(res){ showToast(`🗑️ تم حذف ${title}: ${name}`); if(typeof reloadFn==='function') reloadFn(); }
+      else { alert('❌ فشل الحذف'); }
+      return;
+    }
+    const res=await fetch(`${SUPABASE_URL}/rest/v1/${table}?${filter}`,{ method:'DELETE', headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`} });
       if(res.ok){
         showToast(`🗑️ تم حذف ${title}: ${name}`);
         if(typeof reloadFn==='function') reloadFn();
@@ -14291,16 +14285,15 @@ async function sgDeleteUser(repId, encodedName){
     // مسح الأهداف أولاً
     await fetch(`${SUPABASE_URL}/rest/v1/rep_targets?rep_name=eq.${encodeURIComponent(name)}`,{method:'DELETE',headers:H});
     // مسح المندوب من users
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${repId}`,{method:'DELETE',headers:H});
-    if(res.ok || res.status===204){
+    const res = await usersWrite('delete', repId, null);
+    if(res){
       showToast(`✅ تم حذف المندوب ${name} نهائياً`);
       // حدّث البيانات المحلية
       if(_sgData.reps) _sgData.reps = _sgData.reps.filter(r=>r.id!=repId);
       delete _sgData.targets[name];
       sgRender();
     } else {
-      const e = await res.text();
-      showToast('❌ فشل الحذف: '+e.substring(0,80));
+      showToast('❌ فشل الحذف — جرّب تاني');
     }
   }catch(e){ showToast('❌ '+e.message); }
 }
@@ -14833,7 +14826,7 @@ async function cascadeGroupSupToReps(supName, groups){
     const reps = r.ok ? await r.json() : [];
     const repsToUpdate = (Array.isArray(reps)?reps:[]).filter(rep=>rep.supervisors!==supName);
     await Promise.all(
-      repsToUpdate.map(rep=>fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${rep.id}`,{method:'PATCH',headers:HW,body:JSON.stringify({supervisors:supName})}))
+      repsToUpdate.map(rep=>usersWrite('update', rep.id, {supervisors:supName}))
     );
     // مزامنة عمود supervisor_name في جدول rep_targets كمان لنفس المناديب — ده عمود منفصل
     // (مش مشتق أوتوماتيك من users.supervisors) بيتسجل وقت إضافة/تحويل الهدف، فلو فضل
@@ -15113,7 +15106,8 @@ async function saveAdminRepEdit(){
   const name  = document.getElementById('aef-name')?.value||_editingRep.name;
   const route = document.getElementById('aef-route')?.value||_editingRep.route;
   const goal  = +document.getElementById('aef-goal')?.value||_editingRep.goal;
-  await sbUpdate('users',{name:_editingRep.name},{name,route,goal});
+  const _rid = _editingRep.id || await usersIdFor({name:_editingRep.name});
+  if(_rid) await usersWrite('update', _rid, {name,route,goal});
   cancelAdminRepEdit();
   await loadAdminUsers();
   renderAdminEditReps();
@@ -17860,6 +17854,49 @@ function showOk(id, msg){
   setTimeout(()=>{ el.style.display='none'; }, 3000);
 }
 
+// ── كتابات users على السيرفر (admin_users_write) — التوكن في الذاكرة بس، مش localStorage ولا sessionStorage ──
+let ADMIN_TOKEN = null;
+const USERS_WRITE_KEYS = ['name','pass_hash','role','route','grp','user_type','level','groups','status','goal','supervisors','day_off','routes','branches','rep_type','emp_code','grps','fixed_branch','allow_backdate_invoice'];
+function usersRowClean(row){
+  const out = {};
+  if(row && typeof row === 'object'){
+    Object.keys(row).forEach(k=>{ if(USERS_WRITE_KEYS.indexOf(k)>=0 && row[k]!==undefined) out[k]=row[k]; });
+  }
+  return out;
+}
+// op = insert | update | delete · id = users.id (مطلوب في update/delete) · بيرجع الصف أو null
+async function usersWrite(op, id, row){
+  if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return null; }
+  try{
+    const res = await srrRpc('admin_users_write', {
+      p_token: ADMIN_TOKEN,
+      p_op: op,
+      p_id: (id===null || id===undefined || id==='') ? null : Number(id),
+      p_row: usersRowClean(row)
+    });
+    return (res===undefined ? null : res);
+  }catch(e){
+    const msg = String((e && e.message) || e || '');
+    if(msg.toLowerCase().indexOf('unauthorized')>=0){
+      ADMIN_TOKEN = null;
+      showToast('الجلسة انتهت، سجّل دخول تاني', 6000);
+    } else {
+      showToast('❌ '+msg.slice(0,140), 6000);
+    }
+    return null;
+  }
+}
+// تحويل فلتر بالاسم/الدور لـ users.id (القراءة زي ما هي — مفيش كتابة هنا)
+async function usersIdFor(match){
+  const q = Object.keys(match).map(k=>`${k}=eq.${encodeURIComponent(match[k])}`).join('&');
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/users?${q}&select=id&limit=1`,
+      {headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
+    const rows = r.ok ? await r.json() : [];
+    return (Array.isArray(rows) && rows[0]) ? rows[0].id : null;
+  }catch(e){ return null; }
+}
+
 // MT-AUTH v1 — real sign-in through Supabase Auth. Active only when MT_USE_AUTH is true.
 async function mtAuthLogin(username, password){
   const email = String(username||'admin').trim().toLowerCase() + '@' + MT_AUTH_DOMAIN;
@@ -17892,7 +17929,7 @@ async function doLogin(){
   const btn=document.querySelector('#login-screen .btn-blue');
   if(!pass){err.style.display='block';return;}
 
-  // تحقق من الباسورد — على السيرفر، مع الاحتياطيين
+  // تحقق الباسورد — admin_login على السيرفر
   if(!(await checkAdminPass(pass))){
     err.style.display='block';
     if(btn){btn.disabled=false;btn.innerHTML='<i class="ti ti-login"></i> دخول';}
@@ -17990,7 +18027,8 @@ async function setupApp(){
   }
 }
 
-function logout(){
+async function logout(){
+  if(ADMIN_TOKEN){ const _t = ADMIN_TOKEN; ADMIN_TOKEN = null; try{ await srrRpc('admin_logout', {p_token:_t}); }catch(e){} }
   if(refreshTimer)clearInterval(refreshTimer);
   if(_staticTimer){clearInterval(_staticTimer);_staticTimer=null;}
   stopExcBadgePolling();
@@ -24660,11 +24698,8 @@ async function saveSalesUser(){
   });
 
   // حدّث في users أيضاً للتزامن
-  await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(name)}&role=eq.sales`,{
-    method:'PATCH',
-    headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
-    body:JSON.stringify({...(pass?{pass_hash:pass}:{}), level, groups:grps})
-  });
+  const _sId = await usersIdFor({name, role:'sales'});
+  if(_sId) await usersWrite('update', _sId, {...(pass?{pass_hash:pass}:{}), level, groups:grps});
 
   if(r1.ok){
     ok.style.display='block'; ok.textContent='✅ تم الحفظ';
@@ -24709,11 +24744,7 @@ async function addSalesUser(){
   const roleMap = {gm:'sales_gm', manager:'sales_manager', sup:'sales_sup'};
 
   // احفظ في users
-  const r1 = await fetch(`${SUPABASE_URL}/rest/v1/users`,{
-    method:'POST',
-    headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
-    body:JSON.stringify({name, pass_hash:pass, role:'sales', level, groups:grps, status:'active'})
-  });
+  const r1 = await usersWrite('insert', null, {name, pass_hash:pass, role:'sales', level, groups:grps, status:'active'});
 
   // احفظ في sales_staff
   await fetch(`${SUPABASE_URL}/rest/v1/sales_staff`,{
@@ -24722,7 +24753,7 @@ async function addSalesUser(){
     body:JSON.stringify({name, pass_hash:pass, role:roleMap[level]||'sales_sup', sector:grps, active:true})
   });
 
-  if(r1.ok||r1.status===201){
+  if(r1){
     ok.style.display='block'; ok.textContent='✅ تم إضافة '+name;
     document.getElementById('sale-name').value='';
     document.getElementById('sale-pass').value='';
@@ -26928,17 +26959,8 @@ async function addUser(){
       return;
     }
     // fixed_branch القديم بيتسجل بأول فرع مختار (fallback فقط — المصدر الحقيقي بقى coord_route_assignments)
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/users`,{
-      method:'POST',
-      headers:{
-        'Content-Type':'application/json',
-        'apikey':SUPABASE_KEY,
-        'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,
-        'Prefer':'return=minimal'
-      },
-      body: JSON.stringify({name, pass_hash:pass, role:'rep', route, grp, groups:grp, user_type:type, level:'rep', status:'active', goal:1, day_off:dayOff, fixed_branch:selectedBranches[0]||null})
-    });
-    if(res.ok){
+    const res = await usersWrite('insert', null, {name, pass_hash:pass, role:'rep', route, grp, groups:grp, user_type:type, level:'rep', status:'active', goal:1, day_off:dayOff, fixed_branch:selectedBranches[0]||null});
+    if(res){
       // بعد نجاح إضافة المنسق، سجّل كل فرع مختار في coord_route_assignments — المصدر الوحيد
       // لفرع المنسق الثابت اللي باقي النظام كله بيقرا منه (نفس منطق euToggleFixedBranchAssign)
       if(isFixed && selectedBranches.length){
@@ -26955,8 +26977,7 @@ async function addUser(){
       showOk('nu-ok','✓ تم إضافة '+name+' بنجاح');
       renderAdminEditReps();
     } else {
-      const errTxt = await res.text().catch(()=>'');
-      alert('⚠️ فشل حفظ المنسق في قاعدة البيانات — لم يتم الإضافة.\n'+errTxt.slice(0,200));
+      alert('⚠️ فشل حفظ المنسق في قاعدة البيانات — لم يتم الإضافة.');
       return; // نسيب المودال مفتوح والبيانات زي ما هي عشان يعيد المحاولة
     }
   }catch(e){
@@ -26979,10 +27000,8 @@ async function deleteRepFromModal(){
   closeModal('modal-edit-user');
   secureAction(`حذف المنسق "${name}" نهائياً؟`, async ()=>{
     // حذف من Supabase
-    await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(name)}&role=eq.rep`,{
-      method:'DELETE',
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'}
-    });
+    const _delId = await usersIdFor({name, role:'rep'});
+    if(_delId) await usersWrite('delete', _delId, null);
     // حذف من REPS المحلية
     const idx = REPS.findIndex(r=>r.name===name);
     if(idx!==-1) REPS.splice(idx,1);
@@ -27030,15 +27049,11 @@ async function editUser(){
   let saveOk = false;
   try{
     const r=REPS.find(x=>x.name===oldName);
-    if(r&&r.id) saveOk = await sbUpdate('users',{id:r.id},updatePayload);
+    if(r&&r.id) saveOk = !!(await usersWrite('update', r.id, updatePayload));
     else {
       // role=rep ضروري: فيه أسماء مكررة بين المنسقين وجهات تانية ومنقدرش نعدّل صف مش بتاعه
-      const rr = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(oldName)}&role=eq.rep`,{
-        method:'PATCH',
-        headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
-        body:JSON.stringify(updatePayload)
-      });
-      saveOk = rr.ok;
+      const _uid = await usersIdFor({name:oldName, role:'rep'});
+      saveOk = _uid ? !!(await usersWrite('update', _uid, updatePayload)) : false;
     }
   }catch(e){ saveOk = false; }
   if(!saveOk){
@@ -30184,10 +30199,9 @@ async function addSupervisor(){
       groups:groups.join(','),grp:groups[0]||null,status:'active',goal:0,route:null};
     if(usersEx.length>0){
       if(isSalesTitle){ delete uData.user_type; delete uData.goal; delete uData.route; } // مبيعات: منغيرش القيم الموجودة
-      await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(name)}&role=eq.${uRole}`,
-        {method:'PATCH',headers:H,body:JSON.stringify(uData)});
+      await usersWrite('update', usersEx[0].id, uData);
     } else {
-      await fetch(`${SUPABASE_URL}/rest/v1/users`,{method:'POST',headers:H,body:JSON.stringify(uData)});
+      await usersWrite('insert', null, uData);
     }
 
     // ── مزامنة "مشرف المجموعة" مع المناديب الفعليين التابعين لنفس المنطقة — راجع
@@ -30233,10 +30247,10 @@ async function editSupervisor(){
   if(existing && existing.length > 0){
     // موجود — حدّث
     const uid = existing[0].id;
-    await sbUpdate('users',{id:uid},data);
+    await usersWrite('update', uid, data);
   } else {
     // مش موجود في users (من staff فقط) — أضفه
-    await sbInsert('users',{user_type:'متحرك', ...data, goal:0, route:null});
+    await usersWrite('insert', null, {user_type:'متحرك', ...data, goal:0, route:null});
   }
 
   closeModal('modal-edit-sup');
@@ -30299,8 +30313,8 @@ async function toggleSupStatus(idx){
   const newStatus = s.status==='active'?'inactive':'active';
   if(newStatus==='inactive' && !(await supReassignBeforeStop(s.name,'stop'))) return;
   let ok;
-  if(s.id) ok = await sbUpdate('users',{id:s.id},{status:newStatus});
-  else      ok = await sbUpdateByName('users',s.name,{status:newStatus});
+  if(s.id) ok = !!(await usersWrite('update', s.id, {status:newStatus}));
+  else { const _sid = await usersIdFor({name:s.name}); ok = _sid ? !!(await usersWrite('update', _sid, {status:newStatus})) : false; }
   if(ok){
     alert(newStatus==='inactive'
       ? `✓ تم إيقاف "${s.name}" — لن يستطيع الدخول للتطبيق بعد الآن`
@@ -30315,8 +30329,8 @@ async function deleteSup(idx){
   const s = SUPERVISORS[idx];
   if(!(await supReassignBeforeStop(s.name,'delete'))) return;
   secureAction(`حذف المشرف "${s.name}"؟`, async ()=>{
-    if(s.id) await sbDelete('users',{id:s.id});
-    else      await sbDelete('users',{name:s.name});
+    if(s.id) await usersWrite('delete', s.id, null);
+    else { const _did = await usersIdFor({name:s.name}); if(_did) await usersWrite('delete', _did, null); }
     await loadSupervisors();
   });
 }
@@ -36254,9 +36268,7 @@ async function addRepUser(){
 
   try{
     // 1) احفظ في users
-    const r1 = await fetch(`${SUPABASE_URL}/rest/v1/users`,{
-      method:'POST', headers:H,
-      body:JSON.stringify({
+    const r1 = await usersWrite('insert', null, {
         name, ...(pass?{pass_hash:pass}:{}),
         role:'sales', level:'rep',
         grp, route,
@@ -36267,11 +36279,9 @@ async function addRepUser(){
         status:'active', goal:0,
         rep_type: repType,
         day_off: dayOff,
-      })
-    });
-    if(!r1.ok && r1.status!==201){
-      const err=await r1.json();
-      errEl.style.display='block'; errEl.textContent=err?.message||'❌ خطأ في الإضافة'; return;
+      });
+    if(!r1){
+      errEl.style.display='block'; errEl.textContent='❌ خطأ في الإضافة'; return;
     }
 
     // (تم إلغاء الكتابة في sales_route_assignments — المشرف يُحدَّد تلقائيًا من مجموعاته)
@@ -36582,10 +36592,8 @@ async function saveRepUserDynamic(){
   if(pass) body.pass_hash = pass;
 
   try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${id}`,{
-      method:'PATCH', headers:H, body:JSON.stringify(body)
-    });
-    if(!r.ok){ const e=await r.json(); throw new Error(e?.message||'خطأ'); }
+    const r = await usersWrite('update', id, body);
+    if(!r) throw new Error('فشل الحفظ');
     msgEl.style.display='block';
     msgEl.style.background='#D1FAE5'; msgEl.style.color='#065F46';
     msgEl.textContent='✅ تم الحفظ بنجاح';
@@ -36618,10 +36626,8 @@ async function saveRepUser(){
   if(pass) body.pass_hash = pass;
 
   try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${id}`,{
-      method:'PATCH', headers:H, body:JSON.stringify(body)
-    });
-    if(!r.ok){ const e=await r.json(); throw new Error(e?.message||'خطأ'); }
+    const r = await usersWrite('update', id, body);
+    if(!r) throw new Error('فشل الحفظ');
     okEl.textContent = '✅ تم الحفظ بنجاح';
     setTimeout(()=>{ closeModal('modal-edit-rep'); loadRepUsersPanel(); }, 1200);
   }catch(e){
@@ -36711,21 +36717,14 @@ async function repToggleStatus(id, currentStatus){
   const newStatus = currentStatus==='active' ? 'inactive' : 'active';
   if(newStatus==='inactive'){ try{ const r=await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${id}&select=name,level`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}}); const u=(await r.json())[0];
     if(u && !(await supReassignBeforeStop(u.name,'stop'))) return; }catch(e){} }
-  await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${id}`,{
-    method:'PATCH',
-    headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'},
-    body:JSON.stringify({status:newStatus})
-  });
+  await usersWrite('update', id, {status:newStatus});
   loadRepUsersPanel();
 }
 
 async function repDelete(id, name){
   if(!(await supReassignBeforeStop(name,'delete'))) return;
   if(!confirm(`حذف المندوب: ${name}؟`)) return;
-  await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${id}`,{
-    method:'DELETE',
-    headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'}
-  });
+  await usersWrite('delete', id, null);
   showToast('✅ تم الحذف'); loadRepUsersPanel();
 }
 
@@ -41577,8 +41576,8 @@ async function sinvBackdateSetRep(id, val){
   const value = val==='default' ? null : (val==='true');
   const H = {'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
   try{
-    const wr = await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${id}`,{method:'PATCH',headers:H,body:JSON.stringify({allow_backdate_invoice:value})});
-    if(!wr.ok) throw new Error('HTTP '+wr.status);
+    const wr = await usersWrite('update', id, {allow_backdate_invoice:value});
+    if(!wr) throw new Error('فشل الحفظ');
     const rep = _sinvBackdateReps.find(r=>r.id===id);
     if(rep) rep.allow_backdate_invoice = value;
     showToast('✅ تم الحفظ');
@@ -48303,31 +48302,23 @@ const SD_TABLES = {
 };
 
 // (12/12) التحقق من باسورد الأدمن بقى على السيرفر — الباسورد المخزّن مابقاش بيوصل للمتصفح.
-// مفيش أي احتياطي محلي ولا ثابت — القرار كله من الدالة verify_pass_name.
+// مفيش أي احتياطي محلي ولا ثابت — القرار كله من الدالة admin_login.
 async function checkAdminPass(inputPass){
   if(inputPass==null || inputPass==='') return false;
   try{
-    const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_pass_name`, {
-      method:'POST',
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'},
-      body: JSON.stringify({p_name:'admin', p_input:String(inputPass)})
-    });
-    if(r.ok && (await r.json()) === true) return true;
+    const tok = await srrRpc('admin_login', {p_name:'admin', p_pass:String(inputPass)});
+    if(tok){ ADMIN_TOKEN = String(tok); return true; }
   }catch(e){}
   return false;
 }
 
-// التحقق من باسورد الأدمن (طبقة UX — راجع الملاحظة الأمنية أعلاه)
+// التحقق من باسورد الأدمن (طبقة UX — نفس admin_login)
 async function _verifyAdminPass(inputPass){
   if(inputPass==null || inputPass==='') return false;
-  // تحقق من Supabase — على السيرفر
+  // تحقق من السيرفر — admin_login
   try{
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/verify_pass_name`,{
-      method:'POST',
-      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'},
-      body: JSON.stringify({p_name:'admin', p_input:String(inputPass)})
-    });
-    if(res.ok && (await res.json()) === true) return true;
+    const tok = await srrRpc('admin_login', {p_name:'admin', p_pass:String(inputPass)});
+    if(tok){ ADMIN_TOKEN = String(tok); return true; }
   }catch(e){}
   return false;
 }
@@ -48366,7 +48357,7 @@ function secureDelete(tableName, recordId, opts={}){
 
   // افتح الـ modal، وبعد تأكيد الباسورد نفّذ الحذف الفعلي
   _sdOpenModal(msg, async ()=>{
-    const ok = await sbDelete(tableName, { [pkCol]: recordId });
+    const ok = (tableName==='users') ? !!(await usersWrite('delete', recordId, null)) : await sbDelete(tableName, { [pkCol]: recordId });
     if(ok){
       // أعد التحميل: onSuccess المخصّص له الأولوية، وإلا دالة reload الافتراضية
       if(typeof opts.onSuccess === 'function'){
@@ -59391,9 +59382,11 @@ async function saveEditStaff(){
     };
     const um = UMAP[role];
     if(um){
-      const r = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(oldName)}&role=in.(supervisor,sales)&level=in.(sup,dm,manager)`,
-        { method:'PATCH', headers:{...H,'Prefer':'return=minimal'}, body:JSON.stringify(um) });
-      if(!r.ok) showToast('⚠️ اتحفظ المسمى لكن تعذّر تحديث صلاحيات الدخول — راجع الحساب', 5000);
+      const umQ = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(oldName)}&role=in.(supervisor,sales)&level=in.(sup,dm,manager)&select=id`,{headers:H});
+      const umRows = umQ.ok ? await umQ.json() : [];
+      let umOk = true;
+      for(const u of (Array.isArray(umRows)?umRows:[])){ if(!(await usersWrite('update', u.id, um))) umOk = false; }
+      if(!umOk) showToast('⚠️ اتحفظ المسمى لكن تعذّر تحديث صلاحيات الدخول — راجع الحساب', 5000);
     }
   }
 
@@ -59413,37 +59406,32 @@ async function saveEditStaff(){
     const usersRows = usersMatch.ok ? await usersMatch.json() : [];
     if(Array.isArray(usersRows)){
       for(const ur of usersRows){
-        await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${ur.id}`,{
-          method:'PATCH', headers:H,
-          body:JSON.stringify(ur.grp ? { groups: groups.join(','), grp: groups[0]||null } : { groups: groups.join(',') })
-        });
+        await usersWrite('update', ur.id, ur.grp ? { groups: groups.join(','), grp: groups[0]||null } : { groups: groups.join(',') });
       }
     }
   }catch(e){ console.warn('sync users.groups error:', e); }
 
   // كلمة المرور الفعلية بتتحفظ في users (المصدر اللي بيتحقق منه تسجيل الدخول)
   if(newPass){
-    const passRes = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(oldName)}&select=id`,{
-      method:'PATCH', headers:{...H,'Prefer':'return=representation'}, body:JSON.stringify({pass_hash:newPass})
-    });
-    const passText = await passRes.text().catch(()=>'');
-    if(!passRes.ok){
-      showToast('❌ فشل حفظ كلمة المرور: '+passText.slice(0,120), 5000);
+    const passQ = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encodeURIComponent(oldName)}&select=id`,{headers:H});
+    const passRows = passQ.ok ? await passQ.json() : [];
+    if(!Array.isArray(passRows) || !passRows.length){
+      // مفيش صف في users بنفس الاسم ده — يبقى الشخص ده ملوش حساب دخول أصلاً
+      showToast('⚠️ تم حفظ باقي البيانات، لكن ملوش حساب دخول في users بالاسم ده — كلمة المرور متسجلتش', 5000);
     } else {
-      let passBody = [];
-      try{ passBody = JSON.parse(passText); }catch(e){}
-      if(!Array.isArray(passBody) || !passBody.length){
-        // مفيش صف في users بنفس الاسم ده — يبقى الشخص ده ملوش حساب دخول أصلاً
-        showToast('⚠️ تم حفظ باقي البيانات، لكن ملوش حساب دخول في users بالاسم ده — كلمة المرور متسجلتش', 5000);
-      }
+      let passOk = true;
+      for(const pr of passRows){ if(!(await usersWrite('update', pr.id, {pass_hash:newPass}))) passOk = false; }
+      if(!passOk) showToast('❌ فشل حفظ كلمة المرور', 5000);
     }
   }
 
   // لو الاسم اتغيّر — لازم نزامن كل الجداول اللي بتشاور عليه بالاسم عشان الربط ميتقطعش
   if(name !== oldName){
     const encOld = encodeURIComponent(oldName);
+    const rnQ = await fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encOld}&select=id`,{headers:H});
+    const rnRows = rnQ.ok ? await rnQ.json() : [];
     await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/users?name=eq.${encOld}`,{method:'PATCH',headers:H,body:JSON.stringify({name})}),
+      ...(Array.isArray(rnRows)?rnRows:[]).map(u=>usersWrite('update', u.id, {name})),
       fetch(`${SUPABASE_URL}/rest/v1/staff?reports_to=eq.${encOld}`,{method:'PATCH',headers:H,body:JSON.stringify({reports_to:name})}),
       fetch(`${SUPABASE_URL}/rest/v1/rep_targets?supervisor_name=eq.${encOld}`,{method:'PATCH',headers:H,body:JSON.stringify({supervisor_name:name})}),
       fetch(`${SUPABASE_URL}/rest/v1/sales_targets?supervisor_name=eq.${encOld}`,{method:'PATCH',headers:H,body:JSON.stringify({supervisor_name:name})}),
@@ -59455,7 +59443,7 @@ async function saveEditStaff(){
         const rows = await r.json();
         for(const row of rows){
           const updated = (row.supervisors||'').split(',').map(s=> s.trim()===oldName ? name : s.trim()).join(',');
-          await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${row.id}`,{method:'PATCH',headers:H,body:JSON.stringify({supervisors:updated})});
+          await usersWrite('update', row.id, {supervisors:updated});
         }
       }
     }catch(e){ console.warn('supervisors cascade rename failed', e); }
