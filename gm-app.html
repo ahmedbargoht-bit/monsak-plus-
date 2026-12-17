@@ -73440,6 +73440,9 @@ async function acctMonthClose(){
 #panel-unlinked-routes .ur-msg.warn{color:#B45309}
 #panel-unlinked-routes .ur-empty{padding:26px;text-align:center;color:#8B7B60}
 #panel-unlinked-routes .ur-err{padding:14px;border:1px solid #F3C6C6;background:#FFF5F5;color:#B71C1C;border-radius:12px;font-weight:700}
+#panel-unlinked-routes .ur-sug{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#FBF6EC;border:1px solid #EADFCB;border-radius:10px;padding:7px 10px;margin:0 0 10px;font-size:12.5px;font-weight:700;color:#6B5B45}
+#panel-unlinked-routes .ur-sug b{color:#731E2E;font-weight:900}
+#panel-unlinked-routes .ur-sug-btn{background:#fff;border:1.5px solid #E0D5C0;border-radius:8px;padding:5px 10px;font-family:Cairo,sans-serif;font-size:11.5px;font-weight:800;color:#731E2E;cursor:pointer;white-space:nowrap}
 @media(max-width:760px){
   #panel-unlinked-routes .ur-form{grid-template-columns:1fr}
   #panel-unlinked-routes .ur-net{font-size:12px}
@@ -73447,10 +73450,80 @@ async function acctMonthClose(){
 }
 </style>
 <script>
-const UNR = { data:null, routes:[], filter:'90', err:null, loading:false };
+const UNR = { data:null, routes:[], filter:'90', err:null, loading:false, branches:[], brErr:null, sug:{} };
 function urE(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function urN(v){ const n=+v||0; return Math.round(n).toLocaleString('en-US'); }
 function urCutDate(days){ const d=new Date(Date.now()-days*86400000); return d.toISOString().slice(0,10); }
+
+// ── اقتراح خط الفرع: نفس توحيد اسم الفرع اللي في الداتابيز (مسافات + ى/ي + ة/ه + أ/إ/آ + تشكيل + حروف صغيرة)
+function urNorm(s){
+  let t=String(s==null?'':s);
+  t=t.replace(/[\u00A0\u1680\u2000-\u200B\u202F\u205F\u3000\uFEFF]/g,' ');
+  t=t.replace(/[\u064B-\u0652\u0670\u0640]/g,'');
+  t=t.replace(/[أإآٱ]/g,'ا').replace(/ى/g,'ي').replace(/ة/g,'ه');
+  return t.replace(/\s+/g,' ').trim().toLowerCase();
+}
+// الخطوط التجميعية اللي الداتابيز استبعدتها من ختم خط الفرع التلقائي
+const UR_PSEUDO = ['توريدات مركزية - أسواق خاصة الجيزة','توريدات مركزية - أسواق خاصة القاهرة','هدايا وعينات'];
+const UR_STOP_SET = new Set(urNorm('فرع شركة مول جهاز العميل').split(' '));
+function urSugKey(s){ return urNorm(s).replace(/[^\u0621-\u064Aa-z0-9]+/g,' ').replace(/\s+/g,' ').trim(); }
+function urPseudo(route){
+  const k=urSugKey(route);
+  return UR_PSEUDO.find(p=>urSugKey(p)===k)||null;
+}
+function urWords(s){
+  return urNorm(s).split(' ').filter(w=>w.length>2&&!UR_STOP_SET.has(w));
+}
+function urSuggest(site){
+  const nm=urNorm(site); if(!nm) return null;
+  const brs=(Array.isArray(UNR.branches)?UNR.branches:[])
+    .filter(b=>String(b.branch_name||'').trim()&&String(b.route||'').trim());
+  if(!brs.length) return null;
+  // (أ) تطابق تام بعد التوحيد — لو نفس الاسم على أكتر من خط مفيش اقتراح
+  const ex=brs.filter(b=>urNorm(b.branch_name)===nm);
+  if(ex.length){
+    const rs=[...new Set(ex.map(b=>String(b.route).trim()))];
+    if(rs.length===1) return {route:rs[0], branch:String(ex[0].branch_name||'').trim(), kind:'exact'};
+    return null;
+  }
+  // (ب) أقرب فرع بتداخل كلمات (كل كلمة أطول من حرفين، بعد حذف الكلمات العامة)
+  const wA=[...new Set(urWords(site))]; if(!wA.length) return null;
+  const scored=brs.map(b=>{
+    const wB=[...new Set(urWords(b.branch_name))];
+    if(!wB.length) return {b, score:0};
+    const setB=new Set(wB);
+    const shared=wA.filter(w=>setB.has(w)).length;
+    const base=new Set([...wA,...wB]).size;          // المقام: اتحاد كلمات الاسمين
+    return {b, score: (shared>=2 && base)? shared/base : 0};   // لازم كلمتين مشتركتين على الأقل
+  }).filter(x=>x.score>=0.75).sort((x,y)=>y.score-x.score);     // الحد الأدنى 0.75
+  if(!scored.length) return null;
+  const top=scored[0], second=scored[1];
+  if(second && top.score-second.score<0.1) return null; // مفيش فرع واحد كسب بفارق واضح
+  return {route:String(top.b.route).trim(), branch:String(top.b.branch_name||'').trim(), kind:'similar'};
+}
+function urSugHtml(sg, i){
+  const ps=urPseudo(sg.route);
+  return `<div class="ur-sug">
+        <span>💡 اقتراح: <b>${urE(sg.route)}</b> — من فرع «${urE(sg.branch)}»${sg.kind==='similar'?' (اسم قريب، راجعه)':''}</span>
+        <button class="ur-sug-btn" onclick="urUseSug(${i})">استخدم الاقتراح</button>${ps?'<span class="ur-msg warn">خط تجميعي مش بيتستخدم في الفواتير — اتأكد قبل الحفظ</span>':''}
+      </div>`;
+}
+function urUseSug(i){
+  const s=urSites()[i]; if(!s) return;
+  const card=document.querySelector(`.ur-card[data-i="${i}"]`); if(!card) return;
+  const sel=card.querySelector('.ur-sel'); if(!sel) return;
+  const sg=(UNR.sug&&UNR.sug[s.site])||urSuggest(s.site); if(!sg) return;
+  let opt=Array.from(sel.options).find(o=>o.value===sg.route);
+  if(!opt){
+    opt=document.createElement('option');
+    opt.value=sg.route; opt.textContent=sg.route; opt.setAttribute('data-temp','1');
+    const nw=Array.from(sel.options).find(o=>o.value==='__new');
+    if(nw) sel.insertBefore(opt, nw); else sel.appendChild(opt);
+  }
+  sel.value=sg.route;
+  urPickRoute(i, sg.route);
+  urMsg(card,'','الخط اتحط في القايمة — لسه محتاج تدوس «حفظ الربط»');
+}
 async function urFetch(){
   try{ const d=await srrRpc('tamr_route_unlinked_overview',{}); UNR.data=d||{}; UNR.err=null; return UNR.data; }
   catch(e){ UNR.err=e&&e.message?e.message:String(e); throw e; }
@@ -73497,9 +73570,13 @@ function urRender(){
   if(UNR.err){ box.innerHTML=`<div class="ur-err">❌ تعذر تحميل المواقع: ${urE(UNR.err)}</div>`; if(cnt) cnt.textContent=''; return; }
   if(!UNR.data){ box.innerHTML='<div class="ur-empty">⏳ جاري التحميل...</div>'; if(cnt) cnt.textContent=''; return; }
   const list=urSites();
-  if(cnt) cnt.textContent = list.length? `${list.length} موقع` : '';
-  if(!list.length){ box.innerHTML='<div class="ur-empty">✅ مفيش مواقع من غير خط سير في الفلتر ده</div>'; return; }
-  box.innerHTML=list.map((x,i)=>`
+  UNR.sug={};
+  const sugOf=list.map(x=>{ const sg=urSuggest(x.site); if(sg) UNR.sug[x.site]=sg; return sg; });
+  const sugN=sugOf.filter(Boolean).length;
+  if(cnt) cnt.textContent = list.length? (sugN>0? `${list.length} موقع · منهم ${sugN} عليهم اقتراح` : `${list.length} موقع`) : '';
+  const brNote = UNR.brErr? '<div class="ur-sug"><span class="ur-msg warn">⚠️ تعذر تحميل الفروع للاقتراح</span></div>' : '';
+  if(!list.length){ box.innerHTML=brNote+'<div class="ur-empty">✅ مفيش مواقع من غير خط سير في الفلتر ده</div>'; return; }
+  box.innerHTML=brNote+list.map((x,i)=>`
     <div class="ur-card" data-i="${i}">
       <div class="ur-top">
         <div>
@@ -73511,7 +73588,7 @@ function urRender(){
       <div class="ur-stats">
         <span>🧾 ${urN(x.invoices)} فاتورة</span>
         <span>📅 ${urE(x.d1||'—')} ← ${urE(x.d2||'—')}</span>
-      </div>
+      </div>${sugOf[i]?urSugHtml(sugOf[i],i):''}
       <div class="ur-form">
         <select class="ur-sel" onchange="urPickRoute(${i},this.value)">${urOpts('')}</select>
         <input class="ur-region" type="text" placeholder="المنطقة (اختياري)"/>
@@ -73571,9 +73648,17 @@ async function urSave(i){
 async function urInit(){
   const box=document.getElementById('ur-body'); if(!box) return;
   box.innerHTML='<div class="ur-empty">⏳ جاري التحميل...</div>';
-  UNR.err=null;
-  try{ await Promise.all([urFetch(), urLoadRoutes(true)]); urRender(); urBadge(); }
-  catch(e){ UNR.err=(e&&e.message)||String(e); urRender(); }
+  UNR.err=null; UNR.brErr=null; UNR.branches=[]; UNR.sug={};
+  try{ await Promise.all([urFetch(), urLoadRoutes(true)]); }
+  catch(e){ UNR.err=(e&&e.message)||String(e); urRender(); return; }
+  try{
+    const brs=await mtBrAll();
+    UNR.branches=Array.isArray(brs)?brs:[];
+  }catch(e){
+    UNR.branches=[]; UNR.brErr=(e&&e.message)||String(e);
+    mtFault('ربط خطوط السير','قائمة الفروع للاقتراح',e);
+  }
+  urRender(); urBadge();
 }
 </script>
 <!-- ══════════════════════════════════════════════════════════════
