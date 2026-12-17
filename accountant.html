@@ -476,6 +476,9 @@ td.ctr{text-align:center;white-space:nowrap}
               <option value="custinv">جريد — فواتير عملاء بدون فرع</option>
               <option value="custret">مرتجعات</option>
               <option value="stmt">كشف حساب عملاء</option>
+              <option value="inv">تقارير الفواتير (فواتير + أصناف)</option>
+              <option value="ind">كشف الخصم غير المباشر</option>
+              <option value="sret">مرتجع كبار العملاء بالفرع</option>
             </select>
           </div>
           <div id="up-mode-wrap">
@@ -512,7 +515,21 @@ td.ctr{text-align:center;white-space:nowrap}
             <button class="btn btn-green" id="up-stmt-start" onclick="acctStmtStart()"><i class="ti ti-upload"></i> ابدأ الرفع</button>
           </div>
         </div>
+
+        <div id="up-ext" style="display:none">
+          <div class="up-file">
+            <label class="btn btn-blue btn-sm" for="up-ext-files"><i class="ti ti-files"></i> اختار ملفات (أكتر من ملف)</label>
+            <input type="file" id="up-ext-files" accept=".xlsx,.xls" multiple onchange="extPick()"/>
+            <span class="up-fname" id="up-ext-fname">مفيش ملفات مختارة</span>
+          </div>
+          <div class="up-note" id="up-ext-note">كل ملف لفرع/قطاع لوحده — الفترة بتتحسب من تواريخ الملف.</div>
+          <div class="up-acts">
+            <button class="btn btn-green" id="up-ext-start" onclick="acctExtStartAll()"><i class="ti ti-upload"></i> ابدأ الرفع</button>
+          </div>
+        </div>
       </div>
+
+      <div id="up-ext-list"></div>
 
       <div id="up-stmt-list"></div>
 
@@ -2209,6 +2226,8 @@ function upHideAll(){
   if(d) d.style.display = 'none';
 }
 
+function acctExtStartAll(){ if(UP.kind === 'inv') return acctInvStart(); return acctExtStart(); }
+
 /* ── 5) التاب ─────────────────────────────────────────────────── */
 function acctTab(k){
   const isUp = (String(k||'') === 'upload');
@@ -2248,11 +2267,19 @@ function acctUpKind(user){
     upModeNote(null);
   }
   const isStmt = (UP.kind === 'stmt');
-  const mw = upEl('up-mode-wrap'), sg = upEl('up-single'), st = upEl('up-stmt');
-  if(mw) mw.style.display = isStmt ? 'none' : '';
-  if(sg) sg.style.display = isStmt ? 'none' : '';
+  const isExt = (UP.kind === 'inv' || UP.kind === 'ind' || UP.kind === 'sret');
+  const mw = upEl('up-mode-wrap'), sg = upEl('up-single'), st = upEl('up-stmt'), ex = upEl('up-ext');
+  if(mw) mw.style.display = (isStmt || UP.kind === 'sret') ? 'none' : '';
+  if(sg) sg.style.display = (isStmt || isExt) ? 'none' : '';
   if(st) st.style.display = isStmt ? '' : 'none';
+  if(ex) ex.style.display = isExt ? '' : 'none';
   if(isStmt) upModeNote('كشف الحساب بيتقبل أكتر من ملف — كل ملف لفرع واحد، والفرع والفترة من الملف نفسه.');
+  if(isExt){
+    if(UP.kind === 'sret'){ UP.mode = 'add'; const sm2 = upEl('up-mode'); if(sm2) sm2.value = 'add'; }
+    else if(UP.kind === 'ind'){ UP.mode = 'replace'; const sm3 = upEl('up-mode'); if(sm3) sm3.value = 'replace'; }
+    upModeNote(null);
+    if(typeof extModeNote === 'function') extModeNote();
+  }
   if(user) upMaybeInvalidate();
 }
 function acctUpMode(user){
@@ -2266,6 +2293,7 @@ function acctUpMode(user){
   }
   if(selM) UP.mode = selM.value || 'add';
   upModeNote(null);
+  if(typeof extIs === 'function' && extIs()) extModeNote();
   if(user) upMaybeInvalidate();
 }
 /* لو النوع أو الوضع اتغيروا بعد ما ظهرت المعاينة → المعاينة بتتلغي */
@@ -3010,6 +3038,706 @@ async function acctStmtCancel(i){
     STMT.busy = false;
     acctStmtRender();
   }
+}
+
+
+/* ══════════════════════════════════════════════════════════════
+   الأنواع التلاتة الجديدة: inv / ind / sret
+   inv  = تقارير الفواتير (فواتير + أصناف) — عملية واحدة لكل الملفات
+   ind  = كشف الخصم غير المباشر — ملف ملف
+   sret = مرتجع كبار العملاء بالفرع — ملف ملف
+   ══════════════════════════════════════════════════════════════ */
+
+/* ── 1) المحللات: منقولة بالحرف من sales-analysis-MT.html ─────── */
+/* ══════════════════════════════════════════════════════════════
+   محللات الأنواع الجديدة — منقولة بالحرف من sales-analysis-MT.html
+   المصدر: /downloads/sales-analysis-MT-41e1afcf-2740fa7d.html (بصمة 29f2e1a8d92795af1f798d8d07d59c1b)
+   buildItemRowsFor 4347-4368 · tagIndirectDiscount 4225-4234 · indirectDiscountToDbRow 4236-4242 · normalizeDateOnly 893-897 · computeIndirectSplitPeriods 4174-4224 · isFreeGoodsInvoice 4312-4317 · tagInvoice 4319-4345 · invoiceToDbRow + itemRowToDbRow 2266-2287 · SITE_RET_PREFIX + srBlank + srCellBefore + srIsoDate 3799-3819 · parseSiteReturnsSheet 3821-3859
+   ممنوع أي تعديل جوه البلوكات دي.
+   ══════════════════════════════════════════════════════════════ */
+  function buildItemRowsFor(invoices) {
+    const rows = [];
+    for (const inv of invoices) {
+      (inv.items || []).forEach((it, idx) => {
+        rows.push({
+          fileName: inv.__fileName, invoiceNo: inv['رقم_الفاتورة'], lineNo: idx,
+          activity: inv.__activity, branch: inv['الفرع'], year: inv.__year, quarter: inv.__quarter,
+          month: inv.__monthKey, monthNum: inv.__month, date: inv.__date, dateKey: inv.__dateKey, rep: inv['المندوب'], user: inv['المستخدم'],
+          saleType: inv['نوع_البيع'], taxType: inv['نوع_الفاتورة'], entryTime: inv['الوقت'] != null ? String(inv['الوقت']) : null,
+          site: inv['فرع_العميل'], customer: inv['العميل'],
+          route: inv.__route ? inv.__route.خط_سير : null,
+          region: inv.__route ? inv.__route.المنطقة : null,
+          sector: inv.__route ? inv.__route.القطاع : null,
+          item: it['الصنف'], warehouse: it['المخزن'],
+          qtyCarton: it['كمية_ص'] || 0, qtyPiece: it['كمية_ف'] || 0,
+          priceCarton: it['سعر_ص'] || 0, pricePiece: it['سعر_ف'] || 0,
+          total: it['الإجمالي'] || 0
+        });
+      });
+    }
+    return rows;
+  }
+
+  function tagIndirectDiscount(d, fileName) {
+    d.__fileName = fileName;
+    d.__activity = guessActivity(fileName || ''); // النشاط بيتحدد من اسم ملف كشف الحساب، زي الفواتير بالظبط
+    const dt = d['التاريخ'] instanceof Date ? d['التاريخ'] : null;
+    d.__year = dt ? dt.getFullYear() : null;
+    d.__month = dt ? (dt.getMonth() + 1) : null;
+    d.__quarter = dt ? Math.ceil((dt.getMonth() + 1) / 3) : null;
+    d.__monthKey = dt ? (dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0')) : null;
+    computeIndirectSplitPeriods(d);
+  }
+
+  function indirectDiscountToDbRow(d) {
+    return {
+      file_name: d.__fileName, customer: d['العميل'], customer_norm: d.__عميل_مطابق, line_no: d.__lineNo,
+      invoice_date: isoDate(d['التاريخ']), branch: d['الفرع'], amount: d['المبلغ'], note: d['ملاحظة'],
+      year: d.__year, month: d.__month, quarter: d.__quarter, month_key: d.__monthKey
+    };
+  }
+
+  function normalizeDateOnly(d) {
+    if (!isDate(d)) return d;
+    const nudged = new Date(d.getTime() + 3600000); // +1 ساعة هامش أمان
+    return new Date(nudged.getFullYear(), nudged.getMonth(), nudged.getDate());
+  }
+
+  function computeIndirectSplitPeriods(d) {
+    const noteRaw = (d['ملاحظة'] || '').toString();
+    // خطوة 0: شيل أي تاريخ إداري كامل (يوم-شهر-سنة) قبل ما ندور على شهور/سنين حقيقية
+    const note = noteRaw.replace(INDIRECT_NOTE_FULLDATE_RE, ' ');
+
+    const monthFound = [];
+    let m;
+    INDIRECT_NOTE_MONTH_RE.lastIndex = 0;
+    while ((m = INDIRECT_NOTE_MONTH_RE.exec(note))) {
+      const mo = parseInt(m[1], 10), yr = parseInt(m[2], 10);
+      if (mo >= 1 && mo <= 12 && yr > 2000) monthFound.push({ year: yr, month: mo, monthKey: yr + '-' + String(mo).padStart(2, '0') });
+    }
+    const seenM = new Set();
+    const uniqueMonthPeriods = monthFound.filter(p => (seenM.has(p.monthKey) ? false : (seenM.add(p.monthKey), true)));
+    if (uniqueMonthPeriods.length >= 2) {
+      let periods = uniqueMonthPeriods;
+      // لو النص فيه صيغة مدى صريحة ("من...حتى/الى") ومعندناش غير أول وآخر شهر مذكورين، نوسّع لكل الشهور اللي بينهم
+      if (uniqueMonthPeriods.length === 2 && INDIRECT_RANGE_KEYWORDS_RE.test(note)) {
+        const p0 = uniqueMonthPeriods[0], p1 = uniqueMonthPeriods[1];
+        periods = monthKeySeq(p0.year, p0.month, p1.year, p1.month);
+      }
+      const share = (d['المبلغ'] || 0) / periods.length;
+      d.__splitPeriods = periods.map(p => ({ year: p.year, month: p.month, monthKey: p.monthKey, amount: share }));
+      d.__splitFromNote = true;
+      return;
+    }
+
+    const yearFound = [];
+    let ym2;
+    INDIRECT_NOTE_YEAR_RE.lastIndex = 0;
+    while ((ym2 = INDIRECT_NOTE_YEAR_RE.exec(note))) yearFound.push(parseInt(ym2[1], 10));
+    const uniqueYears = Array.from(new Set(yearFound));
+    if (uniqueYears.length >= 2) {
+      const fallbackMonth = d.__month || 1;
+      const share = (d['المبلغ'] || 0) / uniqueYears.length;
+      d.__splitPeriods = uniqueYears.map(yr => ({ year: yr, month: fallbackMonth, monthKey: yr + '-' + String(fallbackMonth).padStart(2, '0'), amount: share }));
+      d.__splitFromNote = true;
+      return;
+    }
+    if (uniqueYears.length === 1 && uniqueYears[0] !== d.__year) {
+      // سنة واحدة بس اتذكرت صراحة في الملاحظة، ومختلفة عن سنة تاريخ القيد الرسمي - ياخدها كاملة
+      const fallbackMonth = d.__month || 1;
+      const yr = uniqueYears[0];
+      d.__splitPeriods = [{ year: yr, month: fallbackMonth, monthKey: yr + '-' + String(fallbackMonth).padStart(2, '0'), amount: d['المبلغ'] || 0 }];
+      d.__splitFromNote = true;
+      return;
+    }
+
+    d.__splitPeriods = [{ year: d.__year, month: d.__month, monthKey: d.__monthKey, amount: d['المبلغ'] || 0 }];
+    d.__splitFromNote = false;
+  }
+
+  function isFreeGoodsInvoice(inv) {
+    const g = (inv && inv.footer) || {};
+    const gross = g['قيمة_الفاتورة'] || 0;
+    const disc = g['إجمالي_الخصومات'] || 0;
+    return gross > 0 && Math.abs(gross - disc) < 0.01;
+  }
+
+  function tagInvoice(inv, activity, fileName) {
+    inv.__activity = activity;
+    inv.__fileName = fileName;
+    const d = inv['التاريخ'] instanceof Date ? inv['التاريخ'] : null;
+    inv.__date = d;
+    inv.__year = d ? d.getFullYear() : null;
+    inv.__month = d ? (d.getMonth() + 1) : null;
+    inv.__quarter = d ? Math.ceil((d.getMonth() + 1) / 3) : null;
+    inv.__monthKey = d ? (d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0')) : null;
+    // مفتاح اليوم بالظبط (YYYY-MM-DD) - أساس فلتر "تاريخ التوريد" الجديد اللي بيسمح تختار يوم فاتورة بعينه
+    inv.__dateKey = d ? (d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')) : null;
+    const route = state.routeIndex ? SalesParser.matchRoute(inv, state.routeIndex) : null;
+    // الربط اليدوي (state.manualRoutes) بقى بيتقدّم على مطابقة ملف خطوط السير المرفوع - عشان لو مطابقة
+    // الملف غلط (اسم فرع اتلخبط في الملف نفسه) يبقى فيه وسيلة تصحيح من الشاشة من غير ما تحتاج تعيد رفع الملف
+    inv.__route = resolveManualRoute(inv['فرع_العميل']) || route;
+    const g = inv.footer || {};
+    inv.__gross = g['قيمة_الفاتورة'] || 0;
+    inv.__tax = g['إجمالي_الضريبة'] || 0;
+    inv.__discount = g['إجمالي_الخصومات'] || 0;
+    // ملحوظة مهمة: "صافي_الفاتورة" من الفاتورة الأصلية = قيمة الفاتورة + الضريبة - الخصم
+    // (يعني ده المبلغ المحصّل من العميل شامل الضريبة). لكن "صافي المبيعات" في الأداة
+    // المفروض يبقى بعد خصم الضريبة (يعني مايشملهاش خالص) وبعد خصم الخصم المباشر، عشان
+    // ده الأساس اللي بتتحسب عليه العمولات - فبنستخدم (قيمة الفاتورة - الخصم المباشر) بدل
+    // "صافي_الفاتورة" الأصلي، وده بيلغي تأثير الضريبة تلقائيًا من غير ما نضيفها أو نطرحها مرتين.
+    inv.__net = inv.__gross - inv.__discount;
+    inv.__discountPct = inv.__gross > 0 ? (inv.__discount / inv.__gross) : 0;
+  }
+
+  function invoiceToDbRow(inv) {
+    return {
+      file_name: inv.__fileName, invoice_no: inv['رقم_الفاتورة'] != null ? String(inv['رقم_الفاتورة']) : null,
+      activity: inv.__activity, branch: inv['الفرع'], invoice_date: isoDate(inv.__date),
+      year: inv.__year, month: inv.__month, quarter: inv.__quarter, month_key: inv.__monthKey,
+      rep: inv['المندوب'], user_name: inv['المستخدم'], sale_type: inv['نوع_البيع'], tax_type: inv['نوع_الفاتورة'],
+      customer_site: inv['فرع_العميل'], customer: inv['العميل'],
+      route: inv.__route ? inv.__route.خط_سير : null, region: inv.__route ? inv.__route.المنطقة : null, sector: inv.__route ? inv.__route.القطاع : null,
+      gross: inv.__gross, net: inv.__net, tax: inv.__tax, discount: inv.__discount, discount_pct: inv.__discountPct
+    };
+  }
+  function itemRowToDbRow(r) {
+    return {
+      file_name: r.fileName, invoice_no: r.invoiceNo != null ? String(r.invoiceNo) : null, line_no: r.lineNo,
+      activity: r.activity, branch: r.branch, invoice_date: isoDate(r.date),
+      year: r.year, month: r.monthNum, quarter: r.quarter, month_key: r.month,
+      rep: r.rep, user_name: r.user, sale_type: r.saleType, tax_type: r.taxType,
+      customer_site: r.site, customer: r.customer, route: r.route, region: r.region, sector: r.sector,
+      item: r.item, warehouse: r.warehouse, qty_carton: r.qtyCarton, qty_piece: r.qtyPiece,
+      price_carton: r.priceCarton, price_piece: r.pricePiece, total: r.total, entry_time: r.entryTime != null ? String(r.entryTime) : null
+    };
+  }
+
+  const SITE_RET_PREFIX = 'تقرير بمرتجع المبيعات لفرع عميل معين خلال فترة';
+
+  function srBlank(v) { return v === null || v === undefined || (typeof v === 'string' && v.trim() === ''); }
+  function srCellBefore(row, label) {
+    for (let c = 0; c < row.length; c++) {
+      const v = row[c];
+      if (typeof v === 'string' && v.trim() === label) {
+        for (let k = c - 1; k >= 0; k--) { if (!srBlank(row[k])) return row[k]; }
+        return null;
+      }
+    }
+    return undefined;
+  }
+  function srIsoDate(v) {
+    if (v instanceof Date) {
+      const d = new Date(v.getTime() + 3600000);
+      return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    }
+    const m = String(v || '').match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    return m ? `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}` : null;
+  }
+
+  function parseSiteReturnsSheet(rows, fileName) {
+    const out = { site: null, customer: null, invoices: [], errors: [] };
+    let title = '';
+    for (const row of rows.slice(0, 3)) {
+      const t = (row || []).find(v => typeof v === 'string' && v.indexOf(SITE_RET_PREFIX) >= 0);
+      if (t) { title = t.trim(); break; }
+    }
+    if (!title) { out.errors.push('مش لاقي عنوان التقرير "' + SITE_RET_PREFIX + '"'); return out; }
+    const rest = title.slice(title.indexOf(SITE_RET_PREFIX) + SITE_RET_PREFIX.length).replace(/^\s*-\s*/, '');
+    let branch = null, cur = null;
+    for (const row of rows.slice(1)) {
+      if (!row) continue;
+      const cells = row.filter(v => !srBlank(v));
+      if (cells.length === 1 && typeof cells[0] === 'string') { branch = cells[0].trim(); continue; }
+      const invNo = srCellBefore(row, 'فاتورة مرتجع مبيعات رقم');
+      if (invNo !== undefined) {
+        const customer = String(srCellBefore(row, '/ العميل') || '').trim();
+        cur = { branch, invoice_no: invNo != null ? String(invNo).trim() : null, customer,
+                invoice_date: srIsoDate(srCellBefore(row, ': التاريخ')), rep: String(srCellBefore(row, '/ المندوب') || '').trim() || null, total: null };
+        if (!out.customer && customer) out.customer = customer;
+        out.invoices.push(cur);
+        continue;
+      }
+      const gross = srCellBefore(row, ': إجمالى الفاتورة');
+      if (gross !== undefined && cur) { cur.total = Number(gross) || 0; cur = null; }
+    }
+    // فرع العميل = العنوان بعد اسم العميل
+    if (out.customer && rest.indexOf(out.customer) === 0) out.site = rest.slice(out.customer.length).replace(/^\s*-\s*/, '').trim();
+    else {
+      const parts = rest.split(' - ');
+      out.site = parts.length > 1 ? parts.slice(1).join(' - ').trim() : rest.trim();
+    }
+    out.invoices = out.invoices.filter(i => {
+      if (!i.branch || !i.invoice_no) { out.errors.push('فاتورة بدون فرع شركة أو رقم'); return false; }
+      return true;
+    });
+    if (!out.site) out.errors.push('مش قادر أحدد فرع العميل من العنوان');
+    return out;
+  }
+
+/* ── تبعيات computeIndirectSplitPeriods — منسوخة حرفيًا من sales-analysis سطور 4158-4174 ── */
+  const INDIRECT_NOTE_MONTH_RE = /شهر\s*(\d{1,2})\s*\/\s*(\d{4})/g;
+  const INDIRECT_NOTE_YEAR_RE = /\b(20\d{2})\b/g;
+  const INDIRECT_NOTE_FULLDATE_RE = /\b\d{1,2}[-\/]\d{1,2}[-\/](20\d{2})\b/g;
+  const INDIRECT_RANGE_KEYWORDS_RE = /من[\s\S]{0,40}?(حتى|الى|إلى|لحد)/;
+  function monthKeySeq(fromYear, fromMonth, toYear, toMonth) {
+    // يرجّع كل الشهور (year, month, monthKey) من (fromYear/fromMonth) لحد (toYear/toMonth) شاملة الطرفين، بالترتيب الزمني
+    let a = fromYear * 12 + (fromMonth - 1);
+    let b = toYear * 12 + (toMonth - 1);
+    if (a > b) { const t = a; a = b; b = t; }
+    const out = [];
+    for (let k = a; k <= b; k++) {
+      const yr = Math.floor(k / 12), mo = (k % 12) + 1;
+      out.push({ year: yr, month: mo, monthKey: yr + '-' + String(mo).padStart(2, '0') });
+    }
+    return out;
+  }
+
+
+
+/* tagInvoice (منقولة بالحرف) بتنادي state.routeIndex وresolveManualRoute —
+   صفحة المحاسب مالهاش ربط خطوط سير، فبنسيبهم فاضيين وroute/region/sector مش بتتبعت */
+const state = { routeIndex: null, manualRoutes: null };
+function resolveManualRoute(){ return null; }
+
+const INV_CHUNK = 2000;
+const EXT_CHUNK = 1000;
+const EXT = { items: [], busy: false, inv: null };
+
+const EXT_ERR = {
+  MONTH_LOCKED: 'الشهر مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه',
+  PERIOD_TOO_LONG: 'الفترة أطول من المسموح (62 يوم) — ارفع شهر شهر',
+  BAD_DATES: 'فيه تواريخ ناقصة أو برا الفترة',
+  BAD_KEYS: 'فيه صفوف من غير مفتاح',
+  DUP_KEYS: 'فيه صفوف مكررة في الملف نفسه',
+  ORPHAN_ITEMS: 'فيه سطور أصناف من غير فاتورة',
+  STAGE_INCOMPLETE: 'الشرائح ماوصلتش كلها، جرّب تاني',
+  EMPTY: 'الملف فاضي',
+  TOTALS_MISMATCH: 'الأرقام اللي على السيرفر غير اللي في الملف — متحفظش وراجعني',
+  DELETE_TOO_MANY: 'لازم تأكد المسح الكبير',
+  VERIFY_FAILED: 'التحقق بعد الحفظ فشل واتلغى الرفع — ماتغيرش حاجة، بلّغ أحمد',
+  VERIFY_SCOPE_FAILED: 'التحقق بعد الحفظ فشل واتلغى الرفع — ماتغيرش حاجة، بلّغ أحمد',
+  LOG_NOT_FOUND: 'الرفعة دي مش موجودة، ابدأ من جديد',
+  NET: 'مفيش اتصال بالسيرفر'
+};
+function extErrText(c){ const k = String(c == null ? '' : c); return EXT_ERR[k] || k || 'حصل خطأ'; }
+function extKinds(){ return { inv:'تقارير الفواتير (فواتير + أصناف)', ind:'كشف الخصم غير المباشر', sret:'مرتجع كبار العملاء بالفرع' }; }
+function extIs(k){ return UP.kind === 'inv' || UP.kind === 'ind' || UP.kind === 'sret'; }
+function extFiles(){
+  const inp = upEl('up-ext-files');
+  return (inp && inp.files) ? Array.prototype.slice.call(inp.files) : [];
+}
+function extModeVal(){
+  const s = upEl('up-ext-mode');
+  return s ? (s.value || 'add') : 'add';
+}
+function extModeNote(){
+  const el = upEl('up-ext-mode-note'); if(!el) return;
+  const k = UP.kind, m = extModeVal();
+  if(k === 'sret'){ el.textContent = 'مرتجع كبار العملاء بيترفع «إضافة» بس.'; return; }
+  if(k === 'ind'){ el.textContent = m === 'replace' ? 'استبدال: بيمسح قيود نفس الملف في نفس الفترة اللي مش في الملف الجديد.' : 'إضافة: بيضيف القيود الجديدة بس.'; return; }
+  el.textContent = m === 'replace' ? 'استبدال الفترة: بيمسح صفوف الفترة اللي مش في الملفات الجديدة.' : 'إضافة: بيضيف ويحدّث، ومش بيمسح حاجة.';
+}
+function extPick(){
+  const nm = upEl('up-ext-fname');
+  const fs2 = extFiles();
+  if(nm){
+    nm.textContent = fs2.length ? (fs2.length + ' ملف: ' + fs2.map(f=>f.name).join('، ')) : 'مفيش ملفات مختارة';
+    nm.className = fs2.length ? 'up-fname has' : 'up-fname';
+  }
+  EXT.items = fs2.map(f=>({file:f, name:f.name, state:'picked'}));
+  EXT.inv = null;
+  extRender();
+}
+function extLock(on){
+  EXT.busy = !!on;
+  ['up-ext-start','up-ext-mode'].forEach(id=>{ const b = upEl(id); if(b) b.disabled = !!on; });
+}
+function extRender(){
+  const box = upEl('up-ext-list'); if(!box) return;
+  if(UP.kind === 'inv'){ box.innerHTML = extInvHtml(); return; }
+  box.innerHTML = (EXT.items || []).map((it,i)=>extItemHtml(it,i)).join('');
+}
+
+/* ── 2) inv: تقارير الفواتير — عملية واحدة ────────────────────── */
+async function acctInvStart(){
+  if(EXT.busy) return;
+  const files = extFiles();
+  if(!files.length){ showToast('اختار ملف أو أكتر الأول'); return; }
+  extLock(true);
+  EXT.inv = {stage:'reading', txt:'بنقرا الملفات…'};
+  extRender();
+  try{
+    let invoices = [], free = 0, fileErrs = [];
+    for(const f of files){
+      const aoa = await upReadSheet(f);
+      if(!aoa || !aoa.length) throw upStop('الملف ' + f.name + ' فاضي');
+      const r = SalesParser.parseSheet(aoa, {fileName: f.name});
+      if(!r || !Array.isArray(r.invoices)) throw upStop('الملف ' + f.name + ' مش بالشكل المطلوب');
+      const act = guessActivity(f.name || '');
+      r.invoices.forEach(inv=>{
+        tagInvoice(inv, act, f.name);
+        if(isFreeGoodsInvoice(inv)){ free++; return; }
+        invoices.push(inv);
+      });
+      if(r.errors && r.errors.length) fileErrs = fileErrs.concat(r.errors.map(x=>String((x && (x.message || x.type)) || x)));
+    }
+    if(!invoices.length) throw upStop('مفيش فواتير صالحة في الملفات دي');
+
+    const im = new Map();
+    invoices.forEach(inv=>{
+      const k = [inv['الفرع'], inv['رقم_الفاتورة'], isoDate(inv.__date)].join('|');
+      im.set(k, inv);
+    });
+    const invList = Array.from(im.values());
+
+    let items = buildItemRowsFor(invList);
+    const itm = new Map();
+    items.forEach(it=>{ itm.set([it.branch, it.invoiceNo, isoDate(it.date), it.lineNo].join('|'), it); });
+    items = Array.from(itm.values());
+
+    const dates = invList.map(i=>isoDate(i.__date)).filter(Boolean).sort();
+    if(!dates.length) throw upStop('مفيش تواريخ فواتير صالحة في الملفات');
+    const from = dates[0], to = dates[dates.length-1];
+    const days = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+    if(days > 62) throw upStop('الفترة ' + days + ' يوم — لازم 62 يوم أو أقل. ارفع شهر شهر.');
+
+    const rows = [];
+    invList.forEach(inv=>{
+      const r = invoiceToDbRow(inv);
+      delete r.route; delete r.region; delete r.sector;
+      r.t = 'i'; rows.push(r);
+    });
+    items.forEach(it=>{
+      const r = itemRowToDbRow(it);
+      delete r.route; delete r.region; delete r.sector;
+      r.t = 'l'; rows.push(r);
+    });
+    let net = 0;
+    invList.forEach(i=>{ net += Number(i.__net) || 0; });
+    net = Math.round(net * 100) / 100;
+
+    EXT.inv = {stage:'sending', txt:'بنبعت السطور…', from:from, to:to, rows:rows,
+               invRows:invList.length, itemRows:items.length, net:net, free:free,
+               mode:extModeVal(), fileName:files.map(f=>f.name).join('، '), fileErrs:fileErrs};
+    extRender();
+
+    const bRaw = await acctRpc('acct_inv_begin', {
+      p_token:S.token, p_from:from, p_to:to, p_file:EXT.inv.fileName, p_mode:EXT.inv.mode,
+      p_inv_rows:invList.length, p_item_rows:items.length, p_meta:{free_goods:free}
+    });
+    const b = upObj(bRaw);
+    let logId = upField(b, ['log_id','p_log_id','id']);
+    if(logId == null) logId = upScalar(bRaw);
+    if(logId == null || logId === '') throw upStop('السيرفر مرجّعش رقم الرفعة — جرّب تاني');
+    EXT.inv.logId = logId;
+
+    const parts = Math.ceil(rows.length / INV_CHUNK);
+    for(let p=0;p<parts;p++){
+      EXT.inv.txt = 'بنبعت السطور… ' + (p+1) + ' من ' + parts;
+      extRender();
+      await acctRpc('acct_inv_chunk', {p_token:S.token, p_log:logId, p_seq:p, p_rows:rows.slice(p*INV_CHUNK, (p+1)*INV_CHUNK)});
+      await upTick();
+    }
+    EXT.inv.txt = 'بنجيب المعاينة…';
+    extRender();
+    EXT.inv.preview = upObj(await acctRpc('acct_inv_preview', {p_token:S.token, p_log:logId}));
+    EXT.inv.stage = 'preview';
+    EXT.inv.txt = '';
+    extRender();
+  }catch(e){
+    const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+    if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+    EXT.inv = {stage:'err', err: (code === 'STOP') ? (e.msg || 'الملف مش بالشكل المطلوب') : extErrText(code)};
+    extRender();
+  }finally{
+    extLock(false);
+    extRender();
+  }
+}
+function extInvHtml(){
+  const v = EXT.inv;
+  if(!v) return '';
+  let h = '<div class="card up-stmt-card"><div class="card-h"><div class="card-t"><i class="ti ti-file-invoice"></i> تقارير الفواتير</div>'
+        + '<span class="count-chip">' + acctEsc(v.stage === 'preview' ? 'مستني تأكيد' : v.stage === 'err' ? 'فيه مشكلة' : v.stage === 'done' ? 'اتحفظ' : 'شغال') + '</span></div>';
+  if(v.stage === 'reading' || v.stage === 'sending'){
+    h += '<div class="pl-loading"><i class="ti ti-loader"></i> ' + acctEsc(v.txt || '…') + '</div>';
+    return h + '</div>';
+  }
+  if(v.stage === 'err') return h + '<div class="up-blk"><b>الرفع وقف</b>' + acctEsc(v.err || 'حصل خطأ') + '</div></div>';
+  if(v.stage === 'done') return h + '<div class="up-ok">' + acctEsc(v.doneMsg || 'اتحفظ') + '</div></div>';
+
+  const pv = v.preview || {};
+  const inv = pv.inv || {}, items = pv.items || {}, del = pv.del || {};
+  const blockers = Array.isArray(pv.blockers) ? pv.blockers.filter(Boolean) : [];
+  const big = !!del.big_delete;
+  const brs = Array.isArray(pv.branches) ? pv.branches : [];
+
+  h += '<div class="up-head">الفترة: <b>' + upD(pv.file_from || v.from) + ' — ' + upD(pv.file_to || v.to) + '</b> · الملفات: <b>' + acctEsc(v.fileName || '—') + '</b>'
+     + ' · الوضع: <b>' + acctEsc(v.mode === 'replace' ? 'استبدال الفترة' : 'إضافة') + '</b>'
+     + (v.free ? ' · فواتير مجانية اتستبعدت: <b>' + upN(v.free) + '</b>' : '') + '</div>';
+
+  h += '<div class="up-cmp">'
+     + '<div class="ok">فواتير: <b>' + upN(inv.rows) + '</b> · جديد <b>' + upN(inv['new']) + '</b> · متغير <b>' + upN(inv.changed) + '</b> · زي ما هو <b>' + upN(inv.same) + '</b></div>'
+     + '<div class="ok">أصناف: <b>' + upN(items.rows) + '</b> · جديد <b>' + upN(items['new']) + '</b> · متغير <b>' + upN(items.changed) + '</b> · زي ما هو <b>' + upN(items.same) + '</b></div>'
+     + '</div>';
+  h += '<div class="up-kv">'
+     + '<div><b>' + upMoney(inv.net) + '</b><span>صافي الفواتير</span></div>'
+     + '<div><b>' + upMoney(inv.gross) + '</b><span>إجمالي الفواتير</span></div>'
+     + '<div' + (Number(del.invoices) > 0 ? ' class="warn"' : '') + '><b>' + upN(del.invoices) + '</b><span>فواتير هتتمسح</span></div>'
+     + '<div' + (Number(del.items) > 0 ? ' class="warn"' : '') + '><b>' + upN(del.items) + '</b><span>سطور هتتمسح</span></div>'
+     + '</div>';
+  if(brs.length){
+    h += '<div class="tbl-wrap up-tbl"><table><thead><tr><th>الفرع</th><th>من</th><th>إلى</th><th>فواتير</th></tr></thead><tbody>'
+       + brs.map(b=>'<tr><td class="nm">' + acctEsc(b.branch || '—') + '</td><td class="ctr">' + upD(b.from) + '</td><td class="ctr">' + upD(b.to) + '</td><td class="ctr">' + upN(b.invoices) + '</td></tr>').join('')
+       + '</tbody></table></div>';
+  }
+  if(blockers.length){
+    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctEsc(extErrText(b)) + '<br>').join('') + '</div>';
+  }
+  if(big){
+    h += '<div class="up-big">هتتمسح <b>' + upN(del.invoices) + '</b> فاتورة و<b>' + upN(del.items) + '</b> سطر (المدى: ' + upN(del.scope_invoices) + ' فاتورة / ' + upN(del.scope_items) + ' سطر).'
+       + '<label class="up-chk"><input type="checkbox" ' + (v.bigOk ? 'checked' : '') + ' onchange="acctInvBig(this.checked)"/> أنا متأكد من المسح</label></div>';
+  }
+  const can = !blockers.length && (!big || v.bigOk) && !EXT.busy;
+  h += '<div class="up-acts">'
+     + '<button class="btn btn-green" ' + (can ? '' : 'disabled') + ' onclick="acctInvCommit()"><i class="ti ti-check"></i> حفظ</button>'
+     + '<button class="btn btn-ghost" ' + (EXT.busy ? 'disabled' : '') + ' onclick="acctInvCancel()"><i class="ti ti-x"></i> إلغاء</button>'
+     + '</div>';
+  return h + '</div>';
+}
+function acctInvBig(checked){
+  if(!EXT.inv) return;
+  EXT.inv.bigOk = !!checked;
+  extRender();
+}
+async function acctInvCommit(){
+  const v = EXT.inv;
+  if(!v || v.stage !== 'preview' || EXT.busy) return;
+  const pv = v.preview || {}, del = pv.del || {};
+  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast('الحفظ مقفول: ' + extErrText(pv.blockers[0]), 4500); return; }
+  if(del.big_delete && !v.bigOk){ showToast(EXT_ERR.DELETE_TOO_MANY, 4500); return; }
+  extLock(true);
+  try{
+    v.txt = 'بنحفظ…'; extRender();
+    const r = upObj(await acctRpc('acct_inv_commit', {
+      p_token:S.token, p_log:v.logId,
+      p_expect_inv: Number((pv.inv||{}).rows), p_expect_items: Number((pv.items||{}).rows),
+      p_expect_net: Number((pv.inv||{}).net), p_confirm_big: !!v.bigOk
+    }));
+    let warn = '';
+    try{ await acctRpc('acct_inv_after', {p_token:S.token, p_log:v.logId}); }
+    catch(e2){
+      if(e2 && e2.code === 'SESSION_INVALID') throw e2;
+      warn = 'اتحفظ، لكن التحديث اللي بعد الحفظ ما كملش — بلّغ أحمد';
+    }
+    const added = upField(r, ['added','inv_added']);
+    v.doneMsg = 'اتحفظ' + (added != null ? ': اتضاف ' + upN(added) + ' فاتورة' : '') + (warn ? ' — ' + warn : '');
+    v.stage = 'done';
+  }catch(e){
+    const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+    if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+    v.stage = 'err'; v.err = extErrText(code);
+  }finally{
+    extLock(false); extRender();
+  }
+}
+async function acctInvCancel(){
+  const v = EXT.inv;
+  if(!v || EXT.busy) return;
+  if(v.logId){
+    try{ await acctRpc('acct_inv_cancel', {p_token:S.token, p_log:v.logId}); }catch(e){ /* السيرفر بيرفض الإلغاء = مفيش حاجة اتكتبت */ }
+  }
+  EXT.inv = null;
+  extRender();
+  showToast('اتلغى — مفيش حاجة اتكتبت');
+}
+
+/* ── 3) ind / sret: ملف ملف ───────────────────────────────────── */
+async function acctExtStart(){
+  if(EXT.busy) return;
+  const kind = UP.kind;
+  if(!EXT.items.length){
+    EXT.items = extFiles().map(f=>({file:f, name:f.name, state:'picked'}));
+  }
+  if(!EXT.items.length){ showToast('اختار ملف أو أكتر الأول'); return; }
+  extLock(true);
+  try{
+    for(let i=0;i<EXT.items.length;i++){
+      const it = EXT.items[i];
+      if(['done','cancelled','preview'].indexOf(it.state) >= 0) continue;
+      it.state = 'working'; it.err = ''; it.preview = null; it.logId = '';
+      extRender();
+      try{
+        it.state = 'reading'; extRender();
+        const aoa = await upReadSheet(it.file);
+        if(!aoa || !aoa.length) throw upCode('EMPTY');
+        const parsed = extParseOne(kind, aoa, it.name);
+        if(parsed.err) throw upStop(parsed.err);
+        it.rows = parsed.rows;
+        it.from = parsed.from; it.to = parsed.to;
+        if(!it.rows.length) throw upCode('EMPTY');
+        it.state = 'sending'; extRender();
+        const bRaw = await acctRpc('acct_ext_begin', {
+          p_token:S.token, p_kind:kind, p_from:it.from, p_to:it.to, p_file:it.name,
+          p_mode:(kind === 'sret' ? 'add' : extModeVal()), p_rows:it.rows.length
+        });
+        const b = upObj(bRaw);
+        let logId = upField(b, ['log_id','p_log_id','id']);
+        if(logId == null) logId = upScalar(bRaw);
+        if(logId == null || logId === '') throw upStop('السيرفر مرجّعش رقم الرفعة — جرّب تاني');
+        it.logId = logId;
+        const parts = Math.ceil(it.rows.length / EXT_CHUNK);
+        for(let p=0;p<parts;p++){
+          it.prog = (p+1) + ' من ' + parts; extRender();
+          await acctRpc('acct_ext_chunk', {p_token:S.token, p_log:it.logId, p_seq:p, p_rows:it.rows.slice(p*EXT_CHUNK, (p+1)*EXT_CHUNK)});
+          await upTick();
+        }
+        it.state = 'previewing'; it.prog = ''; extRender();
+        it.preview = upObj(await acctRpc('acct_ext_preview', {p_token:S.token, p_log:it.logId}));
+        it.state = 'preview';
+        extRender();
+      }catch(e){
+        const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+        if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+        it.state = 'err';
+        it.err = (code === 'STOP') ? (e.msg || 'الملف مش بالشكل المطلوب') : extErrText(code);
+        extRender();
+      }
+    }
+  }finally{
+    extLock(false); extRender();
+  }
+}
+function extParseOne(kind, aoa, fileName){
+  if(kind === 'ind'){
+    const r = SalesParser.parseIndirectDiscountSheet(aoa);
+    const errs = (r && r.errors) || [];
+    if(errs.length) return {err:'الملف مش بالشكل المطلوب لكشف الخصم غير المباشر'};
+    const recs = (r && r.discounts) || [];
+    const rows = [], noDate = [];
+    recs.forEach(d=>{
+      tagIndirectDiscount(d, fileName);
+      if(!d['التاريخ']){ noDate.push(d); return; }
+      rows.push(indirectDiscountToDbRow(d));
+    });
+    if(noDate.length) return {err:'فيه ' + noDate.length + ' قيد من غير تاريخ — صلّح الملف الأول'};
+    const dates = rows.map(x=>x.invoice_date).filter(Boolean).sort();
+    if(!dates.length) return {err:'مفيش تواريخ صالحة في الملف'};
+    return {rows:rows, from:dates[0], to:dates[dates.length-1]};
+  }
+  /* sret */
+  const r = parseSiteReturnsSheet(aoa, fileName);
+  const errs = (r && r.errors) || [];
+  if(errs.length) return {err:String(errs[0])};
+  const rows = (r.invoices || []).map(x=>({
+    branch:x.branch, invoice_no:x.invoice_no, customer:x.customer, site:r.site,
+    invoice_date:x.invoice_date, total:x.total, rep:x.rep, file_name:fileName
+  })).filter(x=>x.invoice_date);
+  if(!rows.length) return {err:'مفيش فواتير مرتجع بتواريخ صالحة في الملف'};
+  const dates = rows.map(x=>x.invoice_date).sort();
+  return {rows:rows, from:dates[0], to:dates[dates.length-1]};
+}
+function extItemHtml(it, i){
+  let h = '<div class="card up-stmt-card"><div class="card-h"><div class="card-t"><i class="ti ti-file-spreadsheet"></i> ' + acctEsc(it.name || 'ملف') + '</div>'
+        + '<span class="count-chip">' + acctEsc(extStateLabel(it)) + '</span></div>';
+  if(it.from) h += '<div class="up-head">الفترة: <b>' + upD(it.from) + ' — ' + upD(it.to) + '</b>' + (it.rows ? ' · صفوف: <b>' + upN(it.rows.length) + '</b>' : '') + '</div>';
+  if(it.state === 'reading') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنقرا الملف…</div>';
+  if(it.state === 'sending') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنبعت الصفوف… ' + acctEsc(it.prog || '') + '</div>';
+  if(it.state === 'previewing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنجيب المعاينة…</div>';
+  if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctEsc(it.err || 'حصل خطأ') + '</div>';
+  if(it.state === 'preview' && it.preview) h += extPreviewHtml(it, i);
+  if(it.state === 'done') h += '<div class="up-ok">' + acctEsc(it.doneMsg || 'اتحفظ') + '</div>';
+  if(it.state === 'cancelled') h += '<div class="up-warnbox">اتلغى — مفيش حاجة اتكتبت للملف ده.</div>';
+  return h + '</div>';
+}
+function extStateLabel(it){
+  return ({picked:'جاهز', reading:'بيتقرا', sending:'بيتبعت', previewing:'معاينة', preview:'مستني تأكيد', done:'اتحفظ', cancelled:'اتلغى', err:'فيه مشكلة', working:'شغال'})[it.state] || '—';
+}
+function extPreviewHtml(it, i){
+  const pv = it.preview || {};
+  const del = pv.del || {}, other = pv.other_files || {};
+  const blockers = Array.isArray(pv.blockers) ? pv.blockers.filter(Boolean) : [];
+  const big = !!del.big_delete;
+  const rowsList = Array.isArray(pv.branches) ? pv.branches : (Array.isArray(pv.sites) ? pv.sites : []);
+  const nameKey = (UP.kind === 'sret') ? 'site' : 'branch';
+  const otherN = Number(other.rows) || 0;
+
+  let h = '<div class="up-cmp">'
+        + '<div class="ok">صفوف: <b>' + upN(pv.rows) + '</b> · جديد <b>' + upN(pv['new']) + '</b> · متغير <b>' + upN(pv.changed) + '</b> · زي ما هو <b>' + upN(pv.same) + '</b></div>'
+        + '<div class="ok">الإجمالي: <b>' + upMoney(pv.total) + '</b> · هيتشال <b>' + upN(del.rows) + '</b></div>'
+        + '</div>';
+  if(rowsList.length){
+    h += '<div class="tbl-wrap up-tbl"><table><thead><tr><th>' + (UP.kind === 'sret' ? 'الفرع' : 'الفرع') + '</th><th>صفوف</th><th>المبلغ</th></tr></thead><tbody>'
+       + rowsList.map(b=>'<tr><td class="nm">' + acctEsc(b[nameKey] || '—') + '</td><td class="ctr">' + upN(b.rows) + '</td><td class="pr">' + upMoney(b.amount) + '</td></tr>').join('')
+       + '</tbody></table></div>';
+  }
+  if(otherN > 0){
+    h += '<div class="up-warnbox">فيه ' + upN(otherN) + ' قيد من ملفات تانية لنفس الفروع في الفترة دي (' + upMoney(other.amount) + ' ج): لو ده نفس الكشف مرفوع باسم ملف تاني هيتكرر.</div>';
+  }
+  if(blockers.length){
+    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctEsc(extErrText(b)) + '<br>').join('') + '</div>';
+  }
+  if(big){
+    h += '<div class="up-big">هيتشال <b>' + upN(del.rows) + '</b> صف من <b>' + upN(del.scope) + '</b> في الفترة.'
+       + '<label class="up-chk"><input type="checkbox" ' + (it.bigOk ? 'checked' : '') + ' onchange="acctExtBig(' + i + ', this.checked)"/> أنا متأكد من المسح</label></div>';
+  }
+  const can = !blockers.length && (!big || it.bigOk) && !EXT.busy;
+  h += '<div class="up-acts">'
+     + '<button class="btn btn-green" ' + (can ? '' : 'disabled') + ' onclick="acctExtCommit(' + i + ')"><i class="ti ti-check"></i> حفظ</button>'
+     + '<button class="btn btn-ghost" ' + (EXT.busy ? 'disabled' : '') + ' onclick="acctExtCancel(' + i + ')"><i class="ti ti-x"></i> إلغاء</button>'
+     + '</div>';
+  return h;
+}
+function acctExtBig(i, checked){
+  const it = EXT.items[i]; if(!it) return;
+  it.bigOk = !!checked;
+  extRender();
+}
+async function acctExtCommit(i){
+  const it = EXT.items[i];
+  if(!it || it.state !== 'preview' || EXT.busy) return;
+  const pv = it.preview || {}, del = pv.del || {};
+  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast('الحفظ مقفول: ' + extErrText(pv.blockers[0]), 4500); return; }
+  if(del.big_delete && !it.bigOk){ showToast(EXT_ERR.DELETE_TOO_MANY, 4500); return; }
+  extLock(true);
+  try{
+    it.state = 'committing'; extRender();
+    const r = upObj(await acctRpc('acct_ext_commit', {
+      p_token:S.token, p_log:it.logId,
+      p_expect_rows: Number(pv.rows), p_expect_total: Number(pv.total), p_confirm_big: !!it.bigOk
+    }));
+    let warn = '';
+    if(UP.kind === 'sret'){
+      it.state = 'after'; extRender();
+      try{ await acctRpc('acct_ext_after', {p_token:S.token, p_log:it.logId}); }
+      catch(e2){
+        if(e2 && e2.code === 'SESSION_INVALID') throw e2;
+        warn = 'اتحفظ والتوزيع هيتحدّث تلقائيًا';
+      }
+    }
+    const added = upField(r, ['added']);
+    it.doneMsg = 'اتحفظ' + (added != null ? ': اتضاف ' + upN(added) + ' صف' : '') + (warn ? ' — ' + warn : '') + ' — ' + acctFmtD(it.from) + ' — ' + acctFmtD(it.to);
+    it.state = 'done';
+  }catch(e){
+    const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
+    if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
+    it.state = 'err'; it.err = extErrText(code);
+  }finally{
+    extLock(false); extRender();
+  }
+}
+async function acctExtCancel(i){
+  const it = EXT.items[i];
+  if(!it || EXT.busy) return;
+  if(it.logId && it.state === 'preview'){
+    extLock(true);
+    try{ await acctRpc('acct_ext_cancel', {p_token:S.token, p_log:it.logId}); }
+    catch(e){ /* الإلغاء مش بيوقف أي حاجة */ }
+    finally{ extLock(false); }
+  }
+  it.state = 'cancelled';
+  extRender();
 }
 
 
