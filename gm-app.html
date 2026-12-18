@@ -42308,15 +42308,21 @@ async function tdTransferTargets(){
   const keepNames = [];
   regionsMeta.forEach(([key, regionData])=>{ if(skippedRegions.includes(key)) (regionData.reps||[]).forEach(r=>keepNames.push(r.name)); });
   const rpc = async (preview)=>{
+    const _sessionErr = ()=>{ const e = new Error('الجلسة انتهت، سجّل دخول تاني'); e.sessionExpired = true; return e; };
+    if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); throw _sessionErr(); }
     const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/rep_targets_replace_month`,{method:'POST',
       headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'},
-      body:JSON.stringify({p_month:targetMonth, p_rows:allRepTargets, p_preview:preview, p_keep:keepNames})});
-    if(!r.ok) throw new Error((await r.text()).slice(0,200));
-    return r.json();
+      body:JSON.stringify({p_token: ADMIN_TOKEN, p_month:targetMonth, p_rows:allRepTargets, p_preview:preview, p_keep:keepNames})});
+    const _adminRpcText = await r.clone().text();
+    if(_adminTokenUnauthorized(_adminRpcText)) throw _sessionErr();
+    if(!r.ok) throw new Error(_adminRpcText.slice(0,200));
+    const _adminRpcResult = await r.json();
+    if(_adminTokenUnauthorized(JSON.stringify(_adminRpcResult))) throw _sessionErr();
+    return _adminRpcResult;
   };
   let pv;
   try{ pv = await rpc(true); }
-  catch(e){ if(msgEl){ msgEl.textContent='تعذر التحويل: '+e.message; msgEl.style.color='#C0392B'; } alert('❌ تعذر التحويل: '+e.message); return; }
+  catch(e){ if(e&&e.sessionExpired) return; if(msgEl){ msgEl.textContent='تعذر التحويل: '+e.message; msgEl.style.color='#C0392B'; } alert('❌ تعذر التحويل: '+e.message); return; }
   const tgtOf = {}; allRepTargets.forEach(t=>{ tgtOf[t.rep_name]=t.target_amount; });
   const lines = [`تحويل أهداف شهر ${mtMonthLabel(targetMonth)} — الإجمالي ${fmtN(pv.total)} ج`, ''];
   if((pv.add||[]).length) lines.push(`➕ هيتضاف (${pv.add.length}):`, ...pv.add.map(n=>`   ${n}: ${fmtN(tgtOf[n])}`), '');
@@ -42356,6 +42362,7 @@ async function tdTransferTargets(){
       }catch(e){ console.warn('tdSaveSnapshot error:', e); }
     }
   }catch(e){
+    if(e&&e.sessionExpired) return;
     const m = '❌ التحويل ماتمش ومفيش أي هدف اتغير: ' + (e.message||e);
     if(msgEl){ msgEl.textContent = m; msgEl.style.color = '#C0392B'; }
     alert(m);
@@ -72795,15 +72802,24 @@ function commDrvAdd(){ COMM.data.drivers.push({id:'d'+Date.now(),name:'',region:
 function commDrvDel(id){ if(!confirm('تمسح السواق ده من الشهر؟')) return; COMM.data.drivers=COMM.data.drivers.filter(d=>d.id!==id); commDirty(); }
 function commDrv(id,f,v){ const d=COMM.data.drivers.find(x=>x.id===id); if(!d) return; d[f]=v; if(f==='md') delete d.bonus; if(f==='region') d.rep=''; commDirty(); }
 function commDirty(){ commRender(); clearTimeout(COMM.saveT); COMM.saveT=setTimeout(()=>commSave('draft'),1200); }
+let _commAuthToast=false; // توست انتهاء الجلسة مرة واحدة بس — الحفظ الأوتوماتيك بيشتغل كل 1.2 ثانية
 async function commSave(status,quiet){
+  if(!ADMIN_TOKEN){ if(!_commAuthToast){ _commAuthToast=true; showToast('الجلسة انتهت، سجّل دخول تاني',6000); } return false; }
+  _commAuthToast=false;
   COMM.saving=true; try{ document.getElementById('comm-status').insertAdjacentHTML('beforeend',' <span style="font-size:11.5px;color:#8B7B60">جاري الحفظ...</span>'); }catch(e){}
-  try{ await srrRpc('comm_save',{p_month:COMM.month,p_data:COMM.data,p_status:status,p_by:commWho()}); COMM.status=status; COMM.meta={...(COMM.meta||{}),approved_at:status==='approved'?new Date().toISOString():null}; }
-  catch(e){ showToast('❌ الحفظ ماتمش: '+e.message); }
-  COMM.saving=false; commRender();
+  let _saved=false;
+  try{ const _adminRpcResult = await srrRpc('comm_save',{p_token: ADMIN_TOKEN, p_month:COMM.month,p_data:COMM.data,p_status:status,p_by:commWho()});
+    if(_adminTokenUnauthorized(JSON.stringify(_adminRpcResult))){ _commAuthToast=true; COMM.saving=false; commRender(); return false; }
+    COMM.status=status; COMM.meta={...(COMM.meta||{}),approved_at:status==='approved'?new Date().toISOString():null}; _saved=true; }
+  catch(e){ if(_adminTokenUnauthorized(e)){ _commAuthToast=true; COMM.saving=false; commRender(); return false; } showToast('❌ الحفظ ماتمش: '+e.message); }
+  COMM.saving=false; commRender(); return _saved;
 }
 async function commApprove(){
   if(commLocked()){ if(!confirm('تفتح الشهر للتعديل؟ الأرقام هترجع تتحدّث من السيستم لحد ما تعتمده تاني.')) return;
-    delete COMM.data.snap; await commSave('draft');
+    const _oldSnap = COMM.data.snap;
+    delete COMM.data.snap;
+    const _unlocked = await commSave('draft');
+    if(!_unlocked){ COMM.data.snap = _oldSnap; commRender(); return; }
     // 11/12/2026 (أحمد): بعد فك الاعتماد مفيش نسخة محفوظة نعرض منها — لازم نجيب المصدر الحي من السيرفر
     const ok=await commReloadLive();
     showToast(ok?'🔓 الشهر اتفتح للتعديل':'⚠️ الشهر اتفتح، بس الأرقام الحية ماتحمّلتش — اضغط "تحديث الأرقام"');
@@ -72811,7 +72827,7 @@ async function commApprove(){
   const md=COMM.model||commBuild(); const miss=[]; ['cairo','alex'].forEach(rg=>[...md.M[rg].sales,...md.M[rg].coord].forEach(sc=>sc.rows.forEach(r=>{ if(r.named&&r.job!==COMM_ADMIN&&!(r.target>0)) miss.push(r.name); })));
   if(!confirm(`تعتمد عمولة ${commMonthLabel(COMM.month)}؟\nإجمالي العمولة ${commN(md.tot.sales+md.tot.coord+md.tot.drivers)}${miss.length?`\n⚠️ ${miss.length} من غير هدف (مش هياخدوا): ${miss.slice(0,6).join('، ')}${miss.length>6?'...':''}`:''}\n\nالأرقام هتتحفظ زي ما هي ومش هتتغير بعد كده.`)) return;
   if(commEvalCfg().on&&!commEvalData()) await commEvalLoad();
-  COMM.data.snap={at:new Date().toISOString(),by:commWho(),src:COMM.src,eval:commEvalCfg().on?commEvalData():null}; await commSave('approved'); showToast('✅ اتعتمد الشهر واتحفظت نسخته');
+  COMM.data.snap={at:new Date().toISOString(),by:commWho(),src:COMM.src,eval:commEvalCfg().on?commEvalData():null}; const _approved = await commSave('approved'); if(_approved) showToast('✅ اتعتمد الشهر واتحفظت نسخته');
 }
 
 // ── التصدير (من غير ملخص المبيعات) ──
