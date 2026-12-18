@@ -29,8 +29,8 @@ counts['obj'] = rep("{name:'admin',role:'admin'}", "{name:'gm_admin',role:'gm'}"
 counts['url'] = rep("name=eq.admin&role=eq.admin", "name=eq.gm_admin&role=eq.gm", optional=True)
 counts['rpc'] = rep("p_name:'admin'", "p_name:'gm_admin'", 3)
 # 3) Login screen
-rep('<input type="text" id="l-user" placeholder="admin" value="admin" readonly', '<input type="text" id="l-user" placeholder="المدير العام" value="المدير العام" readonly', 1)
-rep('<i class="ti ti-login"></i> دخول إلى لوحة التحكم', '<i class="ti ti-login"></i> دخول — المدير العام', 1)
+rep('<input type="text" id="l-user" placeholder="admin" value="admin" readonly', '<input type="text" id="l-user" placeholder="المدير العام" value="المدير العام" readonly', 1, optional=True)
+rep('<i class="ti ti-login"></i> دخول إلى لوحة التحكم', '<i class="ti ti-login"></i> دخول — المدير العام', 1, optional=True)
 
 # 4) Service worker for the GM app
 sw = io.open(os.path.join(here, 'gm_sw.js'), encoding='utf-8').read()
