@@ -16277,11 +16277,14 @@ async function deleteBackupTables(){
   if(!backupTables.length) return;
   if(!confirm(`سيتم حذف ${backupTables.length} جدول نسخة احتياطية نهائياً:\n${backupTables.join('\n')}\n\nهل أنت متأكد؟`)) return;
   try{
+    if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return; }
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/drop_backup_tables`,{
       method:'POST',
       headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`},
-      body: JSON.stringify({table_names: backupTables})
+      body: JSON.stringify({p_token: ADMIN_TOKEN, table_names: backupTables})
     });
+    const _adminRpcText = await res.clone().text();
+    if(_adminTokenUnauthorized(_adminRpcText)) return;
     const result = await res.json();
     if(res.ok && result?.success){
       showToast(`✅ تم حذف ${(result.dropped||[]).length} جدول نسخة احتياطية`);
@@ -16289,7 +16292,7 @@ async function deleteBackupTables(){
     } else {
       alert('❌ '+(result?.message||'حدث خطأ أثناء الحذف'));
     }
-  }catch(e){
+  }catch(e){ if(_adminTokenUnauthorized(e)) return;
     alert('❌ تعذر الاتصال: '+e.message);
   }
 }
@@ -16955,6 +16958,7 @@ function saveEditProd(itemKeyStr){
     await saveProductsToSupabase(PDB);
     if(!oldSnf || oldSnf===newSnf){ showToast('✅ تم تعديل الصنف بنجاح'); return; }
     const r = await pdbApplyRename(oldSnf, newSnf);
+    if(ADMIN_TOKEN===null) return;
     showToast(r ? `✅ الاسم اتغير في: ${r}` : '⚠️ الاسم اتغير في قايمة الأصناف بس — الباقي ماتحدّثش، جرّب تاني');
   })();
 }
@@ -16962,7 +16966,10 @@ function saveEditProd(itemKeyStr){
 async function pdbApplyRename(oldName, newName){
   try{
     const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'};
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/apply_mt_name`,{method:'POST',headers:H,body:JSON.stringify({p_old:oldName,p_mt:newName})});
+    if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return; }
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/apply_mt_name`,{method:'POST',headers:H,body:JSON.stringify({p_token: ADMIN_TOKEN, p_old:oldName,p_mt:newName})});
+    const _adminRpcText = await res.clone().text();
+    if(_adminTokenUnauthorized(_adminRpcText)) return;
     if(!res.ok) throw new Error('HTTP '+res.status);
     const j = await res.json();
     try{ await loadPDBFromSupabase(); }catch(_){}
@@ -16973,7 +16980,7 @@ async function pdbApplyRename(oldName, newName){
     const pl=['قايمة الأصناف','كتالوج الباركود'];
     if(j.price_renamed) pl.push('الأسعار'); if(j.pricelists) pl.push('القوايم الاستثنائية'); if(j.promos) pl.push('العروض');
     return pl.join(' · ') + (j.sold ? ' (الصنف ليه حركة: الأسعار والقوايم فضلت بالاسم القديم ومربوطة بالجديد)' : '');
-  }catch(e){ console.error('[pdbApplyRename]', e); return null; }
+  }catch(e){ if(_adminTokenUnauthorized(e)) return; console.error('[pdbApplyRename]', e); return null; }
 }
 
 function deleteProdFromPDB(itemKeyStr){
@@ -16992,7 +16999,10 @@ function deleteProdFromPDB(itemKeyStr){
     await saveProductsToSupabase(PDB);
     try{
       const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Content-Type':'application/json'};
-      const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/product_delete_cascade`,{method:'POST',headers:H,body:JSON.stringify({p_name:snf})});
+      if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return; }
+      const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/product_delete_cascade`,{method:'POST',headers:H,body:JSON.stringify({p_token: ADMIN_TOKEN, p_name:snf})});
+      const _adminRpcText = await res.clone().text();
+      if(_adminTokenUnauthorized(_adminRpcText)) return;
       if(!res.ok) throw new Error('HTTP '+res.status);
       const j = await res.json();
       try{ await loadPDBFromSupabase(); }catch(_){}
@@ -17003,7 +17013,7 @@ function deleteProdFromPDB(itemKeyStr){
       const pl=['قايمة الأصناف'];
       if(j.price) pl.push('الأسعار'); if(j.pricelists) pl.push('القوايم الاستثنائية'); if(j.manual) pl.push(`أصناف العملاء (${j.manual})`); if(j.catalog) pl.push('كتالوج الباركود');
       showToast(`🗑️ اتحذف "${snf}" من: ${pl.join(' · ')}${j.moved?' — الصنف ليه حركة فالباركود والتاريخ فضلوا':''}`);
-    }catch(e){
+    }catch(e){ if(_adminTokenUnauthorized(e)) return;
       console.error('[deleteProdFromPDB cascade]', e);
       alert(`⚠️ "${snf}" اتشال من قايمة الأصناف بس — الحذف من الأسعار والقوايم والباركود ماتمّش. جرّب تاني أو ابعت لـ Claude.`);
     }
@@ -17926,6 +17936,11 @@ function showOk(id, msg){
 
 // ── كتابات users على السيرفر (admin_users_write) — التوكن في الذاكرة بس، مش localStorage ولا sessionStorage ──
 let ADMIN_TOKEN = null;
+function _adminTokenUnauthorized(value){
+  const msg=String((value&&value.message)||value||'');
+  if(msg.toLowerCase().includes('unauthorized')){ ADMIN_TOKEN=null; showToast('الجلسة انتهت، سجّل دخول تاني',6000); return true; }
+  return false;
+}
 const USERS_WRITE_KEYS = ['name','pass_hash','role','route','grp','user_type','level','groups','status','goal','supervisors','day_off','routes','branches','rep_type','emp_code','grps','fixed_branch','allow_backdate_invoice'];
 function usersRowClean(row){
   const out = {};
@@ -25342,11 +25357,14 @@ async function cleanDuplicateAttendance(){
 
     if(!confirm(`سيتم حذف ${toDelete.length} سجل مكرر. متأكد؟`)) return;
 
+    if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return; }
     const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/delete_attendance_ids`,{
       method:'POST',
       headers:{'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`},
-      body: JSON.stringify({ids: toDelete})
+      body: JSON.stringify({p_token: ADMIN_TOKEN, ids: toDelete})
     });
+    const _adminRpcText = await res.clone().text();
+    if(_adminTokenUnauthorized(_adminRpcText)) return;
     const result = await res.json();
 
     if(res.ok && result?.success){
@@ -25356,7 +25374,7 @@ async function cleanDuplicateAttendance(){
     } else {
       showToast('⚠️ شغّل delete_attendance_ids.sql في Supabase أولاً');
     }
-  }catch(e){
+  }catch(e){ if(_adminTokenUnauthorized(e)) return;
     showToast('خطأ: '+e.message);
   }finally{
     btn.disabled=false;
@@ -38702,7 +38720,10 @@ async function sciRenameItem(oldName){
     try{
       let merged=false, inv=0, j={};
       if(newName!==oldName){
-        const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/apply_mt_name`, {method:'POST', headers:H, body:JSON.stringify({p_old:oldName, p_mt:newName})});
+        if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return; }
+        const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/apply_mt_name`, {method:'POST', headers:H, body:JSON.stringify({p_token: ADMIN_TOKEN, p_old:oldName, p_mt:newName})});
+        const _adminRpcText = await res.clone().text();
+        if(_adminTokenUnauthorized(_adminRpcText)) return;
         if(!res.ok) throw new Error('HTTP '+res.status);
         j = await res.json(); merged=!!j.merged; inv=j.invoices||0;
         // 2/12/2026: الاسم ممكن يكون اتغير في الأسعار وقايمة الأصناف والقوايم الاستثنائية — نحدّث النسخ اللي في الذاكرة عشان أي حفظ بعد كده مايرجّعش الاسم القديم
@@ -38726,7 +38747,7 @@ async function sciRenameItem(oldName){
       alert(`تم التعديل ✅${inv?` (فواتير MT المتأثرة: ${inv})`:''}${merged?' — اندمج مع صنف موجود':''}${newName!==oldName?`\nالاسم اتغير في: ${places.join(' · ')}${soldNote}`:''}`);
       try{ _sciBarcodeIdx = null; if(typeof sciLoadItemAliasMap==='function') await sciLoadItemAliasMap(true); }catch(_){}
       await sciOnClientChange();
-    }catch(e){
+    }catch(e){ if(_adminTokenUnauthorized(e)) return;
       console.error('[sciRenameItem]', e);
       alert('حصل خطأ أثناء التعديل، حاول تاني');
     }
@@ -68112,7 +68133,8 @@ async function stmSavePeriod(i, clear){
 }
 async function stmDelUpload(id){
   if(!confirm('حذف الكشف ده وكل سطوره؟')) return;
-  try{ await srrRpc('stmt_delete_upload',{p_upload:id}); showToast('اتحذف'); stmLoad(); }catch(e){ showToast('❌ '+e.message); }
+  if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني', 6000); return; }
+  try{ const _adminRpcResult = await srrRpc('stmt_delete_upload',{p_token: ADMIN_TOKEN, p_upload:id}); if(_adminTokenUnauthorized(JSON.stringify(_adminRpcResult))) return; showToast('اتحذف'); stmLoad(); }catch(e){ if(_adminTokenUnauthorized(e)) return; showToast('❌ '+e.message); }
 }
 // ── الرفع ──
 function stmPick(){ const f=document.getElementById('stm-file'); if(f){ f.value=''; f.click(); } }
