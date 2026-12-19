@@ -8080,6 +8080,10 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
           </div>
           <div id="poc-status" style="display:none;border-radius:10px;padding:8px 11px;font-size:12px;line-height:1.8;margin-bottom:10px"></div>
           <div id="poc-root">
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:0 0 10px;padding:7px 11px;background:#FBF6EC;border:1px solid #E8DCC8;border-radius:10px">
+              <button class="poc-btn2" id="poc-new-top" onclick="pocNewOrder()" style="font-weight:800">➕ أمر جديد</button>
+              <span style="font-size:11px;color:#8B6F47">يفضّي التاب لأمر جديد — من غير ما يعيد تحميل المراجع</span>
+            </div>
             <details class="poc-card" id="poc-gemini-card" style="padding:0">
               <summary style="cursor:pointer;padding:10px 12px;font-size:13px;font-weight:800;color:#731E2E">📋 طلب Gemini (انسخه وابعته مع ملف الأمر)</summary>
               <div style="padding:0 12px 12px">
@@ -75184,6 +75188,7 @@ function pocCheckAll(){
 
 function pocRenderOrder(){
   var o=POC.order;
+  if(o&&o.rows&&o.rows.length) pocRepairRows();
   pocSetInput('poc-f-no',o?o.no:'');
   pocSetInput('poc-f-date',o?o.date:'');
   pocSetInput('poc-f-dl',o?o.deadline:'');
@@ -75235,6 +75240,46 @@ function pocRenderCheck(){
   box.innerHTML=html;
   pocRenderRunBtn();
 }
+/* ── تصليح الباركود اللي فيه «?» من كتالوج الأصناف ── */
+function pocBcPat(v){ return pocBc(v).replace(/\u061F/g,'?'); }
+function pocBcCands(pat){
+  var idx=POC.idx, out=[];
+  if(!idx||!idx.codes||pat.indexOf('?')<0) return out;
+  var rx=new RegExp('^'+pat.replace(/[.*+?^${}()|[\]\\]/g,'\\$&').replace(/\\\?/g,'\\d')+'$');
+  idx.codes.forEach(function(c){ if(rx.test(c)) out.push(c); });
+  return out;
+}
+function pocRepairRows(){
+  var o=POC.order; if(!o||!o.rows) return;
+  if(!POC.idx){ if(!POC.loading) pocLoadRefs(false); return; }
+  o.rows.forEach(function(r){
+    if(!r) return;
+    var raw=pocBc(r.barcode), pat=pocBcPat(raw);
+    if(pat.indexOf('?')<0){
+      if(r.fix && !(r.fix.state==='single' && pocBc(r.barcode)===pocBc(r.fix.code))) delete r.fix;
+      return;
+    }
+    if(r.fix && r.fix.pat===pat && r.fix.state!=='none') return;
+    var cands=pocBcCands(pat);
+    if(cands.length===1){
+      r.fix={pat:pat,from:raw,state:'single',code:cands[0]};
+      r.barcode=cands[0];
+    } else if(cands.length>=2 && cands.length<=8){
+      r.fix={pat:pat,from:raw,state:'multi',list:cands.slice()};
+    } else {
+      r.fix={pat:pat,from:raw,state:'none',n:cands.length};
+    }
+  });
+}
+function pocPickBc(i,code){
+  var o=POC.order; if(!o||!o.rows[i]||!code) return;
+  var r=o.rows[i], from=(r.fix&&r.fix.from)||pocBc(r.barcode);
+  r.barcode=String(code).replace(/\s+/g,'');
+  r.fix={pat:pocBcPat(from),from:from,state:'single',code:r.barcode,picked:true};
+  POC.result=null;
+  pocRenderOrder(); pocRenderPeriod(); pocRenderResults();
+}
+
 function pocRenderRows(){
   var host=pocEl('poc-order-rows'); if(!host) return;
   var o=POC.order;
@@ -75249,14 +75294,28 @@ function pocRenderRows(){
     else if(!(q>0)) why='الكمية صفر';
     else if(Math.abs(q-Math.round(q))>1e-9) why='الكمية مش رقم صحيح';
     else if(!(p>0)) why='السعر صفر';
-    var bcStyle=why?' style="border:2px solid #B71C1C;background:#FFF5F5"':'';
-    return '<tr'+(why?' style="background:#FDECEC"':'')+'><td>'+(i+1)+'</td>'
+    var fx=r.fix||null, fixed=!!(fx&&fx.state==='single');
+    var bcStyle=fixed?' style="border:2px solid #E0A800;background:#FFF8DC"':(why?' style="border:2px solid #B71C1C;background:#FFF5F5"':'');
+    var rowBg=fixed?'#FFFBEA':(why?'#FDECEC':'');
+    var noteHtml;
+    if(fixed){
+      noteHtml='<span style="color:#8A5300;font-weight:800">تصليح من الكتالوج — راجع</span>'
+        +(fx.from&&fx.from!==pocBc(r.barcode)?'<div style="color:#8B6F47;font-size:10px">الأصل: <span dir="ltr" style="display:inline-block">'+pocEsc(fx.from)+'</span></div>':'');
+    } else if(fx&&fx.state==='multi'){
+      noteHtml='<select class="poc-cell" onchange="pocPickBc('+i+',this.value)" style="min-width:200px;border:2px solid #E0A800;background:#FFFDF0">'
+        +'<option value="">اختار من الكتالوج ('+fx.list.length+')</option>'
+        +fx.list.map(function(c){ return '<option value="'+pocEsc(c)+'">'+pocEsc(c)+' — '+pocEsc((POC.idx&&POC.idx.nameOfCode&&POC.idx.nameOfCode(c))||'')+'</option>'; }).join('')
+        +'</select>';
+    } else {
+      noteHtml='<span style="color:#B71C1C;font-size:10.5px;font-weight:800">'+pocEsc(why)+'</span>';
+    }
+    return '<tr'+(rowBg?' style="background:'+rowBg+'"':'')+'><td>'+(i+1)+'</td>'
       +'<td><input class="poc-cell poc-cell-bc" dir="ltr"'+bcStyle+' type="text" value="'+pocEsc(r.barcode)+'" onchange="pocCell('+i+',\'barcode\',this.value)"></td>'
       +'<td><input class="poc-cell" type="text" inputmode="decimal" value="'+pocEsc(r.qty)+'" onchange="pocCell('+i+',\'qty\',this.value)"></td>'
       +'<td><input class="poc-cell" type="text" inputmode="decimal" value="'+pocEsc(r.price)+'" onchange="pocCell('+i+',\'price\',this.value)"></td>'
       +'<td><input class="poc-cell" type="text" inputmode="decimal" value="'+pocEsc(r.total)+'" onchange="pocCell('+i+',\'total\',this.value)"></td>'
       +'<td class="poc-nm">'+(!POC.idx?'—':(POC.idx.nameOfCode(POC_CORE.digits(r.barcode))||'<span style="color:#B71C1C">مش في الكتالوج</span>'))+'</td>'
-      +'<td style="color:#B71C1C;font-size:10.5px;font-weight:800">'+pocEsc(why)+'</td>'
+      +'<td style="font-size:10.5px">'+noteHtml+'</td>'
       +'<td><b style="color:#B71C1C;cursor:pointer" onclick="pocDelRow('+i+')">✕</b></td></tr>';
   }).join('');
   host.innerHTML='<details'+(POC.openRows?' open':'')+' style="margin-top:8px"><summary style="cursor:pointer;font-size:12px;font-weight:800;color:#5C4A2A">السطور المقروءة ('+o.rows.length+') — راجع أو عدّل أي خانة</summary>'
@@ -75328,6 +75387,33 @@ function pocRenderRunBtn(){
   pocHint(why);
 }
 
+/* ══ أمر جديد: يصفّر الأمر والملفات والنتيجة والفرع — المراجع المحمّلة تفضل زي ما هي ══ */
+function pocNewOrder(){
+  var o=POC.order;
+  var saved=!!(typeof POC_SAVE!=='undefined' && POC_SAVE.saved && o && String(POC_SAVE.saved.po_no)===String(o.no));
+  if(POC.result && !saved){
+    if(!confirm('في نتيجة لسه ما اتحفظتش — تمسحها؟')) return;
+  }
+  POC.order=null; POC.parsed=null; POC.result=null;
+  POC.excluded={}; POC.added={}; POC.openRows=false; POC.data=null;
+  POC.pdfMeta=null; POC.afterDays=2; POC.mtPickerOpen=false;
+  POC.clientName=''; POC.branch=null; pocSetMtSite('','');
+  POC.period={from:'',to:''};
+  var ta=pocEl('poc-paste'); if(ta) ta.value='';
+  ['poc-xls','poc-pdf'].forEach(function(id){ var f=pocEl(id); if(f){ try{ f.value=''; }catch(e){} } });
+  pocFileName(''); pocFileInfo(''); pocFileProg('');
+  pocPdfName(''); pocPdfProg(''); pocPdfBranch('');
+  var st=pocEl('poc-status'); if(st){ st.innerHTML=''; st.style.display='none'; }
+  var res=pocEl('poc-results'); if(res) res.innerHTML='';
+  if(typeof pocSaveReset==='function') pocSaveReset(); else pocSaveBox('');
+  pocRenderClients(); pocRenderBranches(); pocRenderMtLine();
+  pocRenderOrder(); pocRenderPeriod(); pocRenderResults(); pocRenderRunBtn();
+  try{
+    var panel=pocEl('panel-po-compare');
+    if(panel && panel.scrollIntoView) panel.scrollIntoView({behavior:'smooth',block:'start'});
+    else window.scrollTo(0,0);
+  }catch(e){ try{ window.scrollTo(0,0); }catch(e2){} }
+}
 function pocInit(){
   if(!pocEl('poc-root')) return;
   pocPdfProg(''); pocPdfBranch(''); pocFileProg(''); pocFileInfo('');
@@ -75343,7 +75429,7 @@ function pocInit(){
 }
 
 /* ══ طلب Gemini: نص ثابت في الكود — يتنسخ ويتلزق في Gemini مع ملف الأمر ══ */
-const POC_GEMINI_PROMPT = "اقرأ أمر التوريد المرفق (الصفحات ممكن تكون مقلوبة 90 درجة) واطلعلي ملف Excel (.xlsx) بالشكل ده بالظبط، من غير أي إضافات:\n\nالورقة الأولى اسمها: ORDER\nعمودين: A = الحقل، B = القيمة. الصفوف بالترتيب ده:\nPO_NO | رقم الأمر\nORDER_DATE | تاريخ الأمر بصيغة YYYY-MM-DD\nDEADLINE | تاريخ الـ DEADLINE بصيغة YYYY-MM-DD\nBRANCH_TEXT | اسم الفرع زي ما هو مكتوب في الأمر\nPRINTED_QTY | إجمالي الكميات المكتوب في الأمر (رقم) — لو مش موجود سيبه فاضي\nPRINTED_TOTAL | إجمالي الأمر قبل الضريبة المكتوب في الأمر (رقم) — لو مش موجود سيبه فاضي\n\nالورقة التانية اسمها: ITEMS\nالصف الأول عناوين بالإنجليزي بالظبط: Barcode | Qty | Unit_Price | Line_Total\nوبعدها صف لكل صنف، من غير أي صفوف فاضية وبدون صف إجمالي.\n- Barcode: كل الباركود كامل (12 أو 13 رقم)، ومخزّن كنص (Text) مش رقم، من غير 6.22E+12 ولا مسافات. اتأكد منه رقم رقم. لو مش واضح اكتب ? مكان الرقم، متخمنش.\n- Qty: الكمية المطلوبة (رقم صحيح).\n- Unit_Price: سعر الوحدة قبل الضريبة (رقم).\n- Line_Total: إجمالي الصنف قبل الضريبة زي ما هو مكتوب في الأمر (رقم).\n\nقواعد:\n- قيم رقمية فقط، من غير formulas ومن غير تنسيق عملة ولا فواصل آلاف.\n- مفيش أسماء أصناف ولا أعمدة تانية.\n- متحسبش حاجة بنفسك، انقل المكتوب بس.\n- في الرد (غير الملف) اكتب سطر واحد: عدد الأصناف، ومجموع الكميات، ومجموع Line_Total.";
+const POC_GEMINI_PROMPT = "اقرأ أمر التوريد المرفق (الصفحات ممكن تكون مقلوبة 90 درجة) واطلعلي ملف Excel (.xlsx) بالشكل ده بالظبط، من غير أي إضافات:\n\nالورقة الأولى اسمها: ORDER\nعمودين: A = الحقل، B = القيمة. الصفوف بالترتيب ده:\nPO_NO | رقم الأمر\nORDER_DATE | تاريخ الأمر بصيغة YYYY-MM-DD\nDEADLINE | تاريخ الـ DEADLINE بصيغة YYYY-MM-DD\nBRANCH_TEXT | اسم الفرع زي ما هو مكتوب في الأمر\nPRINTED_QTY | إجمالي الكميات المكتوب في الأمر (رقم) — لو مش موجود سيبه فاضي\nPRINTED_TOTAL | إجمالي الأمر قبل الضريبة المكتوب في الأمر (رقم) — لو مش موجود سيبه فاضي\n\nالورقة التانية اسمها: ITEMS\nالصف الأول عناوين بالإنجليزي بالظبط: Barcode | Qty | Unit_Price | Line_Total\nوبعدها صف لكل صنف، من غير أي صفوف فاضية وبدون صف إجمالي.\n- Barcode: كل الباركود كامل (13 رقم، وباركودات الطحان بتبدأ بـ 6224)، ومخزّن كنص (Text) مش رقم، من غير 6.22E+12 ولا مسافات. اقرأه رقم رقم، وكبّر الصفحة على الباركود لو لازم، وراجع كل باركود مرتين. لو رقم لسه مش واضح بعد التكبير اكتب ? مكانه بس، ومتخمنش أبداً.\n- Qty: الكمية المطلوبة (رقم صحيح).\n- Unit_Price: سعر الوحدة قبل الضريبة (رقم).\n- Line_Total: إجمالي الصنف قبل الضريبة زي ما هو مكتوب في الأمر (رقم).\n\nقواعد:\n- قيم رقمية فقط، من غير formulas ومن غير تنسيق عملة ولا فواصل آلاف.\n- مفيش أسماء أصناف ولا أعمدة تانية.\n- متحسبش حاجة بنفسك، انقل المكتوب بس.\n- في الرد (غير الملف) اكتب سطر واحد: عدد الأصناف، ومجموع الكميات، ومجموع Line_Total. وفي سطر تاني أرقام الصفوف اللي فيها ? (أو اكتب: مفيش).";
 
 function pocGeminiFill(){
   var t=pocEl('poc-gemini-text');
@@ -75784,6 +75870,9 @@ function pocRemoveAdded(key){ delete POC.added[key]; pocRecompute(); }
 function pocToggleMore(){ POC.showMore=!POC.showMore; pocRenderResults(); }
 
 function pocR2(v){ var n=Number(v); return isFinite(n)?Math.round(n*100)/100:0; }
+/* مبلغ بقرشين دايماً (للـ PDF/Excel) — الكميات بتتكتب أعداد صحيحة بـpocFmt(v,0) */
+function pocFmt2(v){ var n=Number(v); if(!isFinite(n)) return '0.00';
+  return n.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}); }
 
 function pocRenderResults(){
   var host=pocEl('poc-results'); if(!host) return;
@@ -76004,7 +76093,7 @@ async function pocExportExcel(){
         row.getCell(1).value=nm; row.getCell(1).alignment={horizontal:'right',vertical:'middle',wrapText:true,readingOrder:'rtl'};
         row.getCell(1).font={name:'Cairo',size:10,color:{argb:C.k}};
         row.getCell(2).value=pocR2(i.short); row.getCell(3).value=pocR2(i.price); row.getCell(4).value=pocR2(i.shortValue);
-        [2,3,4].forEach(function(ci){ var x=row.getCell(ci); x.numFmt='#,##0.00'; x.alignment={horizontal:'center',vertical:'middle'};
+        [2,3,4].forEach(function(ci){ var x=row.getCell(ci); x.numFmt=(ci===2?'#,##0':'#,##0.00'); x.alignment={horizontal:'center',vertical:'middle'};
           x.font={name:'Cairo',size:10,color:{argb:ci===4?C.dn:C.k},bold:ci===4}; });
         for(var ci=1;ci<=4;ci++) box(row.getCell(ci));
         row.height=(i.status==='partial'?46:30); r++;
@@ -76020,7 +76109,7 @@ async function pocExportExcel(){
     }
 
     /* ── أوراق التفاصيل (زي الأول) ── */
-    function sheet(name,title,head,rows,widths){
+    function sheet(name,title,head,rows,widths,fmts){
       var w=wb.addWorksheet(name,{views:[{rightToLeft:true,state:'frozen',ySplit:6}],pageSetup:{orientation:'landscape',fitToPage:true,fitToWidth:1,fitToHeight:0,paperSize:9}}), nc=head.length;
       w.columns=widths.map(function(x){ return {width:x}; });
       w.getRow(1).height=44; band(w,1,nc,'',C.c,{name:'Cairo'});
@@ -76032,13 +76121,14 @@ async function pocExportExcel(){
       if(imgId!=null) w.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
       headRow(w,6,head);
       rows.forEach(function(rw,i){
-        var row=w.addRow(rw.v);
+        var row=w.getRow(6+1+i);
+        rw.v.forEach(function(v,ci){ row.getCell(ci+1).value=v; });
         row.eachCell({includeEmpty:true},function(x,ci){
           x.fill={type:'pattern',pattern:'solid',fgColor:{argb:(rw.t?C.g:(i%2?C.a:C.w))}};
           x.font={name:'Cairo',bold:!!rw.t,size:10.5,color:{argb:rw.red?C.dn:C.k}};
           x.alignment={horizontal:ci<=2?'right':'center',vertical:'middle'};
           box(x);
-          if(typeof x.value==='number') x.numFmt='#,##0.00';
+          if(typeof x.value==='number') x.numFmt=(fmts&&fmts[ci-1])||'#,##0.00';
         });
       });
       return w;
@@ -76046,19 +76136,19 @@ async function pocExportExcel(){
     sheet('المتسلم والناقص','كل صنف في الأمر',['الباركود','الصنف','المطلوب','المتسلم','الناقص','سعر الأمر','قيمة الناقص'],
       R.items.map(function(i){ return {v:[i.barcode,i.name||'',pocR2(i.required),pocR2(i.received),pocR2(i.short),pocR2(i.price),pocR2(i.shortValue)],red:i.short>0}; })
         .concat([{v:['','الإجمالي',pocR2(c.requiredQty),pocR2(c.receivedQty),pocR2(c.shortQty),'',pocR2(c.shortValue)],t:1}]),
-      [18,44,11,11,11,12,14]);
+      [18,44,11,11,11,12,14],['','','#,##0','#,##0','#,##0','#,##0.00','#,##0.00']);
     sheet('اتسلم وليس في الأمر','باركود في الفواتير مش في الأمر',['الباركود','الصنف','الكمية','القيمة'],
       R.extras.map(function(e){ return {v:[e.barcode,e.name||'',pocR2(e.qty),pocR2(e.value)]}; })
         .concat([{v:['','الإجمالي',pocR2(c.extraQty),pocR2(R.extras.reduce(function(a,x){ return a+x.value; },0))],t:1}]),
-      [18,44,12,14]);
+      [18,44,12,14],['','','#,##0','#,##0.00']);
     sheet('أكتر من المطلوب','اتسلم أكتر من المطلوب',['الباركود','الصنف','المطلوب','المتسلم','الزيادة','قيمة الزيادة'],
-      R.over.map(function(e){ return {v:[e.barcode,e.name||'',pocR2(e.required),pocR2(e.received),pocR2(e.extra),pocR2(e.extraValue)]}; }),[18,44,11,11,11,14]);
+      R.over.map(function(e){ return {v:[e.barcode,e.name||'',pocR2(e.required),pocR2(e.received),pocR2(e.extra),pocR2(e.extraValue)]}; }),[18,44,11,11,11,14],['','','#,##0','#,##0','#,##0','#,##0.00']);
     sheet('غير مربوط','سطور مش مربوطة بباركود — مش محسوبة',['المصدر','الفاتورة','التاريخ','اسم الصنف','الكمية','القيمة','السبب'],
       R.unlinked.concat(R.suspicious).map(function(l){ return {v:[l.source,l.invoice,l.date,l.name,pocR2(l.qty),pocR2(l.total),l.suspicious?(l.why||'مشبوه'):'باركود مش معروف'],red:1}; }),
-      [10,16,12,44,10,12,26]);
+      [10,16,12,44,10,12,26],['','','','','#,##0','#,##0.00','']);
     sheet('الفواتير المحسوبة','الفواتير اللي اتحسبت',['رقم الفاتورة','التاريخ','المصدر','السطور','القيمة'],
       R.counted.map(function(inv){ return {v:[inv.no,inv.date,inv.source,inv.lines.length,pocR2(inv.value)]}; })
-        .concat([{v:['','','','',pocR2(c.countedValue)],t:1}]),[18,12,10,10,14]);
+        .concat([{v:['','','','',pocR2(c.countedValue)],t:1}]),[18,12,10,10,14],['','','','#,##0','#,##0.00']);
 
     var buf=await wb.xlsx.writeBuffer();
     var blob=new Blob([buf],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
@@ -76080,9 +76170,9 @@ function pocPdfCardsCmp(c){
     +'<div style="font-size:24px;font-weight:900;color:'+(bad?'#B71C1C':'#2C1F0A')+'">'+pocEsc(v)+'</div>'
     +'<div style="font-size:10px;color:#8B6F47">'+pocEsc(s||'')+'</div></div>'; };
   return '<div style="display:flex;gap:8px;margin:10px 0">'
-    +card('قيمة الأوردر',pocFmt(c.orderValue),pocFmt(c.requiredQty,0)+' وحدة مطلوبة',false)
-    +card('قيمة اللي اتسلم',pocFmt(c.receivedValue),pocFmt(c.receivedQty,0)+' وحدة · بسعر الأمر',false)
-    +card('فاقد البيع',pocFmt(c.shortValue),pocFmt(c.shortRatio*100,2)+'% من قيمة الأوردر',true)+'</div>'
+    +card('قيمة الأوردر',pocFmt2(c.orderValue),pocFmt(c.requiredQty,0)+' وحدة مطلوبة',false)
+    +card('قيمة اللي اتسلم',pocFmt2(c.receivedValue),pocFmt(c.receivedQty,0)+' وحدة · بسعر الأمر',false)
+    +card('فاقد البيع',pocFmt2(c.shortValue),pocFmt(c.shortRatio*100,2)+'% من قيمة الأوردر',true)+'</div>'
     +'<div style="font-size:11px;color:#5C4A2A;font-weight:700;margin:-4px 0 8px">الوحدات: مطلوبة '+pocFmt(c.requiredQty,0)+' · المتسلمة '+pocFmt(c.receivedQty,0)+' · الناقصة '+pocFmt(c.shortQty,0)+'</div>';
 }
 async function pocExportPdf(){
@@ -76097,9 +76187,9 @@ async function pocExportPdf(){
     var rows=shorts.map(function(i){
       var subs=[String(i.barcode)];
       if(i.status==='partial') subs.push('من '+pocFmt(i.required,0)+' — اتسلم '+pocFmt(i.received,0));
-      return [{v:i.name||'—',sub:subs},pocFmt(i.short,0),pocFmt(i.price),pocFmt(i.shortValue)];
+      return [{v:i.name||'—',sub:subs},pocFmt(i.short,0),pocFmt2(i.price),pocFmt2(i.shortValue)];
     });
-    var foot=['الإجمالي',pocFmt(c.shortQty,0),'',pocFmt(c.shortValue)];
+    var foot=['الإجمالي',pocFmt(c.shortQty,0),'',pocFmt2(c.shortValue)];
     var head=['الصنف','الكمية','السعر','الإجمالي'], widths=[420,110,120,140];
     var pages=[], per=11, i;
     if(!rows.length){
@@ -76813,7 +76903,7 @@ async function pocReportExcel(){
       row.getCell(3).value=pocR2(pi.price);
       row.getCell(3).numFmt=pi.star?'#,##0.00" *"':'#,##0.00';
       row.getCell(4).value=pocR2(pi.value);
-      [2,3,4].forEach(function(ci){ var x=row.getCell(ci); if(ci!==3) x.numFmt='#,##0.00';
+      [2,3,4].forEach(function(ci){ var x=row.getCell(ci); if(ci===2) x.numFmt='#,##0'; else if(ci===4) x.numFmt='#,##0.00';
         x.alignment={horizontal:'center',vertical:'middle'};
         x.font={name:'Cairo',size:10,bold:ci===4,color:{argb:ci===4?C.dn:C.k}}; });
       for(var ci=1;ci<=4;ci++) box(row.getCell(ci));
@@ -76838,7 +76928,7 @@ async function pocReportExcel(){
     }
 
     /* ── أوراق التفاصيل ── */
-    function sheet(name,title,head,rows,widths){
+    function sheet(name,title,head,rows,widths,fmts){
       var w=wb.addWorksheet(name,{views:[{rightToLeft:true,state:'frozen',ySplit:6}],pageSetup:{orientation:'landscape',fitToPage:true,fitToWidth:1,fitToHeight:0,paperSize:9}}), nc=head.length;
       w.columns=widths.map(function(x){ return {width:x}; });
       w.getRow(1).height=44; band(w,1,nc,'',C.c,{name:'Cairo'});
@@ -76850,13 +76940,14 @@ async function pocReportExcel(){
       if(imgId!=null) w.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
       headRow(w,6,head);
       rows.forEach(function(rw,i){
-        var row=w.addRow(rw.v);
+        var row=w.getRow(6+1+i);
+        rw.v.forEach(function(v,ci){ row.getCell(ci+1).value=v; });
         row.eachCell({includeEmpty:true},function(x,ci){
           x.fill={type:'pattern',pattern:'solid',fgColor:{argb:(rw.t?C.g:(i%2?C.a:C.w))}};
           x.font={name:'Cairo',bold:!!rw.t,size:10.5,color:{argb:rw.red?C.dn:C.k}};
           x.alignment={horizontal:ci<=2?'right':'center',vertical:'middle'};
           box(x);
-          if(typeof x.value==='number') x.numFmt='#,##0.00';
+          if(typeof x.value==='number') x.numFmt=(fmts&&fmts[ci-1])||'#,##0.00';
         });
       });
       return w;
@@ -76865,11 +76956,11 @@ async function pocReportExcel(){
       brs.map(function(b){ var pv=pocNumOf(b.po_value), sv=pocNumOf(b.short_value);
         return {v:[b.branch_name||'',pocNumOf(b.orders),pocNumOf(b.short_items),pocR2(b.short_qty),pocR2(sv),pocR2(pv),pv?sv/pv:0]}; })
         .concat([{v:['الإجمالي',pocNumOf(T.orders),pocNumOf(T.short_items),pocR2(T.short_qty),pocR2(shortVal),pocR2(poValue),poValue?shortVal/poValue:0],t:1}]),
-      [34,12,12,14,14,14,12]);
+      [34,12,12,14,14,14,12],['','#,##0','#,##0','#,##0','#,##0.00','#,##0.00','0.00%']);
     var det=[];
     items.forEach(function(it){ (Array.isArray(it.detail)?it.detail:[]).forEach(function(d){
       det.push({v:[it.item_name||'',String(it.barcode||''),d.branch_name||'',String(d.po_no||''),pocR2(d.short_qty),pocR2(d.short_value)]}); }); });
-    if(det.length) sheet('تفاصيل الفروع','كل صنف في كل فرع',['الصنف','الباركود','الفرع','رقم الأمر','الناقص (وحدة)','القيمة'],det,[46,18,30,14,14,14]);
+    if(det.length) sheet('تفاصيل الفروع','كل صنف في كل فرع',['الصنف','الباركود','الفرع','رقم الأمر','الناقص (وحدة)','القيمة'],det,[46,18,30,14,14,14],['','','','','#,##0','#,##0.00']);
 
     var buf=await wb.xlsx.writeBuffer();
     var blob=new Blob([buf],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
@@ -76942,9 +77033,9 @@ function pocPdfCards(T,poValue,shortVal,ratio){
     +'<div style="font-size:24px;font-weight:900;color:'+(bad?'#B71C1C':'#2C1F0A')+'">'+pocEsc(v)+'</div>'
     +'<div style="font-size:10px;color:#8B6F47">'+pocEsc(s||'')+'</div></div>'; };
   return '<div style="display:flex;gap:8px;margin:10px 0">'
-    +card('قيمة الأوردرات',pocFmt(poValue),pocFmt(pocNumOf(T.orders),0)+' أمر',false)
-    +card('قيمة اللي اتسلم',pocFmt(delivered),'الأوردرات − فاقد البيع',false)
-    +card('فاقد البيع',pocFmt(shortVal),pocFmt(ratio,2)+'% من قيمة الأوردرات',true)+'</div>';
+    +card('قيمة الأوردرات',pocFmt2(poValue),pocFmt(pocNumOf(T.orders),0)+' أمر',false)
+    +card('قيمة اللي اتسلم',pocFmt2(delivered),'الأوردرات − فاقد البيع',false)
+    +card('فاقد البيع',pocFmt2(shortVal),pocFmt(ratio,2)+'% من قيمة الأوردرات',true)+'</div>';
 }
 /* ── رأس PDF لتقرير الفاقد: الفروع + المدة ── */
 function pocPdfRptHead(hi){
@@ -76973,10 +77064,10 @@ async function pocReportPdf(){
         if(!seen[pr]){ seen[pr]=1; n++; if(n>1) star=true; }
       });
       var price=q?Math.round(v/q*100)/100:0;
-      return [{v:it.item_name||'—',sub:[String(it.barcode||'')]},pocFmt(q,0),pocFmt(price)+(star?' *':''),pocFmt(v)];
+      return [{v:it.item_name||'—',sub:[String(it.barcode||'')]},pocFmt(q,0),pocFmt2(price)+(star?' *':''),pocFmt2(v)];
     });
     var anyStar=rows.some(function(r){ return String(r[2]).indexOf('*')>=0; });
-    var foot=['الإجمالي',pocFmt(pocNumOf(T.short_qty),0),'',pocFmt(shortVal)];
+    var foot=['الإجمالي',pocFmt(pocNumOf(T.short_qty),0),'',pocFmt2(shortVal)];
     var head=['الصنف','الكمية','السعر','الإجمالي'], widths=[420,110,120,140];
     var pages=[], per=11, i;
     if(!rows.length){
@@ -77006,6 +77097,20 @@ async function pocReportPdf(){
     pocMsg('err','❌ تصدير الـ PDF فشل: '+pocEsc(e&&e.message||e));
   }
 }
+/* زرار «أمر جديد» جوه مربع الحفظ بعد النجاح — من غير أي لمس لمنطق الحفظ */
+(function(){
+  var _pocSaveBox = pocSaveBox;
+  pocSaveBox=function(html){
+    var h=String(html==null?'':html);
+    if(h.indexOf('✅ اتحفظ')>=0 && h.indexOf('pocNewOrder()')<0){
+      var btn='<button class="poc-btn2" onclick="pocNewOrder()">➕ أمر جديد</button>';
+      var anchor='<button class="poc-btn2" onclick="pocSaveBox(\'\')">تمام</button>';
+      if(h.indexOf(anchor)>=0) h=h.replace(anchor,anchor+btn);
+      else h=h.replace(/<\/div><\/div>$/,'')+btn+'</div></div>';
+    }
+    return _pocSaveBox(h);
+  };
+})();
 /*POC_REPORT_END*/
 
 </script>
