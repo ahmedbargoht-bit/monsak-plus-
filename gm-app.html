@@ -74766,7 +74766,7 @@ var POC = {
   customers:[], branchesByClient:{},
   clientName:'', branch:null,
   mtSites:[], mtSitesAnchor:'', mtSitesLoading:false, mtSite:'', mtSiteHow:'', mtPickerOpen:false,
-  order:null, parsed:null, period:{from:'',to:''}, afterDays:2,
+  order:null, parsed:null, period:{from:'',to:''}, afterDays:0, deliveryDay:'', dayBusy:false, dayWarn:false,
   excluded:{}, added:{}, result:null, showMore:false,
   ptimer:null, pdfBusy:false, pdfMeta:null, openRows:false
 };
@@ -74947,6 +74947,7 @@ function pocSetBranch(id){
   pocRenderMtLine();
   pocRenderRunBtn();
   pocRenderResults();
+  if(POC.order&&POC.order.date&&!POC.dayBusy) pocFindDeliveryDay();
 }
 
 /* ══ اقتراح اسم MT: توحيد الاسمين (ى=ي · ة=ه · أإآ=ا · شيل الرموز) ══ */
@@ -75031,7 +75032,10 @@ async function pocLoadMtSites(force){
   }
 }
 
-function pocSetMtSite(site,how){ POC.mtSite=site||''; POC.mtSiteHow=how||''; }
+function pocSetMtSite(site,how){
+  POC.mtSite=site||''; POC.mtSiteHow=how||'';
+  if(POC.order&&POC.order.date&&POC.branch&&!POC.dayBusy) pocFindDeliveryDay();
+}
 function pocRenderMtLine(){
   var box=pocEl('poc-mt-line'); if(!box) return;
   if(!POC.branch){ box.innerHTML=''; pocRenderMtPicker(); return; }
@@ -75149,9 +75153,10 @@ function pocApplyParsed(parsed, source, quiet){
     printedValue:(parsed.printedValue!=null?parsed.printedValue:(prev.printedValue==null?null:prev.printedValue)),
     rows:fixed.rows, notes:fixed.notes||[], skipped:parsed.skipped||0
   };
-  if(POC.order.date){ POC.period.from=POC.order.date; POC.period.to=POC_CORE.addDays(POC.order.deadline||POC.order.date,POC.afterDays); }
+  POC.deliveryDay=''; POC.period={from:'',to:''}; POC.afterDays=0;
   POC.excluded={}; POC.added={}; POC.result=null;
   pocRenderOrder(); pocRenderPeriod(); pocRenderResults();
+  if(POC.order.date&&POC.branch) pocFindDeliveryDay();
   var n=POC.order.rows.length;
   if(!quiet) pocMsg('ok','✅ اقرأت '+n+' صنف من '+pocEsc(source)+(POC.order.skipped?' — '+POC.order.skipped+' سطر اتجاهل':'')+' — راجع الفحوصات تحت قبل «قارن»');
 }
@@ -75227,7 +75232,7 @@ function pocRenderCheck(){
   var v=pocCheckAll();
   var html='<div style="font-size:12px;line-height:1.9;margin-top:8px">';
   if(o.notes&&o.notes.length) html+='<div style="color:#8A5300">'+o.notes.map(function(n){ return '• '+pocEsc(n); }).join('<br>')+'</div>';
-  if(!o.date||!o.deadline) html+='<div style="color:#8A5300;font-weight:800">⚠️ حدّد تاريخ الأمر والـDEADLINE فوق — بيهم بيتحدد نطاق فواتير التطبيق.</div>';
+  if(!o.date) html+='<div style="color:#8A5300;font-weight:800">⚠️ حدّد تاريخ الأمر فوق — بيه بيتحدد يوم التسليم (آخر يوم فيه فواتير للفرع).</div>';
   if(o.date && o.date<'2026-01-01') html+='<div style="color:#B71C1C;font-weight:800">⚠️ تاريخ الأمر قبل 2026 — tamr_sales_items الحي فيه 2026 بس والأرشيف مش مقروء من التاب ده، فالمتسلم من MT هيطلع ناقص.</div>';
   var printed=(o.printedQty!=null||o.printedValue!=null);
   if(v.printedBad) html+='<div style="color:#B71C1C;font-weight:800">❌ القراءة مش مطابقة للمكتوب في الأمر — صحّح السطور لحد ما المجاميع تطابق المكتوب.</div>';
@@ -75338,14 +75343,14 @@ function pocDelRow(i){ if(!POC.order) return; POC.order.rows.splice(i,1); POC.re
 function pocSetOrderDate(v){
   if(!POC.order){ POC.order={source:'',no:'',date:v||'',deadline:'',printedQty:null,printedValue:null,rows:[],notes:[],skipped:0}; }
   POC.order.date=v||'';
-  if(v){ POC.period.from=v; POC.period.to=POC_CORE.addDays(POC.order.deadline||v,POC.afterDays); }
+  POC.deliveryDay=''; POC.period={from:'',to:''}; POC.afterDays=0; POC.result=null;
   pocRenderPeriod(); pocRenderRunBtn();
   pocLoadMtSites(false);           // أسماء MT بتتحدد من آخر 90 يوم قبل تاريخ الأمر
+  if(v&&POC.branch) pocFindDeliveryDay();
 }
 function pocSetDeadline(v){
   if(!POC.order){ POC.order={source:'',no:'',date:'',deadline:v||'',printedQty:null,printedValue:null,rows:[],notes:[],skipped:0}; }
-  POC.order.deadline=v||'';
-  if(POC.order.date){ POC.period.to=POC_CORE.addDays(POC.order.deadline||POC.order.date,POC.afterDays); }
+  POC.order.deadline=v||'';   // الـDEADLINE بيتقرا وبيتحفظ زي ما هو — مش داخل في أي حساب
   pocRenderPeriod(); pocRenderRunBtn();
 }
 function pocSetAfterDays(v){
@@ -75354,36 +75359,106 @@ function pocSetAfterDays(v){
   pocRenderPeriod(); pocRenderRunBtn();
 }
 
-/* ── سطر الفترة (المحرّر نفسه جوه «تفاصيل أكتر») ── */
+/* ══ يوم التسليم: آخر يوم فيه فواتير للفرع (>= تاريخ الأمر و<= النهارده) ══ */
+function pocTodayIso(){
+  var d=new Date();
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+/* نفس قاعدة التغطية: MT لحد mtLast، وفواتير التطبيق في أيام > mtLast بس */
+function pocDayFromRows(mtRows, appRows, mtLast){
+  var days={};
+  (mtRows||[]).forEach(function(r){ var d=POC_CORE.date10(r&&r.invoice_date); if(d&&(!mtLast||d<=mtLast)) days[d]=1; });
+  (appRows||[]).forEach(function(r){ var d=POC_CORE.date10(r&&r.delivery_date); if(d&&(!mtLast||d>mtLast)) days[d]=1; });
+  var list=Object.keys(days).sort();
+  return list.length?list[list.length-1]:'';
+}
+/* تنبيه «أكتر من أمر في نفس اليوم»: أمر محفوظ تاني لنفس الفرع بدأ قبل اليوم ده */
+function pocDayMultiOrder(day){
+  if(!day||!POCR.orders||!POCR.orders.length) return false;
+  var me=(POC.order&&String(POC.order.no))||'';
+  return POCR.orders.some(function(o){
+    if(!o||String(o.po_no||'')===me) return false;
+    if(String(o.branch_id||'')!==String(POC.branch&&POC.branch.id)) return false;
+    var d=POC_CORE.date10(o.order_date);
+    return !!d && d<=day;
+  });
+}
+async function pocFindDeliveryDay(manual){
+  if(POC.dayBusy) return;
+  if(!POC.order||!POC.order.date||!POC.branch){ pocRenderPeriod(); return; }
+  POC.dayBusy=true; pocRenderPeriod(); pocRenderRunBtn();
+  try{
+    if(!POC.ready) await pocLoadRefs(false);
+    if(!POC.ready) return;
+    var from=POC_CORE.date10(POC.order.date), to=pocTodayIso();
+    if(!from) return;
+    if(from>to){ POC.deliveryDay=''; POC.period={from:'',to:''}; POC.dayWarn=false; return; }
+    var jobs=[];
+    jobs.push(POC.mtSite?pocFetchAll('tamr_sales_items?select=invoice_no,invoice_date,customer_site,item,qty_carton,qty_piece,price_piece,total&customer_site=eq.'+encodeURIComponent(POC.mtSite)+'&invoice_date=gte.'+from+'&invoice_date=lte.'+to+'&order=id.asc','فواتير MT'):Promise.resolve([]));
+    jobs.push(pocFetchAll('sales_deliveries?select=invoice_number,delivery_date,branch_id,branch_name,items&deleted_at=is.null&branch_id=eq.'+encodeURIComponent(POC.branch.id)+'&delivery_date=gte.'+from+'&delivery_date=lte.'+to+'&order=id.asc','فواتير التطبيق'));
+    var out=await Promise.all(jobs);
+    var day=pocDayFromRows(out[0],out[1],POC.mtLast);
+    POC.deliveryDay=day;
+    POC.period={from:day,to:day};
+    POC.afterDays=0;
+    POC.dayWarn=day?pocDayMultiOrder(day):false;
+    POC.result=null;
+    if(manual) pocMsg(day?'ok':'warn', day?('✅ يوم التسليم: '+POC_CORE.dmy(day)+' (آخر فواتير للفرع)'):'⚠️ لسه ما اتسلمش — مفيش فواتير للفرع بعد تاريخ الأمر');
+  }catch(e){
+    console.error('[pocFindDeliveryDay]',e);
+    POC.deliveryDay=''; POC.period={from:'',to:''};
+    if(manual) pocMsg('err','❌ مش عارف أحدد يوم التسليم: '+pocEsc(e&&e.message||e));
+  }finally{
+    POC.dayBusy=false;
+    pocRenderPeriod(); pocRenderRunBtn(); pocRenderResults();
+  }
+}
+function pocSetDeliveryDay(v){
+  var day=POC_CORE.date10(v)||'';
+  POC.deliveryDay=day; POC.period={from:day,to:day}; POC.afterDays=0; POC.result=null;
+  POC.dayWarn=day?pocDayMultiOrder(day):false;
+  pocRenderPeriod(); pocRenderRunBtn(); pocRenderResults();
+}
+
+/* ── سطر يوم التسليم (والخانة الوحيدة القابلة للتعديل) ── */
 function pocRenderPeriod(){
   var box=pocEl('poc-period'); if(!box) return;
-  if(!POC.period.from||!POC.period.to){
-    box.innerHTML='<div style="font-size:11.5px;color:#8B6F47">الفترة بتتحسب لوحدها من تاريخ الأمر + الـDEADLINE.</div>';
+  var d=POC.deliveryDay, h='';
+  if(POC.dayBusy){
+    h='<div style="font-size:11.5px;color:#5C4A2A">يوم التسليم: <b>⏳ بدوّر على آخر يوم فيه فواتير للفرع...</b></div>';
+  } else if(!POC.order||!POC.order.date){
+    h='<div style="font-size:11.5px;color:#5C4A2A">يوم التسليم: <b>—</b> <span style="color:#8B6F47">(حدّد تاريخ الأمر الأول)</span></div>';
+  } else if(!d){
+    h='<div style="font-size:11.5px;color:#B71C1C;font-weight:800">لسه ما اتسلمش — مفيش فواتير للفرع بعد تاريخ الأمر</div>';
   } else {
-    box.innerHTML='<div style="font-size:11.5px;color:#5C4A2A">الفترة: <b>'+POC_CORE.dmy(POC.period.from)+' → '+POC_CORE.dmy(POC.period.to)+'</b> (الـDEADLINE + '+POC.afterDays+' يوم) · MT لحد <b>'+pocEsc(POC.mtLast?POC_CORE.dmy(POC.mtLast):'—')+'</b></div>';
+    h='<div style="font-size:11.5px;color:#5C4A2A">يوم التسليم: <b>'+POC_CORE.dmy(d)+'</b> (آخر فواتير للفرع)'
+     +' · MT لحد <b>'+pocEsc(POC.mtLast?POC_CORE.dmy(POC.mtLast):'—')+'</b></div>';
   }
+  if(POC.dayWarn&&d&&!POC.dayBusy)
+    h+='<div style="font-size:11.5px;color:#8A5300;font-weight:800;margin-top:4px">⚠️ في نفس اليوم ممكن يكون فيه أكتر من أمر للفرع — راجع</div>';
+  h+='<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">'
+    +'<label style="font-size:11.5px;color:#5C4A2A;font-weight:700">يوم التسليم'
+    +'<input type="date" id="poc-f-day" value="'+pocEsc(d||'')+'" style="margin-right:6px" onchange="pocSetDeliveryDay(this.value)"></label>'
+    +'<button class="poc-btn2" style="padding:5px 12px;white-space:nowrap;flex:0 0 auto;line-height:1.7;min-width:max-content" onclick="pocFindDeliveryDay(true)">🔄 آخر يوم فواتير</button>'
+    +'</div>';
+  box.innerHTML=h;
   var edit=pocEl('poc-period-edit');
-  if(edit){
-    edit.innerHTML='<div class="poc-grid">'
-      +'<label>من<input type="date" value="'+pocEsc(POC.period.from)+'" onchange="POC.period.from=this.value;pocRenderPeriod();pocRenderRunBtn()"></label>'
-      +'<label>لحد<input type="date" value="'+pocEsc(POC.period.to)+'" onchange="POC.period.to=this.value;pocRenderPeriod();pocRenderRunBtn()"></label>'
-      +'<label>أيام بعد الـDEADLINE<input type="number" min="0" max="30" value="'+POC.afterDays+'" onchange="pocSetAfterDays(this.value)"></label>'
-      +'</div>';
-  }
+  if(edit) edit.innerHTML='<div style="font-size:11.5px;color:#5C4A2A">المقارنة بقت على يوم تسليم واحد: آخر يوم فيه فواتير للفرع بعد تاريخ الأمر. تعدّل اليوم من خانة التاريخ فوق.</div>';
 }
 
 function pocRenderRunBtn(){
   var b=pocEl('poc-run'); if(!b) return;
   var o=POC.order;
   var v=o?pocCheckAll():{ok:false};
-  var ok=!!(o&&o.rows.length&&v.ok&&o.date&&POC.period.from&&POC.period.to&&POC.branch);
+  var ok=!!(o&&o.rows.length&&v.ok&&o.date&&POC.deliveryDay&&POC.branch);
   b.disabled=!ok;
   b.style.opacity=ok?'1':'0.5';
   var why='';
   if(!POC.branch) why='اختار العميل والفرع';
   else if(!o||!o.rows.length) why='ارفع شيت الأمر أو PDF أو الصق الجدول';
   else if(!v.ok) why='فيه مشاكل في الفحوصات';
-  else if(!o.date||!POC.period.to) why='حدّد تاريخ الأمر والـDEADLINE';
+  else if(!o.date) why='حدّد تاريخ الأمر';
+  else if(!POC.deliveryDay) why='لسه ما اتسلمش — مفيش فواتير للفرع بعد تاريخ الأمر';
   pocHint(why);
 }
 
@@ -75396,7 +75471,7 @@ function pocNewOrder(){
   }
   POC.order=null; POC.parsed=null; POC.result=null;
   POC.excluded={}; POC.added={}; POC.openRows=false; POC.data=null;
-  POC.pdfMeta=null; POC.afterDays=2; POC.mtPickerOpen=false;
+  POC.pdfMeta=null; POC.afterDays=0; POC.mtPickerOpen=false; POC.deliveryDay=''; POC.dayWarn=false; POC.dayBusy=false;
   POC.clientName=''; POC.branch=null; pocSetMtSite('','');
   POC.period={from:'',to:''};
   var ta=pocEl('poc-paste'); if(ta) ta.value='';
@@ -75834,20 +75909,22 @@ async function pocRun(){
   if(!POC.branch){ pocMsg('err','❌ اختار العميل والفرع الأول'); return; }
   var v=pocCheckAll();
   if(!v.ok){ pocMsg('err','❌ فيه مشاكل في الأمر (فوق) — صلّحها الأول، مفيش مقارنة على قراءة مش مطابقة'); return; }
-  if(!POC.period.from||!POC.period.to){ pocMsg('err','❌ تاريخ الأمر والـDEADLINE مش محددين'); return; }
+  if(!POC.deliveryDay){ pocMsg('err','❌ لسه ما اتسلمش — مفيش فواتير للفرع بعد تاريخ الأمر'); return; }
   POC.busy=true; pocRenderRunBtn();
   try{
     if(!POC.ready) await pocLoadRefs(false);
     if(!POC.ready) throw new Error('البيانات مش محمّلة');
-    var from=POC.period.from, to=POC.period.to, after=POC_CORE.addDays(to,30);
-    pocMsg('info','⏳ بجيب فواتير '+POC_CORE.dmy(from)+' → '+POC_CORE.dmy(after)+'...');
+    var day=POC.deliveryDay;
+    POC.period={from:day,to:day}; POC.afterDays=0;
+    pocMsg('info','⏳ بجيب فواتير يوم التسليم '+POC_CORE.dmy(day)+'...');
     var jobs=[];
-    jobs.push(POC.mtSite?pocFetchAll('tamr_sales_items?select=invoice_no,invoice_date,customer_site,item,qty_carton,qty_piece,price_piece,total&customer_site=eq.'+encodeURIComponent(POC.mtSite)+'&invoice_date=gte.'+from+'&invoice_date=lte.'+after+'&order=id.asc','فواتير MT'):Promise.resolve([]));
-    jobs.push(pocFetchAll('sales_deliveries?select=invoice_number,delivery_date,branch_id,branch_name,items&deleted_at=is.null&branch_id=eq.'+encodeURIComponent(POC.branch.id)+'&delivery_date=gte.'+from+'&delivery_date=lte.'+after+'&order=id.asc','فواتير التطبيق'));
+    jobs.push(POC.mtSite?pocFetchAll('tamr_sales_items?select=invoice_no,invoice_date,customer_site,item,qty_carton,qty_piece,price_piece,total&customer_site=eq.'+encodeURIComponent(POC.mtSite)+'&invoice_date=eq.'+day+'&order=id.asc','فواتير MT'):Promise.resolve([]));
+    jobs.push(pocFetchAll('sales_deliveries?select=invoice_number,delivery_date,branch_id,branch_name,items&deleted_at=is.null&branch_id=eq.'+encodeURIComponent(POC.branch.id)+'&delivery_date=eq.'+day+'&order=id.asc','فواتير التطبيق'));
     var out=await Promise.all(jobs);
     POC.data={mtRows:out[0],appRows:out[1]};
     POC.excluded={}; POC.added={};
     POC.result=POC_CORE.compare(pocModel());
+    if(POC.order&&POC.order.no&&POC.deliveryDay) POCR.days[String(POC.order.no)]=POC.deliveryDay;
     pocRenderResults();
     var c=POC.result.cards;
     pocMsg('ok','✅ المقارنة خلصت: '+POC.data.mtRows.length+' سطر MT · '+POC.data.appRows.length+' فاتورة تطبيق · '+c.countedInvoices+' فاتورة محسوبة');
@@ -75932,7 +76009,7 @@ function pocRenderResults(){
   var srcs={};
   R.counted.forEach(function(inv){ srcs[inv.source]=(srcs[inv.source]||0)+1; });
   var srcTxt=Object.keys(srcs).map(function(k){ return pocEsc(k)+' '+pocFmt(srcs[k],0); }).join(' · ');
-  h+='<div class="poc-note" style="margin-top:10px">الفترة: <b>'+POC_CORE.dmy(R.from)+' → '+POC_CORE.dmy(R.to)+'</b>'
+  h+='<div class="poc-note" style="margin-top:10px">يوم التسليم: <b>'+POC_CORE.dmy(R.from)+'</b>'
     +' · MT لحد <b>'+pocEsc(POC.mtLast?POC_CORE.dmy(POC.mtLast):'—')+'</b>'
     +' · فواتير محسوبة: <b>'+pocFmt(c.countedInvoices,0)+'</b> بقيمة <b>'+pocFmt(c.countedValue)+'</b>'
     +(srcTxt?(' ('+srcTxt+')'):'')
@@ -75943,7 +76020,7 @@ function pocRenderResults(){
 }
 function pocDetailsHtml(R){
   var c=R.cards, h='';
-  h+='<div class="poc-card"><h3>الفترة والأيام</h3><div id="poc-period-edit"></div>'
+  h+='<div class="poc-card"><h3>يوم التسليم</h3><div id="poc-period-edit"></div>'
     +'<div style="font-size:11px;color:#8B6F47;margin-top:4px">MT لحد <b>'+pocEsc(POC.mtLast?POC_CORE.dmy(POC.mtLast):'—')+'</b> — أي يوم بعده بيتحسب من فواتير التطبيق.</div></div>';
 
   // الفواتير المحسوبة
@@ -75968,7 +76045,7 @@ function pocDetailsHtml(R){
 
   // خارج الفترة
   if(R.outOfPeriod.length){
-    h+='<div class="poc-card"><h3>فواتير خارج الفترة قد تكون لأمر تاني ('+R.outOfPeriod.length+')</h3>'
+    h+='<div class="poc-card"><h3>فواتير خارج يوم التسليم قد تكون لأمر تاني ('+R.outOfPeriod.length+')</h3>'
       +'<div class="poc-scroll"><table class="poc-t"><thead><tr><th>رقم الفاتورة</th><th>التاريخ</th><th>المصدر</th><th>القيمة</th><th></th></tr></thead><tbody>'
       +R.outOfPeriod.map(function(inv){
         var on=!!POC.added[inv.key], big=inv.value>c.orderValue;
@@ -76061,7 +76138,7 @@ async function pocExportExcel(){
     band(ws,3,4,'نتيجة مقارنة أمر توريد',C.g,{name:'Cairo',bold:true,size:12,color:{argb:C.k}});
     ws.getRow(4).height=22; ws.getRow(5).height=22; ws.getRow(6).height=22;
     band(ws,4,4,'الأمر: '+((o&&o.no)||'—')+'   |   الفرع: '+(POC.branch?(POC.branch.name+' (رقم '+POC.branch.id+')'):'—'),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
-    band(ws,5,4,'العميل: '+(POC.clientName||'—')+'   |   الفترة: '+POC_CORE.dmy(R.from)+' → '+POC_CORE.dmy(R.to)+'   |   MT لحد '+POC_CORE.dmy(R.mtLast),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
+    band(ws,5,4,'العميل: '+(POC.clientName||'—')+'   |   يوم التسليم: '+POC_CORE.dmy(R.from)+'   |   MT لحد '+POC_CORE.dmy(R.mtLast),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
     band(ws,6,4,'اسم MT: '+(POC.mtSite||'بدون')+'   |   تاريخ الطباعة: '+new Date().toLocaleString('en-GB'),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
     if(imgId!=null) ws.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
     ws.getRow(7).height=6;
@@ -76115,7 +76192,7 @@ async function pocExportExcel(){
       w.getRow(1).height=44; band(w,1,nc,'',C.c,{name:'Cairo'});
       w.getRow(2).height=26; band(w,2,nc,'الطحان جولدن داتس — أوامر التوريد: المتسلم والناقص',C.b,{name:'Cairo',bold:true,size:15,color:{argb:C.c}});
       band(w,3,nc,title,C.g,{name:'Cairo',bold:true,size:12,color:{argb:C.k}});
-      band(w,4,nc,'الأمر: '+((o&&o.no)||'—')+'   |   الفترة: '+POC_CORE.dmy(R.from)+' → '+POC_CORE.dmy(R.to)+'   |   MT لحد '+POC_CORE.dmy(R.mtLast),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
+      band(w,4,nc,'الأمر: '+((o&&o.no)||'—')+'   |   يوم التسليم: '+POC_CORE.dmy(R.from)+'   |   MT لحد '+POC_CORE.dmy(R.mtLast),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
       band(w,5,nc,'الفرع: '+(POC.branch?POC.branch.name+' (رقم '+POC.branch.id+')':'—')+'   |   العميل: '+(POC.clientName||'—')+'   |   اسم MT: '+(POC.mtSite||'بدون'),C.c,{name:'Cairo',size:10,color:{argb:C.k}});
       w.getRow(6).height=4;
       if(imgId!=null) w.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
@@ -76182,7 +76259,7 @@ async function pocExportPdf(){
     pocMsg('info','⏳ بجهّز الـ PDF...');
     var c=R.cards, o=POC.order;
     var sub='الأمر: '+((o&&o.no)||'—')+' · الفرع: '+(POC.branch?POC.branch.name:'—')+' · العميل: '+(POC.clientName||'—')
-      +' · الفترة: '+POC_CORE.dmy(R.from)+' → '+POC_CORE.dmy(R.to)+' · MT لحد '+POC_CORE.dmy(R.mtLast);
+      +' · يوم التسليم: '+POC_CORE.dmy(R.from)+' · MT لحد '+POC_CORE.dmy(R.mtLast);
     var shorts=R.items.filter(function(i){ return i.short>0; }).sort(function(a,b){ return b.shortValue-a.shortValue; });
     var rows=shorts.map(function(i){
       var subs=[String(i.barcode)];
@@ -76417,7 +76494,7 @@ async function pocSaveCommit(replace){
    المتصفح مش بيحسب أي رقم في التقرير: بيعرض اللي رجع زي ما هو (النسبة
    من قيمة الأوامر بتتحسب للعرض بس لأن السيرفر مش بيرجّعها).
    ══════════════════════════════════════════════════════════════════════════ */
-var POCR = { orders:[], sel:{}, custs:{}, report:null, busy:false, deleted:[], inited:false, open:{}, refresh:null };
+var POCR = { orders:[], sel:{}, custs:{}, report:null, busy:false, deleted:[], inited:false, open:{}, refresh:null, days:{} };
 
 function pocTab(name){
   var isRep=(name==='report');
@@ -76506,7 +76583,7 @@ function pocReportListRender(){
         +'<span class="poc-ono">'+pocEsc(String(o.po_no||''))+'</span>'
         +'<span class="poc-oshort">شورت '+pocFmt(o.short_value)+'</span>'
         +'<span class="poc-odate">'+POC_CORE.dmy(o.order_date)+'</span>'
-        +'<button class="poc-btn2" style="padding:3px 8px" onclick="pocReportRefresh(\''+pocEsc(id)+'\')">🔄 حدّث</button>'
+        +'<button class="poc-btn2" style="padding:3px 8px" onclick="pocReportRefresh(\''+pocEsc(id)+'\')">🔄 حدّث المقارنة</button>'
         +'<button class="poc-btn2" style="padding:3px 8px;color:#B71C1C" onclick="pocReportDelete(\''+pocEsc(id)+'\')">🗑️ حذف</button>'
         +'<span class="poc-ometa">'+pocFmt(o.short_qty,0)+' وحدة · '+Number(o.short_items||0)+' صنف · آخر تحديث: '
         +(o.computed_at?pocEsc(new Date(o.computed_at).toLocaleString('ar-EG',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'})):'—')+'</span>'
@@ -76552,6 +76629,7 @@ async function pocReportShow(){
     POCR.report=res||null;
     POCR.open={};
     pocReportRender();
+    pocReportFillDays();
   }catch(e){
     console.error('[pocReportShow]',e);
     if(_adminTokenUnauthorized(e)) return;
@@ -76583,10 +76661,33 @@ function pocReportHeadInfo(){
     if(!from||d<from) from=d;
     if(!to||d>to) to=d;
   });
-  return {branches:branchesPlain||'—', from:from, to:to, count:sel.length, printDate:new Date().toLocaleString('en-GB')};
+  var days={};
+  sel.forEach(function(o){ var d=POCR.days[String(o.po_no||'')]; if(d) days[d]=1; });
+  var dayList=Object.keys(days).sort();
+  var daysLabel=dayList.length?(dayList.length===1?('يوم التسليم: '+POC_CORE.dmy(dayList[0])):('أيام التسليم: '+dayList.map(function(d){ return POC_CORE.dmy(d); }).join(' · '))):'';
+  return {branches:branchesPlain||'—', from:from, to:to, count:sel.length, days:daysLabel, printDate:new Date().toLocaleString('en-GB')};
 }
 
 /* ── عرض تقرير الفاقد: رأس + 3 أرقام + جدول الأصناف بسطر إجمالي ── */
+/* يوم التسليم لكل أمر محفوظ = آخر تاريخ فواتير محفوظة معاه (po_get الموجود — مفيش RPC جديد) */
+async function pocReportFillDays(){
+  try{
+    var sel=POCR.orders.filter(function(o){ return POCR.sel[String(o.id)]; }).slice(0,12);
+    var todo=sel.filter(function(o){ return o.po_no && !POCR.days[String(o.po_no)]; });
+    if(!todo.length) return;
+    for(var i=0;i<todo.length;i++){
+      try{
+        var g=await srrRpc('po_get',{p_token:ADMIN_TOKEN,p_id:Number(todo[i].id)});
+        var inv=(g&&g.order&&g.order.invoices)||[];
+        var days={};
+        inv.forEach(function(x){ var d=POC_CORE.date10(x&&x.date); if(d) days[d]=1; });
+        var list=Object.keys(days).sort();
+        if(list.length) POCR.days[String(todo[i].po_no)]=list[list.length-1];
+      }catch(e){ /* أمر واحد مش مشكلة — السطر بيفضل من غير يوم */ }
+    }
+    pocReportRender();
+  }catch(e){ console.error('[pocReportFillDays]',e); }
+}
 function pocReportRender(){
   var host=pocEl('poc-r-out'); if(!host) return;
   var R=POCR.report;
@@ -76601,7 +76702,7 @@ function pocReportRender(){
     +'<h2>تقرير فاقد البيع</h2>'
     +'<div class="poc-rpt-branches"><b>الفروع:</b> '+pocEsc(hi.branches)+'</div>'
     +'<div class="poc-rpt-meta">عدد الأوامر: <b>'+pocFmt(pocNumOf(T.orders)||hi.count,0)+'</b>'
-    +(hi.from?(' · الفترة: <b>'+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)+'</b>'):'')
+    +(hi.days?(' · '+pocEsc(hi.days)):(hi.from?(' · تواريخ الأوامر: <b>'+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)+'</b>'):''))
     +' · تاريخ الطباعة: '+pocEsc(hi.printDate)+'</div></div>';
 
   h+='<div class="poc-kpis poc-big">'
@@ -76695,53 +76796,70 @@ async function pocReportRefresh(id){
     var order=(g&&g.order)||{}, items=(g&&g.items)||[];
     if(!items.length) throw new Error('الأمر المحفوظ مفيهوش أصناف');
     var from=POC_CORE.date10(order.order_date), dl=POC_CORE.date10(order.deadline)||from;
-    var win=Number(order.window_days||0), to=POC_CORE.addDays(dl,win);
-    if(!from||!to) throw new Error('تواريخ الأمر المحفوظ ناقصة');
-    var after=POC_CORE.addDays(to,30);
+    if(!from) throw new Error('تاريخ الأمر المحفوظ ناقص');
+    var today=pocTodayIso(), scanTo=(today>from?today:from), win=0;
+    // (أ) دوّر على يوم التسليم: آخر يوم فيه فواتير للفرع >= تاريخ الأمر
+    var scan=await Promise.all([
+      (order.mt_site?pocFetchAll('tamr_sales_items?select=invoice_no,invoice_date,customer_site,item,qty_carton,qty_piece,price_piece,total&customer_site='+pocInList([order.mt_site])+'&invoice_date=gte.'+from+'&invoice_date=lte.'+scanTo+'&order=id.asc','فواتير MT'):Promise.resolve([])),
+      (order.branch_name?pocFetchAll('sales_deliveries?select=invoice_number,delivery_date,branch_name,items&deleted_at=is.null&branch_name='+pocInList([order.branch_name])+'&delivery_date=gte.'+from+'&delivery_date=lte.'+scanTo+'&order=id.asc','فواتير التطبيق'):Promise.resolve([]))
+    ]);
+    var day=pocDayFromRows(scan[0],scan[1],POC.mtLast);
+    if(!day) throw new Error('لسه ما اتسلمش — مفيش فواتير للفرع بعد تاريخ الأمر');
+    // (ب) نفس منطق pocRun بالظبط: فواتير يوم التسليم بس
     var jobs=[];
-    jobs.push(order.mt_site?pocFetchAll('tamr_sales_items?select=invoice_no,invoice_date,customer_site,item,qty_carton,qty_piece,price_piece,total&customer_site='+pocInList([order.mt_site])+'&invoice_date=gte.'+from+'&invoice_date=lte.'+after+'&order=id.asc','فواتير MT'):Promise.resolve([]));
-    jobs.push(order.branch_name?pocFetchAll('sales_deliveries?select=invoice_number,delivery_date,branch_name,items&deleted_at=is.null&branch_name='+pocInList([order.branch_name])+'&delivery_date=gte.'+from+'&delivery_date=lte.'+after+'&order=id.asc','فواتير التطبيق'):Promise.resolve([]));
+    jobs.push(order.mt_site?pocFetchAll('tamr_sales_items?select=invoice_no,invoice_date,customer_site,item,qty_carton,qty_piece,price_piece,total&customer_site='+pocInList([order.mt_site])+'&invoice_date=eq.'+day+'&order=id.asc','فواتير MT'):Promise.resolve([]));
+    jobs.push(order.branch_name?pocFetchAll('sales_deliveries?select=invoice_number,delivery_date,branch_name,items&deleted_at=is.null&branch_name='+pocInList([order.branch_name])+'&delivery_date=eq.'+day+'&order=id.asc','فواتير التطبيق'):Promise.resolve([]));
     var out=await Promise.all(jobs);
     var mtRows=out[0], appRows=out[1];
-    // نفس إعداداته المحفوظة: الفواتير اللي كانت محسوبة = اللي في الأمر، والباقي مستبعد
-    var idx=POC_CORE.buildIndex(POC.catalog,POC.aliases);
-    var saved=new Map();
-    (order.invoices||[]).forEach(function(x){ saved.set((x.src==='MT'?'mt:':'app:')+String(x.inv||'')+'|'+String(x.date||''),1); });
+    // كل فواتير اليوم تتحسب — مفيش اعتماد على order.invoices المحفوظة
     var excluded={}, added={};
-    POC_CORE.mtInvoices(mtRows,idx).concat(POC_CORE.appInvoices(appRows,idx)).forEach(function(inv){
-      var inP=(inv.date>=from && inv.date<=to);
-      if(inP){ if(!saved.get(inv.key)) excluded[inv.key]=1; }
-      else if(inv.date>to){ if(saved.get(inv.key)) added[inv.key]=1; }
-    });
     var model={order:{rows:items.map(function(it){ return {barcode:it.barcode,qty:pocNumOf(it.qty),price:pocNumOf(it.price),total:pocNumOf(it.total)}; }),
       printedQty:null,printedValue:null},
-      period:{from:from,to:to}, mtLast:POC.mtLast, catalog:POC.catalog, aliases:POC.aliases,
+      period:{from:day,to:day}, mtLast:POC.mtLast, catalog:POC.catalog, aliases:POC.aliases,
       mtRows:mtRows, appRows:appRows, excluded:excluded, added:added};
     var R=POC_CORE.compare(model);
     var pay=pocSavePayload(R,{no:order.po_no,date:from,deadline:dl},
-      {customer:order.customer,branchId:order.branch_id,branchName:order.branch_name,mtSite:order.mt_site,windowDays:win});
+      {customer:order.customer,branchId:order.branch_id,branchName:order.branch_name,mtSite:order.mt_site,windowDays:0});
     if(pay.issues.length) throw new Error(pay.issues.join(' · '));
     var row=POCR.orders.filter(function(o){ return String(o.id)===String(id); })[0]||{};
     var bq=pocNumOf(row.short_qty), bv=pocNumOf(row.short_value);
     var aq=pocNumOf(R.cards.shortQty), av=pocNumOf(R.cards.shortValue);
-    POCR.refresh={id:id,payload:pay,before:{q:bq,v:bv},after:{q:aq,v:av}};
-    function d(n){ return (n>0?'+':'')+pocFmt(n,2); }
+    var bPo=(row.po_total_value!=null?pocNumOf(row.po_total_value):(row.po_value!=null?pocNumOf(row.po_value):null));
+    var aPo=pocNumOf(R.cards.orderValue);
+    var bDel=(bPo==null?null:bPo-bv), aDel=aPo-av;
+    POCR.lastOpen={id:id,order:order,items:items,from:day,to:day};
+    POCR.days[String(order.po_no||'')]=day;
+    var oldDays={};
+    (order.invoices||[]).forEach(function(x){ var d=POC_CORE.date10(x&&x.date); if(d) oldDays[d]=1; });
+    var oldList=Object.keys(oldDays).sort();
+    var oldDayTxt=oldList.length?(oldList.length===1?POC_CORE.dmy(oldList[0]):oldList.map(function(d){ return POC_CORE.dmy(d); }).join(' · ')):'—';
+    POCR.refresh={id:id,payload:pay,day:day,before:{q:bq,v:bv,d:bDel},after:{q:aq,v:av,d:aDel}};
+    function d(n){ return n==null?'—':((n>0?'+':'')+pocFmt(n,2)); }
+    function dd(n){ return n==null?'—':pocFmt(n,2); }
+    var oldAt=row.computed_at?new Date(row.computed_at).toLocaleString('ar-EG',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'}):'—';
+    var newAt=new Date().toLocaleString('ar-EG',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
     if(box) box.innerHTML='<div class="poc-card" style="border-color:#F0D9A8;background:#FFF9EE">'
-      +'<h3>🔄 تحديث الأمر '+pocEsc(String(order.po_no||''))+' — قبل وبعد</h3>'
-      +'<div class="poc-scroll"><table class="poc-t" style="min-width:0"><thead><tr><th></th><th>الناقص (وحدة)</th><th>الشورت (قيمة)</th></tr></thead><tbody>'
-      +'<tr><td style="text-align:right">قبل (المحفوظ)</td><td>'+pocFmt(bq,0)+'</td><td>'+pocFmt(bv)+'</td></tr>'
-      +'<tr><td style="text-align:right">بعد (قراءة جديدة)</td><td>'+pocFmt(aq,0)+'</td><td>'+pocFmt(av)+'</td></tr>'
-      +'<tr><td style="text-align:right;font-weight:800">الفرق</td><td style="font-weight:800">'+d(aq-bq)+'</td><td style="font-weight:800">'+d(av-bv)+'</td></tr>'
+      +'<h3>🔄 حدّث المقارنة — الأمر '+pocEsc(String(order.po_no||''))+' — قبل وبعد</h3>'
+      +'<div class="poc-scroll"><table class="poc-t" style="min-width:0"><thead><tr><th></th><th>الناقص (وحدة)</th><th>الشورت (قيمة)</th><th>اتسلم (قيمة)</th></tr></thead><tbody>'
+      +'<tr><td style="text-align:right">قبل (المحفوظ)</td><td>'+pocFmt(bq,0)+'</td><td>'+pocFmt(bv)+'</td><td>'+dd(bDel)+'</td></tr>'
+      +'<tr><td style="text-align:right">بعد (قراءة جديدة)</td><td>'+pocFmt(aq,0)+'</td><td>'+pocFmt(av)+'</td><td>'+dd(aDel)+'</td></tr>'
+      +'<tr><td style="text-align:right;font-weight:800">الفرق</td><td style="font-weight:800">'+d(aq-bq)+'</td><td style="font-weight:800">'+d(av-bv)+'</td><td style="font-weight:800">'+d(bDel==null?null:aDel-bDel)+'</td></tr>'
       +'</tbody></table></div>'
-      +'<div style="font-size:11.5px;color:#5C4A2A;margin-top:6px">الفترة: '+POC_CORE.dmy(from)+' → '+POC_CORE.dmy(to)+' · MT لحد '+POC_CORE.dmy(R.mtLast)
+      +'<div style="font-size:11.5px;color:#5C4A2A;margin-top:6px">يوم التسليم: '+POC_CORE.dmy(day)+' · MT لحد '+POC_CORE.dmy(R.mtLast)
       +' · فواتير محسوبة '+R.counted.length+' · غير مربوط '+pay.p_order.unmapped.length+'</div>'
+      +'<div style="font-size:11.5px;color:#5C4A2A;margin-top:2px">يوم التسليم القديم (من الفواتير المحفوظة): <b>'+pocEsc(oldDayTxt)+'</b> · اليوم الجديد: <b>'+POC_CORE.dmy(day)+'</b></div>'
+      +'<div style="font-size:11.5px;color:#8B6F47;margin-top:2px">وقت الحساب القديم: '+pocEsc(oldAt)+' · وقت الحساب الجديد: '+pocEsc(newAt)+'</div>'
       +'<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">'
       +'<button class="poc-btn" onclick="pocReportRefreshCommit()">♻️ أيوه، استبدل بالأرقام الجديدة</button>'
+      +'<button class="poc-btn2" onclick="pocOpenSavedOrder()">↗️ افتح في تاب المقارنة</button>'
       +'<button class="poc-btn2" onclick="POCR.refresh=null;pocEl(\'poc-r-refresh\').innerHTML=\'\'">إلغاء</button></div></div>';
   }catch(e){
     console.error('[pocReportRefresh]',e);
     if(_adminTokenUnauthorized(e)) return;
-    if(box) box.innerHTML='<div class="poc-warn">❌ التحديث ماتمش: '+pocEsc(pocErrText(e))+' — <span style="font-size:11px">'+pocEsc(String((e&&e.message)||e))+'</span></div>';
+    var emsg=String((e&&e.message)||e||'');
+    if(emsg.indexOf('لسه ما اتسلمش')>=0){
+      if(box) box.innerHTML='<div class="poc-warn" style="font-weight:800">لسه ما اتسلمش — مفيش فواتير للفرع بعد تاريخ الأمر</div>';
+    } else if(box) box.innerHTML='<div class="poc-warn">❌ التحديث ماتمش: '+pocEsc(pocErrText(e))+' — <span style="font-size:11px">'+pocEsc(emsg)+'</span></div>';
   }finally{ POCR.busy=false; }
 }
 async function pocReportRefreshCommit(){
@@ -76754,8 +76872,10 @@ async function pocReportRefreshCommit(){
   try{
     var id=await srrRpc('po_save',{p_token:ADMIN_TOKEN,p_order:r.payload.p_order,p_items:r.payload.p_items,p_replace:true});
     if(typeof id==='string' && id.toLowerCase().indexOf('unauthorized')>=0){ ADMIN_TOKEN=null; throw new Error('unauthorized'); }
+    if(r.day&&r.payload&&r.payload.p_order) POCR.days[String(r.payload.p_order.po_no||'')]=r.day;
     POCR.refresh=null;
-    if(box) box.innerHTML='<div class="poc-note" style="background:#EAF6EF;border:1px solid #BFE3CC;color:#1A7A4A">✅ الأمر اتحدّث — الشورت بقى '+pocFmt(r.after.v)+' ('+pocFmt(r.after.q,0)+' وحدة)</div>';
+    if(box) box.innerHTML='<div class="poc-note" style="background:#EAF6EF;border:1px solid #BFE3CC;color:#1A7A4A">✅ الأمر اتحدّث — الشورت بقى '+pocFmt(r.after.v)+' ('+pocFmt(r.after.q,0)+' وحدة)'
+      +' <button class="poc-btn2" style="padding:2px 8px;margin-right:6px" onclick="pocOpenSavedOrder()">↗️ افتح في تاب المقارنة</button></div>';
     POCR.inited=false;
     await pocReportLoad(true);
     if(POCR.report) await pocReportShow();
@@ -76764,6 +76884,38 @@ async function pocReportRefreshCommit(){
     if(_adminTokenUnauthorized(e)) return;
     if(box) box.innerHTML='<div class="poc-warn">❌ الاستبدال ماتمش: '+pocEsc(pocErrText(e))+'</div>';
   }finally{ POCR.busy=false; }
+}
+
+/* ── فتح أمر محفوظ في تاب المقارنة (نفس مسار «قارن» بالظبط) ── */
+function pocApplySavedOrder(o){
+  if(!o||!o.order) return false;
+  var order=o.order, items=(o.items||[]).slice();
+  if(!items.length) return false;
+  POC.order={source:'محفوظ: '+String(order.po_no||''),no:String(order.po_no||''),
+    date:POC_CORE.date10(order.order_date),deadline:POC_CORE.date10(order.deadline),
+    printedQty:null,printedValue:null,
+    rows:items.map(function(it){ return {barcode:String(it.barcode==null?'':it.barcode),qty:pocNumOf(it.qty),price:pocNumOf(it.price),total:pocNumOf(it.total)}; }),
+    notes:[],skipped:0};
+  POC.parsed=null; POC.result=null; POC.excluded={}; POC.added={}; POC.openRows=false; POC.data=null;
+  POC.clientName=String(order.customer||'');
+  if(POC.clientName && !POC.customers.some(function(c){ return c.name===POC.clientName; })) POC.customers.push({name:POC.clientName,count:1});
+  var bl=POC.branchesByClient[POC.clientName]||(POC.branchesByClient[POC.clientName]=[]);
+  if(order.branch_id!=null && !bl.some(function(b){ return String(b.id)===String(order.branch_id); }))
+    bl.push({id:order.branch_id,name:String(order.branch_name||'')});
+  POC.branch={id:order.branch_id,name:String(order.branch_name||'')};
+  pocSetMtSite(String(order.mt_site||''),'saved');
+  POC.deliveryDay=o.from||o.to||'';
+  POC.period={from:POC.deliveryDay,to:POC.deliveryDay};
+  POC.afterDays=0; POC.dayWarn=pocDayMultiOrder(POC.deliveryDay);
+  pocTab('compare');
+  pocRenderClients(); pocRenderBranches(); pocRenderMtLine(); pocRenderOrder(); pocRenderPeriod(); pocRenderRunBtn(); pocRenderResults();
+  pocMsg('info','↗️ الأمر '+pocEsc(String(order.po_no||''))+' اتحمّل في تاب المقارنة — بحسب على الفواتير الحالية...');
+  pocRun();
+  return true;
+}
+function pocOpenSavedOrder(){
+  if(!POCR.lastOpen){ pocMsg('warn','⚠️ اضغط «🔄 حدّث المقارنة» على الأمر الأول'); return; }
+  pocApplySavedOrder(POCR.lastOpen);
 }
 
 /* ── حذف ناعم واسترجاع ── */
@@ -76871,7 +77023,7 @@ async function pocReportExcel(){
     ws.getRow(4).height=Math.max(20,15*Math.ceil(hi.branches.length/70)); ws.getRow(5).height=22;
     band(ws,4,4,'الفروع: '+hi.branches,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
     band(ws,5,4,'عدد الأوامر: '+pocFmt(pocNumOf(T.orders)||hi.count,0)
-      +(hi.from?('   |   الفترة: '+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)):'')
+      +(hi.days?('   |   '+hi.days):(hi.from?('   |   تواريخ الأوامر: '+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)):''))
       +'   |   تاريخ الطباعة: '+hi.printDate,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
     if(imgId!=null) ws.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
     ws.getRow(6).height=6;
@@ -77043,7 +77195,7 @@ function pocPdfRptHead(hi){
     +'<div style="font-size:12px;font-weight:800;color:#731E2E;margin-bottom:3px">تقرير فاقد البيع</div>'
     +'<div style="font-size:11px;line-height:1.8"><b>الفروع:</b> '+pocEsc(hi.branches)+'</div>'
     +'<div style="font-size:10px;color:#8B6F47">عدد الأوامر: '+pocFmt(hi.count,0)
-    +(hi.from?(' · الفترة: '+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)):'')
+    +(hi.days?(' · '+hi.days):(hi.from?(' · تواريخ الأوامر: '+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)):''))
     +' · تاريخ الطباعة: '+pocEsc(hi.printDate)+'</div></div>';
 }
 async function pocReportPdf(){
@@ -77102,6 +77254,10 @@ async function pocReportPdf(){
   var _pocSaveBox = pocSaveBox;
   pocSaveBox=function(html){
     var h=String(html==null?'':html);
+    if(h.indexOf('أيام بعد الـDEADLINE')>=0){
+      var dy=(POC.deliveryDay||POC.period.from||'');
+      h=h.replace(/· أيام بعد الـDEADLINE: <b>[0-9]+<\/b>/,'· يوم التسليم: <b>'+pocEsc(dy?POC_CORE.dmy(dy):'—')+'</b>');
+    }
     if(h.indexOf('✅ اتحفظ')>=0 && h.indexOf('pocNewOrder()')<0){
       var btn='<button class="poc-btn2" onclick="pocNewOrder()">➕ أمر جديد</button>';
       var anchor='<button class="poc-btn2" onclick="pocSaveBox(\'\')">تمام</button>';
