@@ -8164,6 +8164,13 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
                 <label>العميل<select id="poc-r-cust" onchange="pocReportLoad(true)"><option value="">كل العملاء</option></select></label>
                 <label>من تاريخ أمر<input type="date" id="poc-r-from" onchange="pocReportLoad(true)"></label>
                 <label>إلى تاريخ أمر<input type="date" id="poc-r-to" onchange="pocReportLoad(true)"></label>
+                <label>الشهر<select id="poc-r-month" onchange="pocReportListRender()"></select></label>
+                <label>الويفة<select id="poc-r-wave" onchange="pocReportListRender()">
+                  <option value="all">كل الويفات</option>
+                  <option value="1">الأولى</option>
+                  <option value="2">التانية</option>
+                  <option value="3">التالتة</option>
+                </select></label>
               </div>
               <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px">
                 <button class="poc-btn2" onclick="pocReportLoad(true)">🔄 هات الأوامر</button>
@@ -74761,7 +74768,7 @@ var POC = {
   customers:[], branchesByClient:{},
   clientName:'', branch:null,
   mtSites:[], mtSitesAnchor:'', mtSitesLoading:false, mtSite:'', mtSiteHow:'', mtPickerOpen:false,
-  order:null, parsed:null, period:{from:'',to:''}, afterDays:0, deliveryDay:'', dayBusy:false, dayWarn:false,
+  order:null, parsed:null, period:{from:'',to:''}, afterDays:0, deliveryDay:'', dayBusy:false, dayWarn:false, wave:1,
   excluded:{}, added:{}, result:null, showMore:false,
   ptimer:null, pdfBusy:false, pdfMeta:null, openRows:false
 };
@@ -75466,7 +75473,7 @@ function pocNewOrder(){
   }
   POC.order=null; POC.parsed=null; POC.result=null;
   POC.excluded={}; POC.added={}; POC.openRows=false; POC.data=null;
-  POC.pdfMeta=null; POC.afterDays=0; POC.mtPickerOpen=false; POC.deliveryDay=''; POC.dayWarn=false; POC.dayBusy=false;
+  POC.pdfMeta=null; POC.afterDays=0; POC.mtPickerOpen=false; POC.deliveryDay=''; POC.dayWarn=false; POC.dayBusy=false; POC.wave=1;
   POC.clientName=''; POC.branch=null; pocSetMtSite('','');
   POC.period={from:'',to:''};
   var ta=pocEl('poc-paste'); if(ta) ta.value='';
@@ -76373,6 +76380,7 @@ function pocSavePayload(R, order, meta){
     delivery_date:o.deadline||o.date||'',
     deadline:o.deadline||o.date||'',
     window_days:Number(meta.windowDays||0),
+    wave:(o.wave==null?undefined:Number(o.wave)),
     po_total_qty:totalQty,
     po_total_value:totalVal,
     mt_last:(R&&R.mtLast)||'',
@@ -76524,6 +76532,8 @@ async function pocReportLoad(force){
     POCR.inited=true;
     POCR.orders.forEach(function(o){ if(o&&o.customer) POCR.custs[POC_CORE.norm(o.customer)]=1; });
     pocReportCustFill();
+    pocReportFillDays();
+    pocReportMonthFill();
     pocReportListRender();
     pocReportMeta('✅ '+POCR.orders.length+' أمر محفوظ'+(from||to?' في الفترة المحددة':'')+(cust?' · العميل: '+pocEsc(cust):''));
   }catch(e){
@@ -76546,18 +76556,70 @@ function pocReportCustFill(){
 }
 
 /* ── قايمة الأوامر بالفروع والمربعات ── */
-function pocReportListRender(){
-  var host=pocEl('poc-r-list'); if(!host) return;
+/* ══ الشهر والويفة ══ */
+var POC_MONTHS=['يناير','فبراير','مارس','أبريل','مايو','يونيو','يوليو','أغسطس','سبتمبر','أكتوبر','نوفمبر','ديسمبر'];
+function pocMonthKey(d){ d=POC_CORE.date10(d); return d?d.slice(0,7):''; }
+function pocMonthLabel(key){
+  if(!key) return 'بدون شهر';
+  var p=String(key).split('-');
+  var m=parseInt(p[1],10);
+  return (POC_MONTHS[m-1]||p[1])+' '+p[0];
+}
+function pocThisMonthKey(){ var d=pocTodayIso(); return d.slice(0,7); }
+function pocReportMonthFill(){
+  var sel=pocEl('poc-r-month'); if(!sel) return;
+  var have={}, hasNone=false;
+  (POCR.orders||[]).forEach(function(o){ var k=pocMonthKey(o.delivery_day); if(k) have[k]=1; else hasNone=true; });
+  var keys=Object.keys(have).sort().reverse();
+  var cur=sel.value||'';
+  if(!cur) cur=(have[pocThisMonthKey()]?pocThisMonthKey():'all');
+  var html='<option value="all">كل الشهور</option>'
+    +keys.map(function(k){ return '<option value="'+k+'">'+pocMonthLabel(k)+'</option>'; }).join('')
+    +(hasNone?'<option value="none">بدون شهر</option>':'');
+  sel.innerHTML=html;
+  sel.value=cur;
+  if(sel.value!==cur) sel.value='all';
+}
+function pocReportWaveSel(){ var s=pocEl('poc-r-wave'); var v=s?(s.value||''):''; return v||'all'; }
+function pocReportMonthSel(){ var s=pocEl('poc-r-month'); return s?(s.value||'all'):'all'; }
+function pocReportScopeLabel(){
+  var m=pocReportMonthSel(), w=pocReportWaveSel();
+  var ml=(m==='all'?'كل الشهور':(m==='none'?'بدون شهر':pocMonthLabel(m)));
+  var wl=(w==='all'?'كل الويفات':('الويفة '+POC_WAVE_NAME(Number(w))));
+  return ml+' — '+wl;
+}
+function pocReportFilteredOrders(){
+  var m=pocReportMonthSel(), w=pocReportWaveSel();
+  return (POCR.orders||[]).filter(function(o){
+    if(m!=='all'){
+      var k=pocMonthKey(o.delivery_day);
+      if(m==='none'){ if(k) return false; }
+      else if(k!==m) return false;
+    }
+    if(w!=='all'){ if(String(o.wave==null?1:o.wave)!==String(w)) return false; }
+    return true;
+  });
+}
+function pocReportVisibleOrders(){
   var qEl=pocEl('poc-r-q'), q=qEl?POC_CORE.norm(qEl.value):'';
-  var rows=POCR.orders.filter(function(o){
+  return pocReportFilteredOrders().filter(function(o){
     if(!q) return true;
     return POC_CORE.norm(o.branch_name).indexOf(q)>=0
       || String(o.po_no||'').indexOf(q)>=0
       || POC_CORE.norm(o.customer).indexOf(q)>=0;
   });
+}
+function pocReportSelPrune(){
+  var keep={}; pocReportVisibleOrders().forEach(function(o){ keep[String(o.id)]=1; });
+  Object.keys(POCR.sel||{}).forEach(function(k){ if(!keep[k]) delete POCR.sel[k]; });
+}
+function pocReportListRender(){
+  var host=pocEl('poc-r-list'); if(!host) return;
+  pocReportSelPrune();
+  var rows=pocReportVisibleOrders();
   if(!rows.length){
     host.innerHTML='<div style="color:#8B6F47;font-size:12px;padding:8px">'
-      +(POCR.orders.length?'مفيش أمر مطابق للبحث':'مفيش أوامر محفوظة'+(ADMIN_TOKEN?'':' — سجّل دخول الأدمن'))+'</div>';
+      +(POCR.orders.length?'مفيش أمر مطابق للفلتر/البحث ('+pocEsc(pocReportScopeLabel())+')':'مفيش أوامر محفوظة'+(ADMIN_TOKEN?'':' — سجّل دخول الأدمن'))+'</div>';
     pocReportSelInfo(); return;
   }
   var g=new Map();
@@ -76576,6 +76638,7 @@ function pocReportListRender(){
       html+='<div class="poc-orow'+(on?' on':'')+'">'
         +'<input type="checkbox" '+(on?'checked':'')+' onchange="pocReportPick(\''+pocEsc(id)+'\',this.checked)">'
         +'<span class="poc-ono">'+pocEsc(String(o.po_no||''))+'</span>'
+        +'<span style="font-size:10.5px;font-weight:800;color:#731E2E;background:#FBF1DF;border:1px solid #E8DCC8;border-radius:6px;padding:1px 6px;white-space:nowrap">ويفة '+pocEsc(String(o.wave==null?1:o.wave))+'</span>'
         +'<span class="poc-oshort">شورت '+pocFmt(o.short_value)+'</span>'
         +'<span class="poc-odate">'+POC_CORE.dmy(o.order_date)+'</span>'
         +'<button class="poc-btn2" style="padding:3px 8px" onclick="pocReportRefresh(\''+pocEsc(id)+'\')">🔄 حدّث المقارنة</button>'
@@ -76596,15 +76659,15 @@ function pocReportPickBranch(on,br){
   pocReportListRender();
 }
 function pocReportSelAll(on){
-  if(on) POCR.orders.forEach(function(o){ POCR.sel[String(o.id)]=1; });
+  if(on) pocReportVisibleOrders().forEach(function(o){ POCR.sel[String(o.id)]=1; });
   else POCR.sel={};
   pocReportListRender();
 }
 function pocReportSelInfo(){
   var el=pocEl('poc-r-selinfo'); if(!el) return;
-  var ids=Object.keys(POCR.sel);
+  var sel=pocReportVisibleOrders().filter(function(o){ return POCR.sel[String(o.id)]; });
+  var ids=sel.map(function(o){ return String(o.id); });
   if(!ids.length){ el.innerHTML='<span style="color:#B71C1C">مفيش أمر مختار</span>'; return; }
-  var sel=POCR.orders.filter(function(o){ return POCR.sel[String(o.id)]; });
   var v=sel.reduce(function(a,o){ return a+Number(o.po_total_value||0); },0);
   var s=sel.reduce(function(a,o){ return a+Number(o.short_value||0); },0);
   el.innerHTML='مختار <b>'+ids.length+'</b> أمر · قيمة الأوامر <b>'+pocFmt(v)+'</b> · الشورت <b style="color:#B71C1C">'+pocFmt(s)+'</b>';
@@ -76612,8 +76675,9 @@ function pocReportSelInfo(){
 
 /* ── اعرض: po_short_report ── */
 async function pocReportShow(){
-  var ids=Object.keys(POCR.sel).map(Number).filter(function(x){ return isFinite(x); });
-  if(!ids.length){ pocMsg('warn','⚠️ علّم أمر واحد على الأقل من القايمة'); return; }
+  var ids=pocReportVisibleOrders().filter(function(o){ return POCR.sel[String(o.id)]; })
+    .map(function(o){ return Number(o.id); }).filter(function(x){ return isFinite(x); });
+  if(!ids.length){ pocMsg('warn','⚠️ علّم أمر واحد على الأقل من القايمة (المختار لازم يكون ظاهر في الفلتر الحالي)'); return; }
   if(!ADMIN_TOKEN){ showToast('الجلسة انتهت، سجّل دخول تاني',6000); return; }
   if(POCR.busy) return;
   POCR.busy=true;
@@ -76660,27 +76724,18 @@ function pocReportHeadInfo(){
   sel.forEach(function(o){ var d=POCR.days[String(o.po_no||'')]; if(d) days[d]=1; });
   var dayList=Object.keys(days).sort();
   var daysLabel=dayList.length?(dayList.length===1?('يوم التسليم: '+POC_CORE.dmy(dayList[0])):('أيام التسليم: '+dayList.map(function(d){ return POC_CORE.dmy(d); }).join(' · '))):'';
-  return {branches:branchesPlain||'—', from:from, to:to, count:sel.length, days:daysLabel, printDate:new Date().toLocaleString('en-GB')};
+  return {branches:branchesPlain||'—', from:from, to:to, count:sel.length, days:daysLabel,
+          scope:pocReportScopeLabel(), printDate:new Date().toLocaleString('en-GB')};
 }
 
 /* ── عرض تقرير الفاقد: رأس + 3 أرقام + جدول الأصناف بسطر إجمالي ── */
 /* يوم التسليم لكل أمر محفوظ = آخر تاريخ فواتير محفوظة معاه (po_get الموجود — مفيش RPC جديد) */
-async function pocReportFillDays(){
+function pocReportFillDays(){
   try{
-    var sel=POCR.orders.filter(function(o){ return POCR.sel[String(o.id)]; }).slice(0,12);
-    var todo=sel.filter(function(o){ return o.po_no && !POCR.days[String(o.po_no)]; });
-    if(!todo.length) return;
-    for(var i=0;i<todo.length;i++){
-      try{
-        var g=await srrRpc('po_get',{p_token:ADMIN_TOKEN,p_id:Number(todo[i].id)});
-        var inv=(g&&g.order&&g.order.invoices)||[];
-        var days={};
-        inv.forEach(function(x){ var d=POC_CORE.date10(x&&x.date); if(d) days[d]=1; });
-        var list=Object.keys(days).sort();
-        if(list.length) POCR.days[String(todo[i].po_no)]=list[list.length-1];
-      }catch(e){ /* أمر واحد مش مشكلة — السطر بيفضل من غير يوم */ }
-    }
-    pocReportRender();
+    (POCR.orders||[]).forEach(function(o){
+      var d=POC_CORE.date10(o&&o.delivery_day);
+      if(o&&o.po_no&&d) POCR.days[String(o.po_no)]=d;
+    });
   }catch(e){ console.error('[pocReportFillDays]',e); }
 }
 function pocReportRender(){
@@ -76696,7 +76751,7 @@ function pocReportRender(){
   var h='<div class="poc-rpt-head">'
     +'<h2>تقرير فاقد البيع</h2>'
     +'<div class="poc-rpt-branches"><b>الفروع:</b> '+pocEsc(hi.branches)+'</div>'
-    +'<div class="poc-rpt-meta">عدد الأوامر: <b>'+pocFmt(pocNumOf(T.orders)||hi.count,0)+'</b>'
+    +'<div class="poc-rpt-meta"><b style="color:#731E2E">'+pocEsc(hi.scope||'')+'</b> · عدد الأوامر: <b>'+pocFmt(pocNumOf(T.orders)||hi.count,0)+'</b>'
     +(hi.days?(' · '+pocEsc(hi.days)):(hi.from?(' · تواريخ الأوامر: <b>'+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)+'</b>'):''))
     +' · تاريخ الطباعة: '+pocEsc(hi.printDate)+'</div></div>';
 
@@ -76891,6 +76946,7 @@ function pocApplySavedOrder(o){
     printedQty:null,printedValue:null,
     rows:items.map(function(it){ return {barcode:String(it.barcode==null?'':it.barcode),qty:pocNumOf(it.qty),price:pocNumOf(it.price),total:pocNumOf(it.total)}; }),
     notes:[],skipped:0};
+  if(order.wave!=null){ POC.order.wave=Number(order.wave); POC.wave=Number(order.wave); } else { POC.wave=1; }
   POC.parsed=null; POC.result=null; POC.excluded={}; POC.added={}; POC.openRows=false; POC.data=null;
   POC.clientName=String(order.customer||'');
   if(POC.clientName && !POC.customers.some(function(c){ return c.name===POC.clientName; })) POC.customers.push({name:POC.clientName,count:1});
@@ -77017,7 +77073,7 @@ async function pocReportExcel(){
     band(ws,3,4,'تقرير فاقد البيع',C.g,{name:'Cairo',bold:true,size:12,color:{argb:C.k}});
     ws.getRow(4).height=Math.max(20,15*Math.ceil(hi.branches.length/70)); ws.getRow(5).height=22;
     band(ws,4,4,'الفروع: '+hi.branches,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
-    band(ws,5,4,'عدد الأوامر: '+pocFmt(pocNumOf(T.orders)||hi.count,0)
+    band(ws,5,4,(hi.scope?hi.scope+'   |   ':'')+'عدد الأوامر: '+pocFmt(pocNumOf(T.orders)||hi.count,0)
       +(hi.days?('   |   '+hi.days):(hi.from?('   |   تواريخ الأوامر: '+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)):''))
       +'   |   تاريخ الطباعة: '+hi.printDate,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
     if(imgId!=null) ws.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
@@ -77082,7 +77138,7 @@ async function pocReportExcel(){
       w.getRow(2).height=26; band(w,2,nc,'الطحان جولدن داتس — تقرير الفاقد (أوامر التوريد)',C.b,{name:'Cairo',bold:true,size:15,color:{argb:C.c}});
       band(w,3,nc,title,C.g,{name:'Cairo',bold:true,size:12,color:{argb:C.k}});
       band(w,4,nc,'الفروع: '+hi.branches,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
-      band(w,5,nc,'عدد الأوامر: '+pocFmt(pocNumOf(T.orders)||hi.count,0)+'   |   تاريخ الطباعة: '+hi.printDate,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
+      band(w,5,nc,(hi.scope?hi.scope+'   |   ':'')+'عدد الأوامر: '+pocFmt(pocNumOf(T.orders)||hi.count,0)+'   |   تاريخ الطباعة: '+hi.printDate,C.c,{name:'Cairo',size:10,color:{argb:C.k}});
       w.getRow(6).height=4;
       if(imgId!=null) w.addImage(imgId,{tl:{col:0.1,row:0.05},ext:{width:110,height:55}});
       headRow(w,6,head);
@@ -77189,7 +77245,7 @@ function pocPdfRptHead(hi){
   return '<div style="background:#fff;border:1px solid #E8DCC8;border-radius:10px;padding:8px 12px;margin-bottom:8px">'
     +'<div style="font-size:12px;font-weight:800;color:#731E2E;margin-bottom:3px">تقرير فاقد البيع</div>'
     +'<div style="font-size:11px;line-height:1.8"><b>الفروع:</b> '+pocEsc(hi.branches)+'</div>'
-    +'<div style="font-size:10px;color:#8B6F47">عدد الأوامر: '+pocFmt(hi.count,0)
+    +'<div style="font-size:10px;color:#8B6F47"><b style="color:#731E2E">'+pocEsc(hi.scope||'')+'</b> · عدد الأوامر: '+pocFmt(hi.count,0)
     +(hi.days?(' · '+hi.days):(hi.from?(' · تواريخ الأوامر: '+POC_CORE.dmy(hi.from)+' → '+POC_CORE.dmy(hi.to)):''))
     +' · تاريخ الطباعة: '+pocEsc(hi.printDate)+'</div></div>';
 }
@@ -77244,11 +77300,45 @@ async function pocReportPdf(){
     pocMsg('err','❌ تصدير الـ PDF فشل: '+pocEsc(e&&e.message||e));
   }
 }
+function pocSetWave(v){
+  var n=Math.max(1,Math.min(9,parseInt(v||'1',10)||1));
+  POC.wave=n;
+  if(POC.order) POC.order.wave=n;
+  if(typeof POC_SAVE!=='undefined'&&POC_SAVE.pending&&POC_SAVE.pending.p_order) POC_SAVE.pending.p_order.wave=n;
+  var s=pocEl('poc-wave-sel'); if(s) s.value=String(n);
+  var lb=pocEl('poc-wave-cur'); if(lb) lb.textContent=POC_WAVE_NAME(n);
+  var lb2=pocEl('poc-wave-cur2'); if(lb2) lb2.textContent=POC_WAVE_NAME(n);
+}
+function POC_WAVE_NAME(n){
+  n=Number(n)||1;
+  return n===1?'الأولى':(n===2?'التانية':(n===3?'التالتة':('ويفة '+n)));
+}
+function pocWaveRow(cur){
+  var n=Number(POC.wave||1);
+  var opts=[1,2,3].map(function(i){ return '<option value="'+i+'"'+(i===n?' selected':'')+'>'+POC_WAVE_NAME(i)+'</option>'; }).join('');
+  return '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:8px;padding-top:8px;border-top:1px dashed #E8DCC8">'
+    +'<span style="font-size:12.5px;font-weight:800;color:#5C4A2A">الويفة</span>'
+    +'<select id="poc-wave-sel" style="padding:4px 8px;border:1px solid #E8DCC8;border-radius:8px;font-family:Cairo,sans-serif;font-size:12.5px" onchange="pocSetWave(this.value)">'+opts+'</select>'
+    +(cur?'<span style="font-size:11.5px;color:#8B6F47">المحفوظة حالياً: <b id="poc-wave-cur">'+POC_WAVE_NAME(cur)+'</b></span>'
+          :'<span style="font-size:11.5px;color:#8B6F47" id="poc-wave-cur2">مش مختارة — الافتراضي في قاعدة البيانات: الأولى للأمر الجديد، والأمر المحفوظ بيفضل على ويفته</span>')
+    +'</div>';
+}
+
 /* زرار «أمر جديد» جوه مربع الحفظ بعد النجاح — من غير أي لمس لمنطق الحفظ */
 (function(){
   var _pocSaveBox = pocSaveBox;
   pocSaveBox=function(html){
     var h=String(html==null?'':html);
+    if((h.indexOf('ملخص الحفظ')>=0||h.indexOf('محفوظ قبل كده')>=0) && h.indexOf('poc-wave-sel')<0){
+      var cur=null;
+      if(POC.order&&POC.order.no&&POCR.orders&&POCR.orders.length){
+        var so=POCR.orders.filter(function(x){ return String(x.po_no||'')===String(POC.order.no); })[0];
+        if(so&&so.wave!=null) cur=Number(so.wave);
+      }
+      if(cur==null && POC.order && POC.order.wave!=null) cur=Number(POC.order.wave);
+      if(cur){ POC.wave=cur; if(POC.order) POC.order.wave=cur; if(POC_SAVE.pending&&POC_SAVE.pending.p_order) POC_SAVE.pending.p_order.wave=cur; }
+      h=h.replace('</h3>','</h3>'+pocWaveRow(cur));
+    }
     if(h.indexOf('أيام بعد الـDEADLINE')>=0){
       var dy=(POC.deliveryDay||POC.period.from||'');
       h=h.replace(/· أيام بعد الـDEADLINE: <b>[0-9]+<\/b>/,'· يوم التسليم: <b>'+pocEsc(dy?POC_CORE.dmy(dy):'—')+'</b>');
