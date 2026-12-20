@@ -3887,6 +3887,9 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
           <!-- إضافة فرع سريعة -->
           <div class="card" style="border:2px solid #E3F2FD">
             <div class="card-title"><i class="ti ti-building-store"></i> إدارة فروع المنسق</div>
+            <div style="background:#FFF8E1;border:1px solid #FFE0B2;border-radius:6px;padding:7px 10px;font-size:10.5px;color:#8B6F47;line-height:1.6;margin:8px 0 12px">
+              <i class="ti ti-info-circle"></i> شاشة إدارة المنسقين هي الشاشة الوحيدة لتكويد المنسق (النوع، المجموعة، خط السير، الفروع). أي تعديل هنا لا يغيّر نوع المنسق.
+            </div>
 
             <!-- اختيار المنسق -->
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:12px">
@@ -11049,6 +11052,9 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
       <button class="modal-close" onclick="closeModal('modal-edit-user')">✕</button>
     </div>
     <input type="hidden" id="eu-id"/>
+    <div style="background:#FFF8E1;border:1px solid #FFCC80;border-right:4px solid #E65100;color:#7A4B00;padding:10px 12px;border-radius:8px;font-size:12px;font-weight:600;line-height:1.7;margin-bottom:12px">
+      <i class="ti ti-alert-triangle"></i> هذه هي الشاشة الوحيدة لتكويد المنسق (النوع، المجموعة، خط السير، الفروع). أي تعديل في الشاشات الأخرى لا يغيّر نوع المنسق.
+    </div>
     <div class="form-grid">
       <div class="form-fld"><label class="form-lbl">الاسم</label><input type="text" id="eu-name"/></div>
       <div class="form-fld"><label class="form-lbl">الباسورد</label><input type="text" id="eu-pass" placeholder="اتركه فارغ لو مش عايز تغيّره"/></div>
@@ -26952,14 +26958,49 @@ function euFilterFixedBranches(){
   euRenderFixedBranchList(filtered);
 }
 
+// ══ نوع المنسق (تكويد): المصدر الوحيد users.user_type ══════════
+// شاشة «إدارة المنسقين ← تعديل بيانات المنسق» هي الشاشة الوحيدة لتكويد المنسق.
+// أي كتابة لـcoord_type في coord_route_assignments بتاخد القيمة من users.user_type للمنسق نفسه
+// (select بالاسم قبل الكتابة) — مش من قايمة على الشاشة ولا من متغير محلي.
+const COORD_TYPE_VALUES = ['متحرك','ثابت','ثابت كبار عملاء'];
+const COORD_CODING_NOTE = 'شاشة إدارة المنسقين هي الشاشة الوحيدة لتكويد المنسق (النوع، المجموعة، خط السير، الفروع). أي تعديل هنا لا يغيّر نوع المنسق.';
+
+async function repUserTypeFromDB(repName){
+  if(!repName) return {ok:false, reason:'empty', type:''};
+  try{
+    const r = await fetch(`${SUPABASE_URL}/rest/v1/users?select=user_type,role&name=eq.${encodeURIComponent(repName)}&limit=5`,{
+      headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}
+    });
+    const rows = r.ok ? await r.json().catch(()=>[]) : [];
+    const row = Array.isArray(rows) ? (rows.find(x=>x && x.role==='rep') || rows[0]) : null;
+    const t = (row && typeof row.user_type==='string') ? row.user_type.trim() : '';
+    if(!t) return {ok:false, reason:'missing', type:''};
+    if(!COORD_TYPE_VALUES.includes(t)) return {ok:false, reason:'invalid', type:t};
+    return {ok:true, type:t};
+  }catch(e){
+    return {ok:false, reason:'error', type:''};
+  }
+}
+
+function coordTypeErrorText(repName, res){
+  if(res && res.reason==='invalid') return `نوع المنسق "${repName}" في users.user_type = "${res.type}" ومش من (متحرك، ثابت، ثابت كبار عملاء) — صحّحه من شاشة إدارة المنسقين ← تعديل بيانات المنسق الأول.`;
+  if(res && res.reason==='error') return 'تعذر قراءة نوع المنسق من users — حاول تاني.';
+  return `المنسق "${repName}" ملوش user_type في users — حدّده من شاشة إدارة المنسقين ← تعديل بيانات المنسق الأول.`;
+}
+
 async function euToggleFixedBranchAssign(cb){
   const branchName = cb.dataset.branch;
   const repName = document.getElementById('eu-id')?.value||'';
   const grp  = document.getElementById('eu-group')?.value||'giza';
-  const type = document.getElementById('eu-type')?.value||'ثابت';
+  const uiType = document.getElementById('eu-type')?.value||'';
   if(!repName){ cb.checked=!cb.checked; alert('احفظ بيانات المنسق أولاً قبل التخصيص'); return; }
   cb.disabled=true;
   try{
+    // نوع المنسق مصدره users.user_type — مش قايمة eu-type اللي على الشاشة
+    const typeRes = await repUserTypeFromDB(repName);
+    if(!typeRes.ok){ cb.checked=!cb.checked; cb.disabled=false; alert(coordTypeErrorText(repName,typeRes)); return; }
+    // النوع اللي في القايمة مختلف عن المحفوظ ← مفيش كتابة. النوع بيتغيّر بحفظ المنسق بس
+    if(uiType && uiType!==typeRes.type){ cb.checked=!cb.checked; cb.disabled=false; alert('احفظ نوع المنسق الأول'); return; }
     const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
     if(cb.checked){
       _euFixedAssignedSet.add(branchName);
@@ -26968,7 +27009,7 @@ async function euToggleFixedBranchAssign(cb){
       // بالظبط سبب تعارضات زي ظهور فرع غلط/قديم لمنسق في شاشة وصح في شاشة تانية — فاتشالت.
       await fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments`,{
         method:'POST', headers:H,
-        body: JSON.stringify({grp, route:'', branch_name:branchName, rep_name:repName, coord_type:type, shift:'كامل'})
+        body: JSON.stringify({grp, route:'', branch_name:branchName, rep_name:repName, coord_type:typeRes.type, shift:'كامل'})
       });
     } else {
       _euFixedAssignedSet.delete(branchName);
@@ -27055,14 +27096,21 @@ async function euToggleBranchAssign(cb, route){
   const branchName = cb.dataset.branch;
   const repName = document.getElementById('eu-id')?.value||'';
   const grp  = document.getElementById('eu-group')?.value||'giza';
-  const type = document.getElementById('eu-type')?.value||'متحرك';
   if(!repName){ cb.checked=!cb.checked; alert('احفظ بيانات المنسق أولاً قبل التخصيص'); return; }
   cb.disabled=true;
   try{
     const H={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
     if(cb.checked){
-      // نقل موحد: branches + coord_route_assignments بيتزامنوا مع بعض بضربة واحدة
-      await moveBranchToRoute(null, branchName, route, grp, repName);
+      // نوع المنسق مصدره users.user_type — بنتأكد منه قبل النقل، وmoveBranchToRoute بياخده من نفس المصدر
+      const typeRes = await repUserTypeFromDB(repName);
+      if(!typeRes.ok){
+        cb.checked=false;
+        alert(coordTypeErrorText(repName,typeRes));
+      } else {
+        // نقل موحد: branches + coord_route_assignments بيتزامنوا مع بعض بضربة واحدة
+        const moved = await moveBranchToRoute(null, branchName, route, grp, repName);
+        if(!moved) cb.checked=false;   // الرسالة بتظهر من moveBranchToRoute
+      }
     } else {
       await fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments?rep_name=eq.${encodeURIComponent(repName)}&branch_name=eq.${encodeURIComponent(branchName)}`,{
         method:'DELETE', headers:H
@@ -27311,13 +27359,19 @@ async function addUser(){
       // بعد نجاح إضافة المنسق، سجّل كل فرع مختار في coord_route_assignments — المصدر الوحيد
       // لفرع المنسق الثابت اللي باقي النظام كله بيقرا منه (نفس منطق euToggleFixedBranchAssign)
       if(isFixed && selectedBranches.length){
-        const H2={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
-        await Promise.all(selectedBranches.map(branchName=>
-          fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments`,{
-            method:'POST', headers:H2,
-            body: JSON.stringify({grp, route:'', branch_name:branchName, rep_name:name, coord_type:type, shift:'كامل'})
-          }).catch(()=>{})
-        ));
+        // نوع المنسق مصدره users.user_type — بنقراه من users بعد إنشاء المنسق وقبل أي كتابة تخصيص
+        const typeRes = await repUserTypeFromDB(name);
+        if(!typeRes.ok){
+          alert(coordTypeErrorText(name,typeRes));
+        } else {
+          const H2={'Content-Type':'application/json','apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`,'Prefer':'return=minimal'};
+          await Promise.all(selectedBranches.map(branchName=>
+            fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments`,{
+              method:'POST', headers:H2,
+              body: JSON.stringify({grp, route:'', branch_name:branchName, rep_name:name, coord_type:typeRes.type, shift:'كامل'})
+            }).catch(()=>{})
+          ));
+        }
       }
       // reload من Supabase عشان يظهر فوراً
       await loadAdminUsers();
@@ -33331,9 +33385,7 @@ async function qbAssignBranch(){
   const repSel=document.getElementById('qb-rep');
   const repOpt=repSel.options[repSel.selectedIndex];
   const repName=repSel.value;
-  const repType=repOpt?.dataset?.type||'';
   const repGrp=repOpt?.dataset?.grp||'';
-  const isFixed=repType.startsWith('ثابت');
   const brSel=document.getElementById('qb-grp-branches');
   const brOpt=brSel.options[brSel.selectedIndex];
   const brId=brSel.value;
@@ -33344,6 +33396,10 @@ async function qbAssignBranch(){
 
   if(!repName){err.textContent='اختر المنسق أولاً';err.style.display='block';return;}
   if(!brId){err.textContent='اختر فرع من القائمة';err.style.display='block';return;}
+  // نوع المنسق مصدره users.user_type — هو اللي بيحدد المسار (ثابت/متحرك) كمان، مش dataset الـoption
+  const typeRes = await repUserTypeFromDB(repName);
+  if(!typeRes.ok){ err.textContent=coordTypeErrorText(repName,typeRes); err.style.display='block'; return; }
+  const isFixed = typeRes.type.startsWith('ثابت');
 
   const H={'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`};
 
@@ -33352,7 +33408,7 @@ async function qbAssignBranch(){
     const res=await fetch(`${SUPABASE_URL}/rest/v1/coord_route_assignments`,{
       method:'POST',
       headers:{...H,'Content-Type':'application/json','Prefer':'return=minimal'},
-      body:JSON.stringify({grp:repGrp||'giza', route:'', branch_name:brName, rep_name:repName, coord_type:repType, shift:'كامل'})
+      body:JSON.stringify({grp:repGrp||'giza', route:'', branch_name:brName, rep_name:repName, coord_type:typeRes.type, shift:'كامل'})
     });
     if(res.ok){
       ok.textContent=`✅ تم تعيين "${brName}" للمنسق`;
@@ -33758,10 +33814,12 @@ function renderRouteConflicts(){
   const card = document.getElementById('rt-conflicts-card');
   if(!card) return;
   if(!_rtConflicts.length){
-    card.innerHTML = '<div style="padding:14px;color:#1A7A4A;font-weight:700"><i class="ti ti-circle-check"></i> مفيش تعارضات — كل الفروع مسجلة تحت خط سير منسقها الصحيح ✓</div>';
+    card.innerHTML = `<div style="padding:7px 10px;font-size:10.5px;color:#8B6F47;background:#FFF8E1;border-bottom:1px solid #FFE0B2;line-height:1.6">${COORD_CODING_NOTE}</div>`+
+      '<div style="padding:14px;color:#1A7A4A;font-weight:700"><i class="ti ti-circle-check"></i> مفيش تعارضات — كل الفروع مسجلة تحت خط سير منسقها الصحيح ✓</div>';
     return;
   }
   card.innerHTML = `
+    <div style="padding:7px 10px;font-size:10.5px;color:#8B6F47;background:#FFF8E1;border-bottom:1px solid #FFE0B2;line-height:1.6">${COORD_CODING_NOTE}</div>
     <div style="padding:12px 14px;font-weight:700;color:#B45309;border-bottom:1px solid #FFCC80">
       <i class="ti ti-alert-triangle"></i> ${_rtConflicts.length} فرع — المنسق المسجل عليه غير تابع لخط السير المسجل على الفرع
     </div>
@@ -33814,8 +33872,10 @@ async function moveBranchToRoute(branchId, branchName, newRoute, newGrp, newRepN
   try{
     let coordType='متحرك';
     if(newRepName){
-      const u = await fetch(`${SUPABASE_URL}/rest/v1/users?select=user_type&name=eq.${encodeURIComponent(newRepName)}&limit=1`,{headers:HG}).then(r=>r.ok?r.json():[]).catch(()=>[]);
-      if(u && u[0] && u[0].user_type) coordType=u[0].user_type;
+      // نوع المنسق مصدره users.user_type — مفيش قيمة افتراضية بدل ما نكتب نوع غلط
+      const typeRes = await repUserTypeFromDB(newRepName);
+      if(!typeRes.ok){ alert(coordTypeErrorText(newRepName,typeRes)); return false; }
+      coordType = typeRes.type;
     }
     const patch={route:newRoute};
     if(newGrp) patch.grp=newGrp;
@@ -33967,7 +34027,13 @@ async function rdSaveRepOnBranch(brId, oldRep, routeName){
     // لو نوع المنسق الجديد "ثابت"/"ثابت كبار عملاء" بنكتب في coord_route_assignments بس (المصدر الوحيد)
     // ومنسيبش نسخة قديمة في branches. لو منسق متحرك، الآلية زي ما هي (كتابة في الحقل الثانوي).
     const [nu]=await fetch(`${SUPABASE_URL}/rest/v1/users?select=user_type,grp&name=eq.${encodeURIComponent(newRep)}&limit=1`,{headers:HG}).then(r=>r.ok?r.json():[]).catch(()=>[]);
-    const newRepType=nu?.user_type||'';
+    const newRepType=(nu?.user_type||'').trim();
+    // نوع المنسق مصدره users.user_type — لو ناقص أو مش من القيم المعتمدة مفيش كتابة خالص
+    if(!newRepType || !COORD_TYPE_VALUES.includes(newRepType)){
+      msg.style.display='block';msg.style.background='#FFEBEE';msg.style.color='#B71C1C';
+      msg.textContent=coordTypeErrorText(newRep,{reason:newRepType?'invalid':'missing',type:newRepType});
+      return;
+    }
     if(newRepType.startsWith('ثابت')){
       ok = await fetch(`${SUPABASE_URL}/rest/v1/branches?id=eq.${brId}`,{method:'PATCH',headers:H,body:JSON.stringify({[slot]:null})}).then(r=>r.ok).catch(()=>false);
       mtBrInvalidate();   // الكتابة على branches خلصت — الكاش يتبطل فورًا
@@ -48516,6 +48582,9 @@ async function repbalShareRepInventory(){
       <div><span style="color:var(--text2)">المجموعة: </span><b id="rd-grp">—</b></div>
       <div><span style="color:var(--text2)">المنسق: </span><b id="rd-rep">—</b></div>
       <div><span style="color:var(--text2)">مشرف المنطقة: </span><b id="rd-supervisor">—</b></div>
+    </div>
+    <div style="background:#FFF8E1;border:1px solid #FFE0B2;border-radius:6px;padding:7px 10px;font-size:10.5px;color:#8B6F47;line-height:1.6;margin-bottom:10px">
+      <i class="ti ti-info-circle"></i> شاشة إدارة المنسقين هي الشاشة الوحيدة لتكويد المنسق (النوع، المجموعة، خط السير، الفروع). أي تعديل هنا لا يغيّر نوع المنسق.
     </div>
     <div class="tbl-wrap" style="max-height:60vh;overflow:auto">
       <table>
