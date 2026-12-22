@@ -927,7 +927,7 @@ async function acctLogin(){
     if(e.code==='LOGIN_FAILED') lgErr('الاسم أو الباسورد غلط');
     else if(e.code==='LOGIN_LOCKED') lgErr('الحساب مقفول مؤقتاً، حاول بعد شوية' + acctUntilTxt(e.data));
     else if(e.code==='NET') lgErr('مفيش اتصال بالسيرفر — اتأكد من النت وحاول تاني');
-    else lgErr('حصل خطأ: ' + (e.code || e.message || 'مش معروف'));
+    else lgErr(acctFriendlyError(e));
   }finally{
     if(btn){ btn.disabled=false; btn.innerHTML='<i class="ti ti-login"></i> دخول'; }
   }
@@ -2144,41 +2144,207 @@ const UP = { kind:'custinv', mode:'add', fileName:'', file:null, rows:[], meta:n
              logId:'', preview:null, allowBig:false, mismatch:false, busy:false,
              pvKind:'', pvMode:'' };
 
-/* ── 3) نصوص الأخطاء والبلوكرز ────────────────────────────────── */
-const UP_ERR = {
-  MONTH_LOCKED:'الشهر ده اتقفل — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه',
-  RETURNS_REPLACE_ONLY:'المرتجعات بتترفع استبدال بس',
-  PERIOD_CROSSES_MONTH:'الملف فيه أكتر من شهر',
-  EMPTY_FILE:'الملف فاضي',
-  BAD_PERIOD:'الفترة غلط',
-  TOTALS_MISMATCH:'الأرقام اتغيرت بين المعاينة والتنفيذ — اعمل معاينة من جديد',
-  DELETE_TOO_MANY:'لازم تأكد المسح الكبير',
-  VERIFY_FAILED:'التحقق بعد الحفظ فشل واتلغى الرفع — ماتغيرش حاجة، بلّغ أحمد',
-  VERIFY_SCOPE_FAILED:'التحقق بعد الحفظ فشل واتلغى الرفع — ماتغيرش حاجة، بلّغ أحمد',
-  LOG_NOT_FOUND:'الرفعة دي مش موجودة، ابدأ من جديد',
-  BLOCKED:'فيه مشكلة في الملف',
-  NET:'مفيش اتصال بالسيرفر'
+/* ── 3) رسائل الأخطاء — دالة واحدة لكل أنواع الرفع ──────────────
+   كل رسالة بتظهر للمحاسب عربي بسيط: إيه المشكلة · فين بالظبط · يعمل إيه.
+   ممنوع يظهر للمحاسب كود داخلي أو نص إنجليزي أو اسم قيد — الأصل
+   (الكود أو نص السيرفر) بيتسجل في console.error بس.
+   acctFriendlyError(input, ctx)
+     input: كود، أو نص السيرفر، أو Error، أو مصفوفة أكواد (بلوكرز)
+     ctx  : {kind, kindLabel, file, branch, month, from, to, rows,
+             logId, fileTotal, serverTotal, blockers} */
+const ACCT_ERR = {
+  MONTH_LOCKED:             (c,raw)=> {
+    let m = c.month || '';
+    if(!m){                                   /* الكود ممكن ييجي معاه الشهر: MONTH_LOCKED:2026-11 */
+      const g = String(raw || '').match(/(\d{4})-(\d{2})/);
+      if(g) m = upMonth(g[1] + '-' + g[2] + '-01');
+    }
+    return 'الشهر' + (m ? ' ' + m : '') + ' مقفول، مينفعش الرفع عليه. كلّم الإدارة تفتحه';
+  },
+  RETURNS_REPLACE_ONLY:     ()=> 'المرتجعات بتترفع استبدال بس. حوّل الوضع لاستبدال وجرّب تاني',
+  PERIOD_CROSSES_MONTH:     ()=> 'الملف فيه أكتر من شهر. قسّم الملف وارفع كل شهر لوحده',
+  PERIOD_TOO_LONG:          ()=> 'الفترة اللي في الملف أطول من المسموح. ارفع شهر شهر',
+  EMPTY_FILE:               ()=> 'الملف فاضي، مفيش صفوف تترفع. اتأكد إنك اخترت الملف الصح',
+  EMPTY:                    ()=> 'الملف فاضي، مفيش صفوف تترفع. اتأكد إنك اخترت الملف الصح',
+  BAD_PERIOD:               ()=> 'الفترة اللي في الملف غلط. راجع تواريخ الملف وجرّب تاني',
+  BAD_BRANCH:               ()=> 'اسم الفرع مش واضح في الملف. اتأكد إن الملف فيه اسم الفرع',
+  BAD_CHUNK:                ()=> 'حصلت مشكلة وإحنا بنبعت صفوف الملف للسيرفر. جرّب ترفع تاني',
+  STAGE_INCOMPLETE:         ()=> 'الملف ماتبعتش كامل، حاول تاني',
+  STAGE_PARSE_MISMATCH:     ()=> 'الصفوف اللي وصلت للسيرفر مش قد اللي في الملف. جرّب ترفع تاني',
+  BAD_DATES:                ()=> 'فيه تواريخ بره الفترة المختارة. راجع عمود التاريخ في الملف',
+  BAD_KEYS:                 ()=> 'فيه فواتير من غير رقم أو فرع. كمّلهم في الملف وجرّب تاني',
+  DUP_KEYS:                 ()=> 'فيه فاتورة متكررة جوه الملف. شيل التكرار وجرّب تاني',
+  ORPHAN_ITEMS:             ()=> 'فيه أصناف من غير فاتورة. راجع الأصناف اللي ملهاش فاتورة في الملف',
+  DATE_MOVE_CROSS_MONTH:    ()=> 'تاريخ فاتورة موجودة اتغير لشهر تاني. ده محتاج مراجعة الإدارة قبل الرفع',
+  TOTALS_MISMATCH:          (c,raw)=> acctErrTotals(c, raw),
+  DELETE_TOO_MANY:          ()=> 'الرفع هيمسح عدد كبير من الفواتير. راجع الملف الأول، ولو ده صح علّم مربع التأكيد وجرّب تاني',
+  BIG_DELETE_NOT_CONFIRMED: ()=> 'الرفع هيمسح عدد كبير من الصفوف. علّم مربع التأكيد الأول وجرّب تاني',
+  VERIFY_FAILED:            ()=> 'الأرقام بعد الحفظ ماطابقتش وماتحفظش حاجة. جرّب تاني، ولو تكرر كلّم الإدارة',
+  VERIFY_SCOPE_FAILED:      ()=> 'الأرقام بعد الحفظ ماطابقتش وماتحفظش حاجة. جرّب تاني، ولو تكرر كلّم الإدارة',
+  LOG_NOT_FOUND:            ()=> 'الرفعة اتلغت أو انتهت، ابدأ من الأول',
+  UPLOAD_NOT_LOADING:       ()=> 'الرفعة دي مش جاهزة للحفظ، ابدأ من الأول',
+  ROWS_MISMATCH:            ()=> 'عدد السطور اللي في الملف مش زي اللي السيرفر استلمه. ابدأ الرفع من الأول',
+  OUT_OF_PERIOD:            ()=> 'فيه سطور بتاريخ بره الفترة المختارة. صلّح الملف الأول وجرّب تاني',
+  MONTH_APPROVED:           ()=> 'عمولات الشهر ده معتمدة، مينفعش ترفع تقرير مناديب عليه. كلّم الإدارة',
+  PERIOD_NOT_FINISHED:      ()=> 'تاريخ «إلى» لازم يكون يوم خلص. عدّل التاريخ وجرّب تاني',
+  BAD_FROM:                 ()=> 'الخصومات لازم تبدأ من أول الشهر. عدّل تاريخ «من» وجرّب تاني',
+  BAD_COLUMNS:              ()=> 'شكل أعمدة الملف مختلف عن التقرير. اتأكد إنه نفس التقرير ومن غير تعديل',
+  BRANCH_SHEET:             ()=> 'ده شيت فروع، مينفعش يترفع كتقرير مناديب. ارفعه من «خصومات العملاء الغير مباشرة»',
+  BAD_ROWS:                 ()=> 'مفيش صفوف صالحة في الملف. اتأكد إنه نفس التقرير ومن غير تعديل',
+  KIND_NOT_ALLOWED:         ()=> 'النوع ده مش متاح للرفع. كلّم الإدارة',
+  FROM_NOT_MONTH_START:     ()=> 'التقرير مش بادئ من أول الشهر. لو ده صح كمّل عادي',
+  OLDER_THAN_CURRENT:       ()=> 'في رفعة أحدث من دي لنفس الشهر. راجعها الأول قبل ما تحفظ',
+  HEADER_NOT_FOUND:         (c)=> 'الملف مش بالشكل المطلوب' + (c.kindLabel ? ' لنوع «' + c.kindLabel + '»' : '') + '. اتأكد إنك اخترت النوع الصح',
+  META:                     (c)=> ACCT_ERR.HEADER_NOT_FOUND(c),
+  ITEM:                     (c)=> ACCT_ERR.HEADER_NOT_FOUND(c),
+  PARSE_ERROR:              ()=> 'مقدرتش أفهم الملف. اتأكد إنه نفس التقرير ومن غير تعديل',
+  READ_FAILED:              ()=> 'مقدرتش أقرا الملف. اتأكد إنه ملف إكسل سليم (.xlsx) وجرّب تاني',
+  SESSION_INVALID:          ()=> 'الجلسة انتهت، اعمل دخول تاني',
+  NET:                      ()=> 'النت ضعيف أو الرفع أخد وقت، حاول تاني ومتقفلش الصفحة',
+  LOGIN_FAILED:             ()=> 'الاسم أو الباسورد غلط. راجعهم وجرّب تاني',
+  LOGIN_LOCKED:             ()=> 'الحساب مقفول مؤقتًا، حاول بعد شوية'
 };
-const UP_BLK = {
-  STAGE_PARSE_MISMATCH:'الملف اتبعت ناقص أو بشكل غلط، جرّب تاني',
-  STAGE_INCOMPLETE:'الشرائح ماوصلتش كلها، جرّب تاني',
-  EMPTY:'الملف فاضي',
-  BAD_DATES:'فيه تواريخ ناقصة أو برا الفترة',
-  BAD_KEYS:'فيه صفوف من غير رقم فاتورة/مفتاح',
-  DUP_KEYS:'فيه صفوف مكررة في الملف نفسه'
-};
-function upErrText(code){
-  const c = String(code||'');
-  if(UP_ERR[c]) return UP_ERR[c];
-  if(c === 'SESSION_INVALID') return 'انتهت الجلسة — ادخل تاني';
-  return 'حصل خطأ (' + c + ')، جرّب تاني ولو تكرر بلّغ أحمد';
+const ACCT_ERR_KEYS  = Object.keys(ACCT_ERR).sort((a,b)=> b.length - a.length);
+const ACCT_ERR_BLOCK = ['STAGE_INCOMPLETE','STAGE_PARSE_MISMATCH','EMPTY','BAD_DATES','BAD_KEYS','DUP_KEYS','ORPHAN_ITEMS','DATE_MOVE_CROSS_MONTH'];
+
+/* الكود/النص الأصلي زي ما جه من السيرفر أو من الـ Error */
+function acctErrText(input){
+  if(input == null) return '';
+  if(typeof input === 'string') return input.trim();
+  if(typeof input === 'number') return String(input);
+  const bits = [];
+  const code = input.code ? String(input.code) : '';
+  if(code) bits.push(code);
+  if(input.status) bits.push('HTTP' + input.status);
+  const msg = input.message ? String(input.message) : '';
+  if(msg && msg !== code) bits.push(msg);
+  if(input.data && typeof input.data === 'object'){
+    try{ const j = JSON.stringify(input.data); if(j && j !== '{}') bits.push(j); }catch(e){}
+  }
+  return bits.join(' | ').trim();
 }
-function upBlkText(w){
-  const c = String(w||'');
-  return UP_BLK[c] || c;
+/* نفس الـ ctx من غير بيانات المكان — للمسجّلة جوه قايمة (المكان بيتكتب مرة واحدة) */
+function acctErrNoWhere(c){
+  const o = {};
+  for(const k in c){
+    if(k === 'file' || k === 'branch' || k === 'from' || k === 'to' || k === 'rows') continue;
+    o[k] = c[k];
+  }
+  return o;
+}
+/* فين بالظبط: الملف والفرع والفترة وعدد الصفوف */
+function acctErrWhere(c){
+  const bits = [];
+  if(c.file)   bits.push('الملف: ' + c.file);
+  if(c.branch) bits.push('الفرع: ' + c.branch);
+  if(c.from || c.to) bits.push('الفترة: ' + (c.from ? acctFmtD(c.from) : '—') + ' — ' + (c.to ? acctFmtD(c.to) : '—'));
+  if(c.rows != null && c.rows !== '') bits.push('الصفوف: ' + upN(c.rows));
+  return bits.length ? ' · ' + bits.join(' · ') : '';
+}
+/* TOTALS_MISMATCH: اعرض الرقمين لو موجودين (من المعاينة أو من نص السيرفر) */
+function acctErrTotals(c, raw){
+  let fileT = (c.fileTotal   == null || c.fileTotal   === '') ? null : c.fileTotal;
+  let srvT  = (c.serverTotal == null || c.serverTotal === '') ? null : c.serverTotal;
+  if(fileT == null || srvT == null){
+    const nums = String(raw || '').match(/-?\d+(?:\.\d+)?/g) || [];
+    if(fileT == null && nums.length >= 1) fileT = nums[0];
+    if(srvT  == null && nums.length >= 2) srvT  = nums[1];
+  }
+  let t = 'الأرقام اللي في الملف مش مطابقة للي السيرفر حسبه';
+  if(fileT != null && srvT != null) t += ': في الملف ' + upMoney(fileT) + ' والسيرفر ' + upMoney(srvT);
+  return t + '. ماتحفظش وكلّم الإدارة';
+}
+/* فاتورة مكررة (duplicate key / unique constraint) — رقم الفاتورة والفرع لو موجودين */
+function acctErrDup(c, raw){
+  const bits = [];
+  const m = String(raw || '').match(/Key\s*\(([^)]*)\)\s*=\s*\(([^)]*)\)/i);
+  if(m){
+    const cols = m[1].split(','), vals = m[2].split(',');
+    for(let i=0;i<cols.length && i<vals.length;i++){
+      const cl = cols[i].trim().toLowerCase(), vl = vals[i].trim().replace(/^"+|"+$/g,'');
+      if(!vl || vl.toLowerCase() === 'null') continue;
+      if(/branch|فرع/.test(cl)) bits.push('الفرع: ' + vl);
+      else if(/inv|invoice|doc_no|فاتورة/.test(cl)) bits.push('رقم الفاتورة: ' + vl);
+    }
+  }
+  return 'فيه فاتورة مكررة' + (bits.length ? ' (' + bits.join(' · ') + ')' : '') + '. شيل التكرار من الملف أو صحّحه وجرّب تاني';
+}
+/* أكواد البلوكرز اللي جوه نص BLOCKED */
+function acctErrBlockList(raw){
+  const up = String(raw || '').toUpperCase();
+  const tail = up.replace(/^BLOCKED/, '').replace(/[^A-Z_]+/g, ' ').trim();
+  const out = [];
+  if(!tail) return out;
+  const toks = tail.split(/\s+/);
+  for(let i=0;i<toks.length;i++){
+    if(ACCT_ERR_BLOCK.indexOf(toks[i]) >= 0 && out.indexOf(toks[i]) < 0) out.push(toks[i]);
+  }
+  return out;
+}
+function acctFriendlyError(input, ctx){
+  const c = ctx || {};
+  /* قايمة بلوكرز: كل واحد بيتترجم لوحده */
+  if(Array.isArray(input)){
+    const out = [], cw = acctErrNoWhere(c);
+    for(let i=0;i<input.length;i++){
+      const one = acctFriendlyError(input[i], cw);
+      if(one && out.indexOf(one) < 0) out.push(one);
+    }
+    if(out.length) return out.join(' · ') + acctErrWhere(c);
+    input = 'BLOCKED';
+  }
+  const raw = acctErrText(input);
+  const up  = raw.toUpperCase();
+  /* الأصل (الكود الإنجليزي/اسم القيد/نص السيرفر) في الكونسول وبس */
+  try{ console.error('[acct-error]', raw || '(no code)', c.kind || '', c.file || '', c.logId || ''); }catch(e){}
+
+  let key = '';
+  if(/DUPLICATE KEY|UNIQUE CONSTRAINT|UNIQUE VIOLATION|ALREADY EXISTS/.test(up)) key = 'DUP_KEY';
+  else if(c.status === 401 || c.status === 403 || /^(HTTP)?\s*40[13]\b/.test(up)
+       || /UNAUTHORIZED|FORBIDDEN|JWT|SESSION_INVALID|SESSION EXPIRED|PGRST30[123]/.test(up)) key = 'SESSION_INVALID';
+  else if(/^(NET|TIMEOUT|ETIMEDOUT)$/.test(up)
+       || /TIMEOUT|TIMED OUT|FAILED TO FETCH|NETWORK ?ERROR|LOAD FAILED|ERR_NETWORK|ERR_INTERNET_DISCONNECTED|OFFLINE/.test(up)) key = 'NET';
+  else if(/^BLOCKED\b/.test(up)) key = 'BLOCKED';
+  else{
+    for(let i=0;i<ACCT_ERR_KEYS.length;i++){
+      const k = ACCT_ERR_KEYS[i];
+      if(up.indexOf(k) === 0){ key = k; break; }        /* أي نص يبدأ بالكود */
+    }
+    if(!key){
+      for(let i=0;i<ACCT_ERR_KEYS.length;i++){
+        const k = ACCT_ERR_KEYS[i];
+        if(k.length >= 6 && up.indexOf(k) >= 0){ key = k; break; }
+      }
+    }
+  }
+  if(key === 'DUP_KEY') return acctErrDup(c, raw) + acctErrWhere(c);
+  if(key === 'BLOCKED'){
+    const list = (Array.isArray(c.blockers) && c.blockers.length) ? c.blockers : acctErrBlockList(raw);
+    const lines = [], cw = acctErrNoWhere(c);
+    for(let i=0;i<list.length;i++){
+      const t = acctFriendlyError(list[i], cw);
+      if(t && lines.indexOf(t) < 0) lines.push(t);
+    }
+    return 'الملف فيه مشاكل والرفع مقفول لحد ما تتصلح: '
+         + (lines.length ? lines.join(' · ') : 'راجع الملف وجرّب تاني') + acctErrWhere(c);
+  }
+  const fn = ACCT_ERR[key];
+  if(!fn){
+    return 'حصلت مشكلة مش متوقعة. ماتحفظش حاجة. صوّر الشاشة وابعتها للإدارة'
+         + (c.logId ? '\nرقم الرفعة: ' + c.logId : '') + acctErrWhere(c);
+  }
+  return fn(c, raw) + acctErrWhere(c);
+}
+/* نص رسالة جاهز للعرض في HTML (سطر جديد = <br>) */
+function acctErrTextHtml(t){ return acctEsc(t).replace(/\n/g, '<br>'); }
+/* نفس الرسالة جاهزة للـ HTML */
+function acctErrHtml(input, ctx){
+  return acctErrTextHtml(acctFriendlyError(input, ctx));
 }
 function upCode(code){ const e = new Error(code); e.code = code; return e; }
-function upStop(msg){ const e = new Error('STOP'); e.code = 'STOP'; e.msg = msg; return e; }
+function upStop(msg){ const e = new Error('STOP'); e.code = 'STOP'; e.msg = msg;
+  try{ console.error('[acct-stop]', msg); }catch(_){ }      /* الأصل في الكونسول بس */
+  return e; }
 /* الردود ممكن ترجع كائن أو مصفوفة فيها كائن أو قيمة واحدة — بنوحّدها */
 function upObj(v){
   if(Array.isArray(v)) return (v.length && v[0] && typeof v[0]==='object') ? v[0] : {};
@@ -2436,7 +2602,7 @@ async function acctUpStart(){
     upProg(14, 'بنحلّل الملف…');
     await upTick();
     const parsed = acctUpParse(UP.kind, aoa);          // ← المحللات الحرفية
-    if(parsed && parsed.error) throw upStop(upParseErrText(parsed.error));
+    if(parsed && parsed.error) throw upStop(acctFriendlyError(parsed.error, {kindLabel:upKindLabel(), file:UP.fileName, logId:UP.logId}));
     const rows = (parsed && parsed.rows) ? parsed.rows : parsed;
     if(!Array.isArray(rows) || !rows.length) throw upCode('EMPTY_FILE');
     UP.rows = rows;
@@ -2480,16 +2646,14 @@ async function acctUpStart(){
     upLock(false);
   }
 }
-function upParseErrText(code){
-  const c = String(code||'');
-  if(c === 'header_not_found') return 'الملف مش بالشكل المطلوب لنوع «' + upKindLabel() + '»، اتأكد إنك اخترت النوع الصح';
-  return upErrText(c);
-}
 function upFail(e){
   const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
   if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
   if(code === 'STOP'){ showToast(e.msg || 'الرفع وقف', 5000); return; }
-  showToast(upErrText(code), 5000);
+  const m = UP.meta || {}, pv = UP.preview || {};
+  showToast(acctFriendlyError(e, {kind:UP.kind, file:UP.fileName, logId:UP.logId,
+    month:(m.dateMin ? upMonth(m.dateMin) : ''), from:m.dateMin, to:m.dateMax, rows:(UP.rows||[]).length,
+    fileTotal:m.total, serverTotal:pv.total, blockers:pv.blockers}), 5000);
 }
 
 /* ── 11) معاينة ───────────────────────────────────────────────── */
@@ -2528,7 +2692,9 @@ function upRenderPreview(pv, meta){
      + '</div>';
 
   if(bad){
-    h += '<div class="up-blk"><b>الأرقام مش متطابقة بين الملف والسيرفر</b>ماترفعش الملف ده — بلّغ أحمد.</div>';
+    h += '<div class="up-blk">'
+       + acctErrHtml('TOTALS_MISMATCH', {fileTotal:meta.total, serverTotal:pv.total})
+       + '</div>';
   }
 
   h += '<div class="up-kv">'
@@ -2560,7 +2726,7 @@ function upRenderPreview(pv, meta){
 
   if(blockers.length){
     h += '<div class="up-blk"><b>الملف فيه مشاكل — الرفع مقفول</b>';
-    for(let i=0;i<blockers.length;i++){ h += '• ' + acctEsc(upBlkText(blockers[i])) + '<br>'; }
+    for(let i=0;i<blockers.length;i++){ h += '• ' + acctErrHtml(blockers[i]) + '<br>'; }
     h += '</div>';
   }
 
@@ -2597,9 +2763,9 @@ async function acctUpApply(){
   if(UP.pvKind && (UP.kind !== UP.pvKind || UP.mode !== UP.pvMode)){
     showToast('الإعدادات اتغيّرت بعد المعاينة — ابدأ من جديد', 4500); return;
   }
-  if(upMismatch(pv, meta)){ showToast('الأرقام مش متطابقة بين الملف والسيرفر — ماترفعش وبلّغ أحمد', 5000); return; }
-  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast(UP_ERR.BLOCKED, 4000); return; }
-  if(pv.big_delete && !UP.allowBig){ showToast(UP_ERR.DELETE_TOO_MANY, 4000); return; }
+  if(upMismatch(pv, meta)){ showToast(acctFriendlyError('TOTALS_MISMATCH', {fileTotal:meta.total, serverTotal:pv.total, rows:meta.rows, file:UP.fileName, logId:UP.logId}), 5000); return; }
+  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast(acctFriendlyError('BLOCKED', {blockers:pv.blockers, file:UP.fileName, logId:UP.logId}), 5000); return; }
+  if(pv.big_delete && !UP.allowBig){ showToast(acctFriendlyError('DELETE_TOO_MANY', {file:UP.fileName, logId:UP.logId}), 4000); return; }
 
   upLock(true);
   try{
@@ -2797,32 +2963,14 @@ if(typeof module!=='undefined') module.exports={stmParseRows,stmParsePeriod,stmD
 const STMT_CHUNK = 1000;
 const STMT = { items: [], busy: false };
 
-const STMT_ERR = {
-  MONTH_LOCKED: 'الشهر ده مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه',
-  PERIOD_TOO_LONG: 'الكشف بيغطي أكتر من شهرين',
-  EMPTY_FILE: 'الملف فاضي',
-  BAD_PERIOD: 'الفترة غلط',
-  BAD_BRANCH: 'الفرع مش واضح في الملف',
-  BAD_CHUNK: 'فيه مشكلة في دفعة السطور — جرّب تاني',
-  LOG_NOT_FOUND: 'الرفعة دي مش موجودة، ابدأ من جديد',
-  UPLOAD_NOT_LOADING: 'الرفعة دي مش جاهزة للحفظ، ابدأ من جديد',
-  ROWS_MISMATCH: 'عدد السطور مش مطابق — ابدأ من جديد',
-  OUT_OF_PERIOD: 'فيه سطور برا الفترة',
-  BIG_DELETE_NOT_CONFIRMED: 'لازم تأكد الاستبدال الكبير',
-  NET: 'مفيش اتصال بالسيرفر'
-};
-function stmtErrText(code, extra){
-  const c = String(code || '');
-  let t = STMT_ERR[c];
-  if(!t) t = 'حصل خطأ (' + c + ')، جرّب تاني ولو تكرر بلّغ أحمد';
-  if(c === 'MONTH_LOCKED' && extra) t = 'الشهر ' + extra + ' مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه';
-  return t;
-}
 function stmtFail(it, e){
   const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
   if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
   it.state = 'err';
-  it.err = (e && e.code === 'STOP') ? (e.msg || 'الملف مش بالشكل المطلوب') : stmtErrText(code, it.monthName);
+  it.err = (e && e.code === 'STOP')
+    ? (e.msg || acctFriendlyError('BAD_COLUMNS', {kindLabel:'كشف حساب عملاء'}))
+    : acctFriendlyError(e, {kind:'stmt', branch:it.branch, logId:it.logId,
+        month:(it.from ? upMonth(it.from) : ''), from:it.from, to:it.to, rows:(it.lines||[]).length});
   acctStmtRender();
 }
 
@@ -2926,10 +3074,8 @@ async function acctStmtStart(){
 }
 function stmtParseMsg(err){
   const e = String(err || '');
-  if(STMT_ERR[e]) return STMT_ERR[e];
-  if(e === 'header_not_found') return 'الملف مش بالشكل المطلوب لكشف الحساب';
   if(/\s/.test(e)) return e;                 // رسالة جاهزة من المحلل نفسه
-  return 'الملف مش بالشكل المطلوب لكشف الحساب (' + e + ')';
+  return acctFriendlyError(e || 'header_not_found', {kindLabel:'كشف حساب عملاء'});
 }
 function acctStmtParse(aoa){
   if(typeof stmParseRows !== 'function') throw upStop('محلل الكشف لسه مش متثبت في النسخة دي');
@@ -2953,7 +3099,7 @@ function acctStmtRender(){
     if(it.state === 'parsing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنحلل الملف…</div>';
     if(it.state === 'uploading') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنبعت السطور… ' + acctEsc(it.prog || '') + '</div>';
     if(it.state === 'previewing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنجيب المعاينة…</div>';
-    if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctEsc(it.err || 'حصل خطأ') + '</div>';
+    if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctErrTextHtml(it.err || 'حصل خطأ') + '</div>';
     if(it.state === 'preview' && it.preview) h += acctStmtPreviewHtml(it, i);
     if(it.state === 'done') h += '<div class="up-ok">' + acctEsc(it.doneMsg || 'اتحفظ') + '</div>';
     if(it.state === 'cancelled') h += '<div class="up-warnbox">اتلغى — مفيش حاجة اتكتبت للملف ده.</div>';
@@ -3001,10 +3147,10 @@ function acctStmtPreviewHtml(it, i){
      + '</div>';
 
   if(mismatch){
-    h += '<div class="up-blk"><b>الحفظ متعطل</b>عدد سطور الملف مش مطابق للي السيرفر استلمه — ابدأ الرفع من جديد.</div>';
+    h += '<div class="up-blk"><b>الحفظ متعطل</b>' + acctErrHtml('ROWS_MISMATCH') + '</div>';
   }
   if(outP > 0){
-    h += '<div class="up-blk"><b>الحفظ متعطل</b>' + STMT_ERR.OUT_OF_PERIOD + ' (' + upN(outP) + ' سطر) — صلّح الملف الأول.</div>';
+    h += '<div class="up-blk"><b>الحفظ متعطل</b>' + acctErrHtml('OUT_OF_PERIOD', {rows:outP}) + '</div>';
   }
   if(big){
     h += '<div class="up-big">هتتمسح <b>' + upN(unmatched) + '</b> سطر موجودين ومش في الملف الجديد. ده استبدال كبير للفترة.'
@@ -3029,9 +3175,9 @@ async function acctStmtCommit(i){
   const it = STMT.items[i]; if(!it || STMT.busy || it.state !== 'preview') return;
   const pv = it.preview || {}, nw = pv.new || {};
   const rowsInFile = Number(pv.rows_in_file), newLines = Number(nw.lines);
-  if(!isNaN(rowsInFile) && !isNaN(newLines) && rowsInFile !== newLines){ showToast('الحفظ متعطل: عدد السطور مش مطابق', 4500); return; }
-  if(Number(pv.out_of_period) > 0){ showToast('الحفظ متعطل: ' + STMT_ERR.OUT_OF_PERIOD, 4500); return; }
-  if(pv.big_delete && !it.bigOk){ showToast(STMT_ERR.BIG_DELETE_NOT_CONFIRMED, 4500); return; }
+  if(!isNaN(rowsInFile) && !isNaN(newLines) && rowsInFile !== newLines){ showToast(acctFriendlyError('ROWS_MISMATCH', {file:it.name, branch:it.branch, logId:it.logId}), 4500); return; }
+  if(Number(pv.out_of_period) > 0){ showToast(acctFriendlyError('OUT_OF_PERIOD', {file:it.name, branch:it.branch, logId:it.logId, rows:pv.out_of_period}), 4500); return; }
+  if(pv.big_delete && !it.bigOk){ showToast(acctFriendlyError('BIG_DELETE_NOT_CONFIRMED', {file:it.name, logId:it.logId}), 4500); return; }
 
   STMT.busy = true; acctStmtRender();
   try{
@@ -3052,7 +3198,7 @@ async function acctStmtCommit(i){
   }catch(e){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
-    it.err = stmtErrText(code);
+    it.err = acctFriendlyError(e, {branch:it.branch, logId:it.logId, from:it.from, to:it.to});
     it.state = 'err';
   }finally{
     STMT.busy = false;
@@ -3070,7 +3216,8 @@ async function acctStmtCancel(i){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
     it.state = 'cancelled';
-    showToast('اتلغى محليًا — السيرفر مرجّع ' + code, 4000);
+    acctFriendlyError(e, {file:it.name, branch:it.branch, logId:it.logId});   // الأصل في الكونسول بس
+    showToast('اتلغى من الشاشة — الرفعة على السيرفر لسه معلّقة، كلّم الإدارة لو ظهرت', 4500);
   }finally{
     STMT.busy = false;
     acctStmtRender();
@@ -3341,23 +3488,6 @@ const INV_CHUNK = 2000;
 const EXT_CHUNK = 1000;
 const EXT = { items: [], busy: false, inv: null };
 
-const EXT_ERR = {
-  MONTH_LOCKED: 'الشهر مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده، كلم أحمد لو محتاج تفتحه',
-  PERIOD_TOO_LONG: 'الفترة أطول من المسموح (62 يوم) — ارفع شهر شهر',
-  BAD_DATES: 'فيه تواريخ ناقصة أو برا الفترة',
-  BAD_KEYS: 'فيه صفوف من غير مفتاح',
-  DUP_KEYS: 'فيه صفوف مكررة في الملف نفسه',
-  ORPHAN_ITEMS: 'فيه سطور أصناف من غير فاتورة',
-  STAGE_INCOMPLETE: 'الشرائح ماوصلتش كلها، جرّب تاني',
-  EMPTY: 'الملف فاضي',
-  TOTALS_MISMATCH: 'الأرقام اللي على السيرفر غير اللي في الملف — متحفظش وراجعني',
-  DELETE_TOO_MANY: 'لازم تأكد المسح الكبير',
-  VERIFY_FAILED: 'التحقق بعد الحفظ فشل واتلغى الرفع — ماتغيرش حاجة، بلّغ أحمد',
-  VERIFY_SCOPE_FAILED: 'التحقق بعد الحفظ فشل واتلغى الرفع — ماتغيرش حاجة، بلّغ أحمد',
-  LOG_NOT_FOUND: 'الرفعة دي مش موجودة، ابدأ من جديد',
-  NET: 'مفيش اتصال بالسيرفر'
-};
-function extErrText(c){ const k = String(c == null ? '' : c); return EXT_ERR[k] || k || 'حصل خطأ'; }
 function extKinds(){ return { inv:'تقارير الفواتير (فواتير + أصناف)', ind:'كشف الخصم غير المباشر', sret:'مرتجع كبار العملاء بالفرع' }; }
 function extIs(k){ return UP.kind === 'inv' || UP.kind === 'ind' || UP.kind === 'sret'; }
 function extFiles(){
@@ -3485,7 +3615,10 @@ async function acctInvStart(){
   }catch(e){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
-    EXT.inv = {stage:'err', err: (code === 'STOP') ? (e.msg || 'الملف مش بالشكل المطلوب') : extErrText(code)};
+    const v0 = EXT.inv || {};
+    EXT.inv = {stage:'err', err: (code === 'STOP')
+      ? (e.msg || acctFriendlyError('BAD_COLUMNS', {kindLabel:'تقارير الفواتير', file:v0.fileName}))
+      : acctFriendlyError(e, {kind:'inv', file:v0.fileName, month:(v0.from ? upMonth(v0.from) : ''), from:v0.from, to:v0.to, logId:v0.logId})};
     extRender();
   }finally{
     extLock(false);
@@ -3501,7 +3634,7 @@ function extInvHtml(){
     h += '<div class="pl-loading"><i class="ti ti-loader"></i> ' + acctEsc(v.txt || '…') + '</div>';
     return h + '</div>';
   }
-  if(v.stage === 'err') return h + '<div class="up-blk"><b>الرفع وقف</b>' + acctEsc(v.err || 'حصل خطأ') + '</div></div>';
+  if(v.stage === 'err') return h + '<div class="up-blk"><b>الرفع وقف</b>' + acctErrTextHtml(v.err || 'حصل خطأ') + '</div></div>';
   if(v.stage === 'done') return h + '<div class="up-ok">' + acctEsc(v.doneMsg || 'اتحفظ') + '</div></div>';
 
   const pv = v.preview || {};
@@ -3530,7 +3663,7 @@ function extInvHtml(){
        + '</tbody></table></div>';
   }
   if(blockers.length){
-    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctEsc(extErrText(b)) + '<br>').join('') + '</div>';
+    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctErrHtml(b) + '<br>').join('') + '</div>';
   }
   if(big){
     h += '<div class="up-big">هتتمسح <b>' + upN(del.invoices) + '</b> فاتورة و<b>' + upN(del.items) + '</b> سطر (المدى: ' + upN(del.scope_invoices) + ' فاتورة / ' + upN(del.scope_items) + ' سطر).'
@@ -3552,8 +3685,8 @@ async function acctInvCommit(){
   const v = EXT.inv;
   if(!v || v.stage !== 'preview' || EXT.busy) return;
   const pv = v.preview || {}, del = pv.del || {};
-  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast('الحفظ مقفول: ' + extErrText(pv.blockers[0]), 4500); return; }
-  if(del.big_delete && !v.bigOk){ showToast(EXT_ERR.DELETE_TOO_MANY, 4500); return; }
+  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast(acctFriendlyError('BLOCKED', {blockers:pv.blockers, kind:'inv', file:v.fileName, from:v.from, to:v.to, logId:v.logId}), 4500); return; }
+  if(del.big_delete && !v.bigOk){ showToast(acctFriendlyError('DELETE_TOO_MANY', {file:v.fileName, logId:v.logId}), 4500); return; }
   extLock(true);
   try{
     v.txt = 'بنحفظ…'; extRender();
@@ -3574,7 +3707,7 @@ async function acctInvCommit(){
   }catch(e){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
-    v.stage = 'err'; v.err = extErrText(code);
+    v.stage = 'err'; v.err = acctFriendlyError(e, {kind:'inv', file:v.fileName, month:(v.from ? upMonth(v.from) : ''), from:v.from, to:v.to, logId:v.logId});
   }finally{
     extLock(false); extRender();
   }
@@ -3638,7 +3771,9 @@ async function acctExtStart(){
         const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
         if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
         it.state = 'err';
-        it.err = (code === 'STOP') ? (e.msg || 'الملف مش بالشكل المطلوب') : extErrText(code);
+        it.err = (code === 'STOP')
+          ? (e.msg || acctFriendlyError('BAD_COLUMNS', {kindLabel:extKinds()[kind] || 'الملف'}))
+          : acctFriendlyError(e, {kind:kind, month:(it.from ? upMonth(it.from) : ''), from:it.from, to:it.to, logId:it.logId});
         extRender();
       }
     }
@@ -3682,7 +3817,7 @@ function extItemHtml(it, i){
   if(it.state === 'reading') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنقرا الملف…</div>';
   if(it.state === 'sending') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنبعت الصفوف… ' + acctEsc(it.prog || '') + '</div>';
   if(it.state === 'previewing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنجيب المعاينة…</div>';
-  if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctEsc(it.err || 'حصل خطأ') + '</div>';
+  if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctErrTextHtml(it.err || 'حصل خطأ') + '</div>';
   if(it.state === 'preview' && it.preview) h += extPreviewHtml(it, i);
   if(it.state === 'done') h += '<div class="up-ok">' + acctEsc(it.doneMsg || 'اتحفظ') + '</div>';
   if(it.state === 'cancelled') h += '<div class="up-warnbox">اتلغى — مفيش حاجة اتكتبت للملف ده.</div>';
@@ -3713,7 +3848,7 @@ function extPreviewHtml(it, i){
     h += '<div class="up-warnbox">فيه ' + upN(otherN) + ' قيد من ملفات تانية لنفس الفروع في الفترة دي (' + upMoney(other.amount) + ' ج): لو ده نفس الكشف مرفوع باسم ملف تاني هيتكرر.</div>';
   }
   if(blockers.length){
-    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctEsc(extErrText(b)) + '<br>').join('') + '</div>';
+    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctErrHtml(b) + '<br>').join('') + '</div>';
   }
   if(big){
     h += '<div class="up-big">هيتشال <b>' + upN(del.rows) + '</b> صف من <b>' + upN(del.scope) + '</b> في الفترة.'
@@ -3735,8 +3870,8 @@ async function acctExtCommit(i){
   const it = EXT.items[i];
   if(!it || it.state !== 'preview' || EXT.busy) return;
   const pv = it.preview || {}, del = pv.del || {};
-  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast('الحفظ مقفول: ' + extErrText(pv.blockers[0]), 4500); return; }
-  if(del.big_delete && !it.bigOk){ showToast(EXT_ERR.DELETE_TOO_MANY, 4500); return; }
+  if(Array.isArray(pv.blockers) && pv.blockers.length){ showToast(acctFriendlyError('BLOCKED', {blockers:pv.blockers, kind:UP.kind, file:it.name, from:it.from, to:it.to, logId:it.logId}), 4500); return; }
+  if(del.big_delete && !it.bigOk){ showToast(acctFriendlyError('DELETE_TOO_MANY', {file:it.name, logId:it.logId}), 4500); return; }
   extLock(true);
   try{
     it.state = 'committing'; extRender();
@@ -3759,7 +3894,7 @@ async function acctExtCommit(i){
   }catch(e){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
-    it.state = 'err'; it.err = extErrText(code);
+    it.state = 'err'; it.err = acctFriendlyError(e, {kind:UP.kind, month:(it.from ? upMonth(it.from) : ''), from:it.from, to:it.to, logId:it.logId});
   }finally{
     extLock(false); extRender();
   }
@@ -3833,26 +3968,6 @@ function idcParse(all){
 
 /* ══════════ نوعا «تقرير المناديب» و«الخصومات الغير مباشرة — الصافي» ══════════ */
 const REP_CHUNK = 500;
-const REP_ERR = {
-  MONTH_LOCKED: 'الشهر مقفول — الرفع متاح لحد يوم 5 من الشهر اللي بعده',
-  MONTH_APPROVED: 'عمولات الشهر ده معتمدة — مينفعش ترفع تقرير مناديب له',
-  PERIOD_NOT_FINISHED: '«إلى» لازم يكون يوم خلص',
-  BAD_PERIOD: 'الفترة غلط أو مش جوه شهر واحد',
-  BAD_FROM: 'الخصومات الغير مباشرة لازم تبدأ من أول الشهر',
-  BAD_COLUMNS: 'شكل الأعمدة مختلف — اتأكد إنه نفس التقرير ومن غير تعديل',
-  BRANCH_SHEET: 'ده شيت فروع — مينفعش لتقرير المناديب',
-  TOTALS_MISMATCH: 'الأرقام على السيرفر غير الملف — متحفظش وراجعني',
-  STAGE_INCOMPLETE: 'الشرائح ماوصلتش كلها، جرّب تاني',
-  STAGE_PARSE_MISMATCH: 'الصفوف مش مطابقة، جرّب تاني',
-  BAD_ROWS: 'فيه صفوف ناقصة',
-  EMPTY: 'الملف فاضي',
-  EMPTY_FILE: 'الملف فاضي',
-  VERIFY_FAILED: 'التحقق بعد الحفظ فشل واتلغى الرفع — بلّغ أحمد',
-  KIND_NOT_ALLOWED: 'النوع ده مش متاح',
-  FROM_NOT_MONTH_START: 'التقرير مش بادئ من أول الشهر — لو ده صح كمّل عادي',
-  NET: 'مفيش اتصال بالسيرفر'
-};
-function repErrText(c){ const k = String(c == null ? '' : c); return REP_ERR[k] || k || 'حصل خطأ'; }
 const REP = { busy:false, it:null };
 function repIs(){ return UP.kind === 'rep' || UP.kind === 'idc'; }
 function repCairoToday(){ return new Date(Date.now() + 3*3600e3).toISOString().slice(0,10); }
@@ -3936,22 +4051,22 @@ async function acctRepStart(){
   REP.it = it; repRender();
   if(!f){ it.state = 'err'; it.err = 'اختار ملف الأول'; repRender(); return; }
   const bad = repPeriodCheck(kind, from, to, repCairoToday());
-  if(bad){ it.state = 'err'; it.err = repErrText(bad); repRender(); return; }
+  if(bad){ it.state = 'err'; it.err = acctFriendlyError(bad, {kind:kind, from:from, to:to}); repRender(); return; }
   repLock(true);
   try{
     const wb = XLSX.read(await f.arrayBuffer(), {type:'array'});
     const all = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], {header:1, raw:true, defval:null});
-    if(!all || !all.length) throw upStop(REP_ERR.EMPTY);
+    if(!all || !all.length) throw upStop(acctFriendlyError('EMPTY', {kind:kind}));
     let rows;
     try{
       rows = (kind === 'idc') ? idcParse(all) : srrParseRows(all);
     }catch(pe){
       const msg = String((pe && pe.message) || '');
-      if(/شيت الفروع/.test(msg)) throw upStop(kind === 'idc' ? msg : REP_ERR.BRANCH_SHEET);
-      if(/شكل الأعمدة/.test(msg)) throw upStop(REP_ERR.BAD_COLUMNS);
-      throw upStop(msg || REP_ERR.BAD_ROWS);
+      if(/شيت الفروع/.test(msg)) throw upStop(kind === 'idc' ? msg : acctFriendlyError('BRANCH_SHEET'));
+      if(/شكل الأعمدة/.test(msg)) throw upStop(acctFriendlyError('BAD_COLUMNS'));
+      throw upStop(msg || acctFriendlyError('BAD_ROWS'));
     }
-    if(!rows || !rows.length) throw upStop(REP_ERR.BAD_ROWS);
+    if(!rows || !rows.length) throw upStop(acctFriendlyError('BAD_ROWS', {kind:kind}));
     it.rows = rows;
     it.state = 'sending'; repRender();
     const b = await acctRpc('acct_rep_begin', {p_token:S.token, p_kind:kind, p_from:from, p_to:to, p_file:it.name, p_rows:rows.length});
@@ -3972,7 +4087,8 @@ async function acctRepStart(){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
     it.state = 'err';
-    it.err = (code === 'STOP') ? (e.msg || REP_ERR.BAD_ROWS) : repErrText(code);
+    it.err = (code === 'STOP') ? (e.msg || acctFriendlyError('BAD_ROWS', {kind:kind}))
+                               : acctFriendlyError(e, {kind:kind, month:(it.from ? upMonth(it.from) : ''), from:it.from, to:it.to, logId:it.logId});
     repRender();
   }finally{
     repLock(false); repRender();
@@ -3986,7 +4102,7 @@ function repItemHtml(it){
   if(it.state === 'sending') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنبعت الصفوف… ' + acctEsc(it.prog || '') + '</div>';
   if(it.state === 'previewing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنجيب المعاينة…</div>';
   if(it.state === 'committing') h += '<div class="pl-loading"><i class="ti ti-loader"></i> بنحفظ…</div>';
-  if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctEsc(it.err || 'حصل خطأ') + '</div>';
+  if(it.state === 'err') h += '<div class="up-blk"><b>الملف مش هينرفع</b>' + acctErrTextHtml(it.err || 'حصل خطأ') + '</div>';
   if(it.state === 'preview' && it.preview) h += repPreviewHtml(it);
   if(it.state === 'done') h += '<div class="up-ok">' + acctEsc(it.doneMsg || 'اتحفظ') + '</div>';
   if(it.state === 'cancelled') h += '<div class="up-warnbox">اتلغى — مفيش حاجة اتكتبت.</div>';
@@ -4001,7 +4117,7 @@ function repPreviewHtml(it){
   const otherWarns = warns.filter(w=>w !== 'OLDER_THAN_CURRENT');
 
   let h = '';
-  if(it.commitErr) h += '<div class="up-blk"><b>الحفظ مرفوض</b>' + acctEsc(it.commitErr) + '</div>';
+  if(it.commitErr) h += '<div class="up-blk"><b>الحفظ مرفوض</b>' + acctErrTextHtml(it.commitErr) + '</div>';
   h += '<div class="up-cmp">'
         + '<div class="ok">صفوف: <b>' + upN(pv.rows) + '</b> · صافي: <b>' + upMoney(pv.total) + '</b></div>'
         + '<div class="ok">مبيعات: <b>' + upMoney(pv.sales) + '</b> · إشعارات: <b>' + upMoney(pv.notif) + '</b></div>'
@@ -4023,10 +4139,10 @@ function repPreviewHtml(it){
        + '<label class="up-chk"><input type="checkbox" ' + (it.olderOk ? 'checked' : '') + ' onchange="repConfirm(\'older\', this.checked)"/> أنا متأكد</label></div>';
   }
   if(otherWarns.length){
-    h += '<div class="up-warnbox">' + otherWarns.map(w=>'• ' + acctEsc(repErrText(w))).join('<br>') + '</div>';
+    h += '<div class="up-warnbox">' + otherWarns.map(w=>'• ' + acctErrHtml(w)).join('<br>') + '</div>';
   }
   if(blockers.length){
-    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctEsc(repErrText(b)) + '<br>').join('') + '</div>';
+    h += '<div class="up-blk"><b>الحفظ مقفول</b>' + blockers.map(b=>'• ' + acctErrHtml(b)).join('') + '</div>';
   }
   const needRep = !!rep && !it.replacesOk;
   const needOld = older && !it.olderOk;
@@ -4049,7 +4165,7 @@ async function acctRepCommit(){
   const pv = it.preview || {};
   const blockers = Array.isArray(pv.blockers) ? pv.blockers.filter(Boolean) : [];
   const warns = Array.isArray(pv.warnings) ? pv.warnings : [];
-  if(blockers.length){ showToast('الحفظ مقفول: ' + repErrText(blockers[0]), 4500); return; }
+  if(blockers.length){ showToast(acctFriendlyError('BLOCKED', {blockers:blockers, kind:it.kind, file:it.name, from:it.from, to:it.to, logId:it.logId}), 4500); return; }
   if(pv.replaces && !it.replacesOk){ showToast('لازم تعلّم إنك متأكد من الاستبدال', 4500); return; }
   if(warns.indexOf('OLDER_THAN_CURRENT') >= 0 && !it.olderOk){ showToast('في رفعة أحدث من دي — أكد الأول', 4500); return; }
   repLock(true);
@@ -4069,7 +4185,7 @@ async function acctRepCommit(){
     const code = (e && e.code) ? String(e.code) : 'UNKNOWN';
     if(code === 'SESSION_INVALID'){ acctSessionEnd(); return; }
     it.state = 'preview';
-    it.commitErr = repErrText(code);
+    it.commitErr = acctFriendlyError(e, {kind:it.kind, month:(it.from ? upMonth(it.from) : ''), from:it.from, to:it.to, logId:it.logId});
     showToast(it.commitErr, 5000);
     repRender();
     if(it.commitErr) it.err = '';
