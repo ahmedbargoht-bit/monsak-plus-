@@ -2503,7 +2503,7 @@ async function loadGoalTab(){
   body.innerHTML = '<div class="loading"><div class="spin"></div><span>جاري التحميل...</span></div>';
 
   try{
-    const [tgtRes, salesRes, retRes] = await Promise.all([
+    const [tgtRes, salesRes, retRes, aliasRows] = await Promise.all([
       _apiFetch(`${SUPABASE_URL}/rest/v1/rep_targets?month=eq.${month}&select=rep_name,target_amount,work_days&limit=500`,{headers:SB_HEADERS}),
       // الشهر بس (مش كل فواتير المندوب من أول ما اشتغل) — من الجدول الحالي + الأرشيف
       // (الفواتير الأقدم من 90 يوم بتتنقل للأرشيف، فشهر زي يوليو كان بيطلع ناقص)
@@ -2515,12 +2515,25 @@ async function loadGoalTab(){
         sbFetchAll('sales_returns', `?rep_name=eq.${repEnc}&deleted_at=is.null&return_date=gte.${monthStart}&return_date=lt.${nextMonthStart}&select=total_net,return_date`),
         sbFetchAll('sales_returns_archive', `?rep_name=eq.${repEnc}&deleted_at=is.null&return_date=gte.${monthStart}&return_date=lt.${nextMonthStart}&select=total_net,return_date`)
       ]).then(([a,b])=>[...(a||[]),...(b||[])]),
+      // (12/28) أسماء المندوبين البديلة: rep_targets و rep_achieved و rep_goal_discounts
+      // بيكتبوا الاسم القانوني، والفواتير والمرتجعات بتتسجل باسم حساب المندوب الأصلي.
+      // الجدول ده بيوسّع المطابقة بس — لو الجلب فشل (جدول مش موجود / مش مسموح للقراءة)
+      // sbFetchAll بترجع [] من غير ما ترمي خطأ، فبنكمّل بالاسم الأصلي زي الأول.
+      sbFetchAll('rep_name_alias', '?select=alias_name,canonical_name')
     ]);
 
     const allTgt      = tgtRes.ok   ? await tgtRes.json()   : [];
     // مطابقة الاسم مع تنظيف المسافات عشان نتجنب اختلاف التهجئة
     const norm = s => (s||'').trim().replace(/\s+/g,' ');
-    const tgtData = allTgt.filter(r => norm(r.rep_name) === norm(currentRep.name));
+    // (12/28) الاسم القانوني: rep_targets / rep_achieved / rep_goal_discounts بيتكتبوا بالاسم
+    // القانوني، فلازم نطابق بيه. لو المندوب مش في جدول الأسماء البديلة بنرجع لاسمه الأصلي.
+    const aliasMap = {};
+    (Array.isArray(aliasRows) ? aliasRows : []).forEach(a=>{
+      const k = norm(a && a.alias_name), v = norm(a && a.canonical_name);
+      if(k && v) aliasMap[k] = v;
+    });
+    const canonName = aliasMap[norm(currentRep.name)] || currentRep.name;
+    const tgtData = allTgt.filter(r => norm(r.rep_name) === norm(canonName));
     const allSales    = salesRes||[];
     const allRet      = retRes||[];
 
@@ -2547,7 +2560,7 @@ async function loadGoalTab(){
       const offRes = await _apiFetch(`${SUPABASE_URL}/rest/v1/rpc/rep_achieved`,{method:'POST',headers:{...SB_HEADERS,'Content-Type':'application/json'},body:JSON.stringify({p_month:month,p_to:null})});
       if(!offRes.ok) throw new Error('HTTP '+offRes.status);
       const offRows = await offRes.json();
-      const me = (offRows||[]).find(x=>norm(x.rep_name)===norm(currentRep.name));
+      const me = (offRows||[]).find(x=>norm(x.rep_name)===norm(canonName));
       net = me ? (+me.achieved||0) : 0;
       repAchievedOverridden = !!(me && me.report_as_of);
     }catch(e){ console.warn('rep_achieved',e); }
@@ -2557,7 +2570,7 @@ async function loadGoalTab(){
     try{
       const dRes = await _apiFetch(`${SUPABASE_URL}/rest/v1/rpc/rep_goal_discounts`,{method:'POST',headers:{...SB_HEADERS,'Content-Type':'application/json'},body:JSON.stringify({p_month:month})});
       const dArr = dRes.ok ? await dRes.json() : [];
-      const me = (dArr||[]).find(x=>norm(x.rep_name)===norm(currentRep.name));
+      const me = (dArr||[]).find(x=>norm(x.rep_name)===norm(canonName));
       if(me) discAmt = +me.disc||0;
     }catch(e){}
     net = preDisc - discAmt;
