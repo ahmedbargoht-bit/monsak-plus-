@@ -534,6 +534,7 @@ html,body{position:fixed;inset:0;width:100%;height:100%;overflow:hidden;font-fam
 .goal-box-num{font-size:18px;font-weight:900;color:var(--t1)}
 .goal-box-num.g{color:var(--g)}.goal-box-num.b{color:var(--b)}.goal-box-num.r{color:var(--r)}.goal-box-num.o{color:#C05621}
 .goal-box-lbl{font-size:9px;font-weight:600;color:var(--t3);margin-top:3px;line-height:1.4}
+.goal-box-sub{font-size:9px;font-weight:700;color:var(--t3);opacity:.7;margin-top:1px}
 .goal-proj-card{background:linear-gradient(135deg,#2C1A10,#5C3D2E);border-radius:14px;padding:14px;color:#EDE5D8}
 .goal-proj-title{font-size:10px;font-weight:700;opacity:.7;margin-bottom:6px}
 .goal-proj-row{display:flex;justify-content:space-between;align-items:center;margin-bottom:4px}
@@ -1797,13 +1798,15 @@ async function loadHomeScreen(){
   try{
     const todayStr=today();
     const [salesRes, returnsRes] = await Promise.all([
-      _apiFetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=eq.${encodeURIComponent(currentRep.name)}&delivery_date=eq.${todayStr}&deleted_at=is.null&select=branch_name,total_net`,{headers:SB_HEADERS}),
-      _apiFetch(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=eq.${encodeURIComponent(currentRep.name)}&return_date=eq.${todayStr}&deleted_at=is.null&select=branch_name,total_net`,{headers:SB_HEADERS})
+      _apiFetch(`${SUPABASE_URL}/rest/v1/sales_deliveries?rep_name=eq.${encodeURIComponent(currentRep.name)}&delivery_date=eq.${todayStr}&deleted_at=is.null&select=branch_name,total_net,total_tax`,{headers:SB_HEADERS}),
+      _apiFetch(`${SUPABASE_URL}/rest/v1/sales_returns?rep_name=eq.${encodeURIComponent(currentRep.name)}&return_date=eq.${todayStr}&deleted_at=is.null&select=branch_name,total_net,total_tax`,{headers:SB_HEADERS})
     ]);
     const sales = salesRes.ok ? await salesRes.json() : [];
     const rets = returnsRes.ok ? await returnsRes.json() : [];
-    const totalSales = sales.reduce((s,r)=>s+(+r.total_net||0),0);
-    const totalRets = rets.reduce((s,r)=>s+(+r.total_net||0),0);
+    // (12/28) أرقام المبيعات والمرتجع للمندوب بدون ضريبة = total_net − coalesce(total_tax,0)
+    // — نفس معادلة rep_achieved ولوحة التحكم.
+    const totalSales = sales.reduce((s,r)=>s+((+r.total_net||0)-(+r.total_tax||0)),0);
+    const totalRets = rets.reduce((s,r)=>s+((+r.total_net||0)-(+r.total_tax||0)),0);
     const net = totalSales - totalRets;
     // (12/12) "اتزار" = اتعمله توريد أو مرتجع النهارده — بيتستخدم في عدّاد تم/متبقي وعلامة الفرع
     _homeVisited = new Set([...sales.map(r=>r.branch_name), ...rets.map(r=>r.branch_name)].filter(Boolean));
@@ -2511,12 +2514,12 @@ async function loadGoalTab(){
       // الشهر بس (مش كل فواتير المندوب من أول ما اشتغل) — من الجدول الحالي + الأرشيف
       // (الفواتير الأقدم من 90 يوم بتتنقل للأرشيف، فشهر زي يوليو كان بيطلع ناقص)
       Promise.all([
-        sbFetchAll('sales_deliveries', `?rep_name=eq.${repEnc}&deleted_at=is.null&delivery_date=gte.${monthStart}&delivery_date=lt.${nextMonthStart}&select=total_net,delivery_date`),
-        sbFetchAll('sales_deliveries_archive', `?rep_name=eq.${repEnc}&deleted_at=is.null&delivery_date=gte.${monthStart}&delivery_date=lt.${nextMonthStart}&select=total_net,delivery_date`)
+        sbFetchAll('sales_deliveries', `?rep_name=eq.${repEnc}&deleted_at=is.null&delivery_date=gte.${monthStart}&delivery_date=lt.${nextMonthStart}&select=total_net,total_tax,delivery_date`),
+        sbFetchAll('sales_deliveries_archive', `?rep_name=eq.${repEnc}&deleted_at=is.null&delivery_date=gte.${monthStart}&delivery_date=lt.${nextMonthStart}&select=total_net,total_tax,delivery_date`)
       ]).then(([a,b])=>[...(a||[]),...(b||[])]),
       Promise.all([
-        sbFetchAll('sales_returns', `?rep_name=eq.${repEnc}&deleted_at=is.null&return_date=gte.${monthStart}&return_date=lt.${nextMonthStart}&select=total_net,return_date`),
-        sbFetchAll('sales_returns_archive', `?rep_name=eq.${repEnc}&deleted_at=is.null&return_date=gte.${monthStart}&return_date=lt.${nextMonthStart}&select=total_net,return_date`)
+        sbFetchAll('sales_returns', `?rep_name=eq.${repEnc}&deleted_at=is.null&return_date=gte.${monthStart}&return_date=lt.${nextMonthStart}&select=total_net,total_tax,return_date`),
+        sbFetchAll('sales_returns_archive', `?rep_name=eq.${repEnc}&deleted_at=is.null&return_date=gte.${monthStart}&return_date=lt.${nextMonthStart}&select=total_net,total_tax,return_date`)
       ]).then(([a,b])=>[...(a||[]),...(b||[])]),
       // (12/28) أسماء المندوبين البديلة: rep_targets و rep_achieved و rep_goal_discounts
       // بيكتبوا الاسم القانوني، والفواتير والمرتجعات بتتسجل باسم حساب المندوب الأصلي.
@@ -2552,8 +2555,9 @@ async function loadGoalTab(){
 
     const target   = +(tgtData[0]?.target_amount) || 0;
     const workDays = +(tgtData[0]?.work_days)     || 26;
-    const totalSales = salesData.reduce((s,r)=>s+(+r.total_net||0),0);
-    const totalRet   = retData.reduce((s,r)=>s+(+r.total_net||0),0);
+    // (12/28) إجمالي التوريد/المرتجع بدون ضريبة = total_net − coalesce(total_tax,0)
+    const totalSales = salesData.reduce((s,r)=>s+((+r.total_net||0)-(+r.total_tax||0)),0);
+    const totalRet   = retData.reduce((s,r)=>s+((+r.total_net||0)-(+r.total_tax||0)),0);
     let net          = totalSales - totalRet;
 
     // المحقق الرسمي من السيرفر (تقرير سيستم الشركة لحد آخر يوم مرفوع + فواتير التطبيق بعده، من غير ضريبة)
@@ -2616,11 +2620,13 @@ async function loadGoalTab(){
           <div class="goal-box-ico">📦</div>
           <div class="goal-box-num g">${fmt(totalSales)}</div>
           <div class="goal-box-lbl">إجمالي التوريد</div>
+          <div class="goal-box-sub">بدون ضريبة</div>
         </div>
         <div class="goal-box r">
           <div class="goal-box-ico">↩️</div>
           <div class="goal-box-num r">${fmt(totalRet)}</div>
           <div class="goal-box-lbl">إجمالي المرتجع</div>
+          <div class="goal-box-sub">بدون ضريبة</div>
         </div>
         <div class="goal-box b">
           <div class="goal-box-ico">📅</div>
