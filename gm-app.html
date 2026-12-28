@@ -70110,6 +70110,15 @@ async function blfAutoPopup(force){
   #sdv-root table.sdv-td tfoot tr{border-bottom:0}
   #sdv-root table.sdv-td tfoot td{background:transparent}
 }
+/* ── شريط أرقام تقرير الشركة (28/12/2026) — تحت تحذير التقرير وجنب سطر المصدر ── */
+#sdv-root .sdv-cr{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0 0}
+#sdv-root .sdv-cr .c{border:1px solid #EADFCB;border-radius:12px;padding:7px 10px;background:#FFFCF6}
+#sdv-root .sdv-cr .l{font-size:11.5px;color:#8B6F47;font-weight:800;line-height:1.6}
+#sdv-root .sdv-cr .v{font-size:18px;font-weight:900;color:var(--mt-brand,#731E2E);margin:1px 0}
+#sdv-root .sdv-cr .s{font-size:11px;color:#8B7B60}
+@media(max-width:600px){#sdv-root .sdv-cr{grid-template-columns:1fr}}
+#sdv-root .sdv-crnote{font-size:11px;color:#8B7B60;line-height:1.8;margin:4px 0 0}
+#sdv-root .sdv-crerr{background:#FDECEA;border:1px solid #E9A9A2;color:#A32D2D;border-radius:10px;padding:8px 10px;font-size:12px;font-weight:800;line-height:1.8;margin:10px 0 0}
 </style>
 <script>
 // ══ Sales Dashboard — العرض الجديد (sdv) ══
@@ -70140,8 +70149,13 @@ function sdvCapture(s){
       if(SDV.repKey!==key) return;                       // المستخدم غيّر اليوم وهو مستني
       let asOf=null;
       (off.rows||[]).forEach(x=>{ if(x && x.report_as_of && (!asOf || String(x.report_as_of)>asOf)) asOf=String(x.report_as_of); });
-      SDV.rep={key, asOf, err:null};
-    }catch(e){ if(SDV.repKey!==key) return; SDV.rep={key, asOf:null, err:(e&&e.message)||String(e)}; }
+      // أرقام تقرير الشركة (3 خانات تحت التحذير) — بعد ما asOf يتحدد، ونفس الرفعة اللي المحقق بيستخدمها
+      let cr=null, crErr=null;
+      try{ cr=await sdvRepCompany(s.month, iso); }
+      catch(e){ crErr=(e&&e.message)||String(e); try{ mtFault('لوحة المبيعات','أرقام تقرير الشركة (sys_rep_report_rows)',e); }catch(_){} }
+      if(SDV.repKey!==key) return;
+      SDV.rep={key, asOf, err:null, cr, crErr};
+    }catch(e){ if(SDV.repKey!==key) return; SDV.rep={key, asOf:null, err:(e&&e.message)||String(e), cr:null, crErr:null}; }
     sdvRender();
   })();
 }
@@ -70382,6 +70396,40 @@ document.addEventListener('visibilitychange',function(){
     if(SDVT.day&&SDVT.day.live&&sdvTodayPanelOn()){ sdvTodayStart(); sdvTodayTick(); }
   }catch(e){}
 });
+// ══ أرقام تقرير الشركة — شريط 3 خانات تحت تحذير التقرير (28/12/2026) ══
+// قراءة بس، من غير أي كتابة. نفس قاعدة rep_achieved: آخر رفعة status=active في الشهر المختار
+// و as_of <= اليوم المختار، وبعدها كل صفوفها (sys_rep_report_rows) من غير فلتر مندوب أو مشرف
+// ومن غير أي ربط بالأسماء. الكاش بالـ upload id: أيام بتشاور على نفس الرفعة مابتجيبش تاني.
+const SDVCR={byId:{}};
+function sdvCrH(){ return {'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}; }
+async function sdvRepCompany(month, iso){
+  const ur=`${SUPABASE_URL}/rest/v1/sys_rep_report_uploads?month=eq.${encodeURIComponent(month)}&status=eq.active&as_of=lte.${encodeURIComponent(iso)}&select=id,as_of&order=as_of.desc,uploaded_at.desc&limit=1`;
+  const r=await fetch(ur,{headers:sdvCrH()});
+  if(!r.ok) throw new Error('sys_rep_report_uploads HTTP '+r.status);
+  const ups=await r.json();
+  if(!Array.isArray(ups)) throw new Error('sys_rep_report_uploads: رد غير متوقع');
+  const u=ups[0]; if(!u||u.id==null) return null;                  // مفيش تقرير للشهر/اليوم ده
+  const id=String(u.id);
+  if(SDVCR.byId[id]) return SDVCR.byId[id];
+  const rows=await fetchAllRows(`${SUPABASE_URL}/rest/v1/sys_rep_report_rows?upload_id=eq.${encodeURIComponent(id)}&select=net,notif_disc`,sdvCrH());
+  let net=0, nd=0;
+  (rows||[]).forEach(x=>{ net+=Number(x&&x.net)||0; nd+=Number(x&&x.notif_disc)||0; });
+  const out={uploadId:u.id, asOf:String(u.as_of||'').slice(0,10), rows:(rows||[]).length, net, notif:nd, total:net+nd};
+  SDVCR.byId[id]=out; return out;
+}
+function sdvCrBarHTML(rep){
+  if(!rep) return '';                                              // لسه بيجيب — مفيش شريط ومفيش أصفار
+  if(rep.crErr) return `<div class="sdv-crerr">تعذّر تحميل أرقام تقرير الشركة</div>`;
+  const cr=rep.cr; if(!cr||!cr.asOf) return '';                     // مفيش تقرير → ماتعرضش حاجة
+  const dd=String(cr.asOf).slice(8,10)+'/'+String(cr.asOf).slice(5,7);
+  return `<div class="sdv-cr">
+    <div class="c"><div class="l">بيع الشركة لحد ${dd} (قبل الإشعارات)</div><div class="v">${sdvN(cr.total)}</div><div class="s">صافي التقرير + إشعارات الخصم</div></div>
+    <div class="c"><div class="l">إشعارات الخصم</div><div class="v">${sdvN(cr.notif)}</div><div class="s">خصم مسجّل في التقرير</div></div>
+    <div class="c"><div class="l">الصافي بعد الإشعارات</div><div class="v">${sdvN(cr.net)}</div><div class="s">صافي التقرير لوحده</div></div>
+  </div>
+  <div class="sdv-crnote">من تقرير الشركة نفسه (كل الصفوف) — ممكن يفرق شوية عن «المحقق» لأن المحقق مربوط بالمناديب.</div>
+  <div class="sdv-crnote">الأرقام بتتغير مع الشهر واليوم المختار، ومابتتغيرش مع فلتر المشرف (للقطاع كله).</div>`;
+}
 function sdvRender(){
   const box=document.getElementById('sdv-root'); if(!box) return;
   if(!SDV.snap){ box.innerHTML='<div class="sdv-empty">⏳ جاري تحميل الأرقام...</div>'; return; }
@@ -70413,6 +70461,7 @@ function sdvRender(){
     <div class="sdv-src">${repPending?'المصدر: بحدد آخر تقرير شركة…':(asOf?(asOf<selISO?`المصدر: تقرير الشركة لحد ${ddmm(asOf)} + فواتير التطبيق بعده`:`المصدر: تقرير الشركة لحد ${ddmm(asOf)}`):'المصدر: فواتير التطبيق فقط')+' · قبل الإشعارات · الضريبة مستبعدة'}${S.discApplied>0?` · خصم العملاء المسجّل ${sdvM(S.discApplied)} (مش مطروح من الرقم فوق)`:''}</div>
     ${noReport?`<div class="sdv-warn">⚠️ مفيش تقرير شركة لحد التاريخ ده — الرقم من فواتير التطبيق بس وممكن يكون أقل من الحقيقي</div>`:''}
     ${lagReport?`<div class="sdv-warn">⚠️ آخر تقرير شركة لحد ${ddmm(asOf)} — الأيام بعده محسوبة من فواتير التطبيق بس</div>`:''}
+    ${sdvCrBarHTML(rep)}
     ${SDV.how?`<div class="sdv-how">
       <div>• <b>الهدف الإجمالي</b> = مجموع أهداف المناديب في <b>rep_targets</b> لشهر ${sdvE(sdvMonLbl(S.month))} (نفس مصدر شاشة الأهداف الشهرية).</div>
       <div>• <b>الهدف لحد اليوم</b> = الهدف ÷ ${S.workDays} يوم شغل × ${S.workDaysPassed} يوم عدّوا (من غير الجمعة والإجازات).</div>
