@@ -72250,7 +72250,7 @@ async function ipSend(kind){
 // ══ العروض المفعلة للعملاء (ap) — نفس محتوى تاب "عروض الأسعار الثابتة" (spl-pane-promos) متنقل لتاب مستقل في الضبط ══
 function apMove(){ const pane=document.getElementById('spl-pane-promos'), host=document.getElementById('ap-host');
   if(pane&&host&&pane.parentElement!==host){ host.appendChild(pane); pane.dataset.moved='1'; pane.style.display=''; } }
-async function apLoad(){ apMove(); try{ await spLoadAll(); }catch(e){ console.warn('[apLoad]',e); } try{ splInitPromosTab(); }catch(e){ console.warn('[apLoad promos]',e); } try{ apfInit(); }catch(e){ console.warn('[apf]',e); } }
+async function apLoad(){ apMove(); try{ await spLoadAll(); }catch(e){ console.warn('[apLoad]',e); } try{ await apfEnsureClientLists(); }catch(e){ console.warn('[apLoad lists]',e); } try{ splInitPromosTab(); }catch(e){ console.warn('[apLoad promos]',e); } try{ apfInit(); }catch(e){ console.warn('[apf]',e); } }
 if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',apMove); else apMove();
 </script>
 <style id="apf-style">
@@ -72276,24 +72276,88 @@ table.apf-t th{background:#4B3C1A;color:#F2E4DC;font-size:11.5px;padding:7px;whi
 table.apf-t td{padding:6px;border-bottom:1px solid #F0E8D6;text-align:center;font-size:12.5px}
 table.apf-t td.nm{text-align:right;font-weight:700}
 table.apf-t td.pr{font-weight:900;color:#731E2E}
+.apf-pl{display:inline-block;font-size:9px;font-weight:700;background:#E8F5E9;color:#2E7D32;border:1px solid #A5D6A7;border-radius:8px;padding:0 5px;margin-right:4px;vertical-align:middle;white-space:nowrap}
 </style>
 <script>
 // ══ إضافة العروض بنفس شكل العروض الشهرية (apf) — العروض بتتحفظ في sales_promotions زي الأول (صف لكل عميل × صنف) ══
 const APF={cust:new Set(),cq:'',iq:'',items:[]};
 function apfE(s){ return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function apfBase(n){ const p=(_splPrices||[]).find(x=>x.snf_name===n); return p?(+p.price||0):0; }
-function apfAfter(it){ const b=apfBase(it.n), v=+it.val||0; if(!v) return null; return it.type==='percent'?(b?b*(1-v/100):null):v; }
+// (28/12) سعر الصنف لعميل واحد: قائمة الأسعار الاستثنائية النشطة (client_pricelists) لو فيها الصنف، وإلا السعر العام
+function apfListPrice(n, client){
+  if(!client) return null;
+  const L=(typeof _splClientLists!=='undefined'?_splClientLists:[])||[];
+  let hit=null;
+  L.forEach(pl=>{ if(!pl||!pl.active) return; if((pl.clients||[]).indexOf(client)===-1) return;
+    const it=(pl.products||[]).find(x=>x&&x.name===n);
+    if(it && it.price!=null && it.price!=='' && isFinite(+it.price)) hit=+it.price; });
+  return hit;
+}
+function apfBaseFor(n, client){ const lp=apfListPrice(n,client); return lp!=null?lp:apfBase(n); }
+// أسعار الصنف للعملاء المختارين: رقم واحد، أو «يختلف» لو مش كلهم بنفس السعر، أو السعر العام لو مفيش عميل مختار
+function apfBaseInfo(n){
+  const cs=[...APF.cust];
+  if(!cs.length) return {mixed:false, val:apfBase(n), fromList:false, rows:[]};
+  const rows=cs.map(c=>{ const lp=apfListPrice(n,c); return {c:c, v:apfBaseFor(n,c), list:(lp!=null)}; });
+  const vals=[...new Set(rows.map(r=>+r.v))];
+  if(vals.length===1) return {mixed:false, val:vals[0], fromList:rows.every(r=>r.list), rows:rows};
+  return {mixed:true, val:null, fromList:rows.some(r=>r.list), rows:rows};
+}
+function apfBadge(){ return '<span class="apf-pl" title="السعر من قائمة أسعار استثنائية للعميل">قائمة استثنائية</span>'; }
+function apfRowsTitle(rows){ return (rows||[]).map(r=>`${r.c}: ${(+r.v).toFixed(2)} ج`).join('\n'); }
+// علامة السعر في قايمة الاقتراحات وقايمة الأصناف، نفس منطق عمود «السعر الأساسي» في الجدول
+function apfPriceTag(n, sep){
+  sep = (sep==null?' · ':sep);
+  const bi=apfBaseInfo(n);
+  if(bi.mixed) return sep+'<span title="'+apfE(apfRowsTitle(bi.rows))+'">يختلف</span>';
+  if(!bi.val) return '';
+  return sep+bi.val.toFixed(2)+' ج'+(bi.fromList?' '+apfBadge():'');
+}
+function apfBaseCell(bi){
+  const badge=bi.fromList?apfBadge():'';
+  if(bi.mixed) return '<span title="'+apfE(apfRowsTitle(bi.rows))+'">يختلف</span>'+badge;
+  return (bi.val?bi.val.toFixed(2):'—')+badge;
+}
+// السعر بعد العرض بيتحسب من سعر كل عميل، ولو أسعار العملاء مختلفة بيظهر «من إلى»
+function apfAfterOf(it, base){ const b=+base||0, v=+it.val||0; if(!v) return null; return it.type==='percent'?(b?b*(1-v/100):null):v; }
+function apfAfter(it){ return apfAfterOf(it, apfBase(it.n)); }
+function apfAfterInfo(it, bi){
+  const v=+it.val||0;
+  if(!v) return {mixed:false, val:null, rows:[]};
+  if(it.type!=='percent') return {mixed:false, val:v, rows:[]};
+  const bases = bi.rows.length ? bi.rows : [{c:'', v:bi.val}];
+  const rows=bases.map(r=>({c:r.c, v:apfAfterOf(it, r.v)}));
+  const vals=[...new Set(rows.map(r=>(r.v==null?'':(+r.v).toFixed(2))))];
+  if(vals.length===1) return {mixed:false, val:(rows[0]?rows[0].v:null), rows:rows};
+  return {mixed:true, val:null, rows:rows};
+}
+function apfAfterCell(af){
+  if(af.mixed){
+    const vs=af.rows.filter(r=>r.v!=null).map(r=>+r.v);
+    if(!vs.length) return '—';
+    return '<span style="white-space:nowrap" title="'+apfE(af.rows.map(r=>`${r.c}: ${r.v==null?'—':(+r.v).toFixed(2)+' ج'}`).join('\n'))+'">من '+Math.min(...vs).toFixed(2)+'<br>إلى '+Math.max(...vs).toFixed(2)+'</span>';
+  }
+  return af.val==null?'—':(+af.val).toFixed(2)+' ج';
+}
+// قايمة الأسعار الاستثنائية بتتحمّل مع تاب «القوائم الاستثنائية» بس، فلازم نحمّلها هنا كمان قبل حساب الأسعار
+async function apfEnsureClientLists(){
+  try{
+    const r=await fetch(`${SUPABASE_URL}/rest/v1/products_db?key=eq.client_pricelists&select=value`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`}});
+    const d=r.ok?await r.json():[];
+    _splClientLists=d.length?JSON.parse(d[0].value||'[]'):[];
+  }catch(e){ console.warn('[apf client lists]',e); }
+}
 function apfInit(){ apfRenderCust(); apfRenderItems(); apfRenderTable(); }
 function apfRenderCust(){ const box=document.getElementById('apf-cust'); if(!box) return; const q=APF.cq.trim();
   const L=(_splClients||[]).map(c=>c.name).filter(n=>n&&(!q||n.includes(q)));
   box.innerHTML=L.map(n=>`<label><input type="checkbox" ${APF.cust.has(n)?'checked':''} data-n="${apfE(n)}" onchange="apfCust(this.dataset.n,this.checked)"> ${apfE(n)}</label>`).join('')||'<div style="padding:12px;color:#8B6F47;font-size:12px">مفيش عملاء</div>';
   document.getElementById('apf-cust-n').textContent=APF.cust.size?`${APF.cust.size} مختار`:''; apfSum(); }
-function apfCust(n,on){ on?APF.cust.add(n):APF.cust.delete(n); document.getElementById('apf-cust-n').textContent=APF.cust.size?`${APF.cust.size} مختار`:''; apfSum(); }
-function apfCustAll(on){ const q=APF.cq.trim(); (_splClients||[]).map(c=>c.name).filter(n=>n&&(!q||n.includes(q))).forEach(n=>on?APF.cust.add(n):APF.cust.delete(n)); apfRenderCust(); }
+function apfCust(n,on){ on?APF.cust.add(n):APF.cust.delete(n); document.getElementById('apf-cust-n').textContent=APF.cust.size?`${APF.cust.size} مختار`:''; apfRenderItems(); apfRenderTable(); apfSum(); }
+function apfCustAll(on){ const q=APF.cq.trim(); (_splClients||[]).map(c=>c.name).filter(n=>n&&(!q||n.includes(q))).forEach(n=>on?APF.cust.add(n):APF.cust.delete(n)); apfRenderCust(); apfRenderItems(); apfRenderTable(); }
 function apfSugList(){ const q=APF.iq.trim(), have=new Set(APF.items.map(i=>i.n)); return (_splProducts||[]).filter(p=>p.name&&!have.has(p.name)&&(!q||p.name.includes(q))).slice(0,60); }
 function apfRenderSug(){ const box=document.getElementById('apf-sug'); if(!box) return; const L=apfSugList();
   if(!APF.iq.trim()&&document.activeElement?.id!=='apf-iq'){ box.style.display='none'; return; }
-  box.innerHTML=L.map(p=>`<div data-n="${apfE(p.name)}" onmousedown="event.preventDefault();apfAdd(this.dataset.n)">${apfE(p.name)}<span>${[p.fea,p.cat].filter(Boolean).map(apfE).join(' · ')}${apfBase(p.name)?' · '+apfBase(p.name).toFixed(2)+' ج':''}</span></div>`).join('')||'<div style="color:#8B6F47">مفيش نتايج</div>';
+  box.innerHTML=L.map(p=>`<div data-n="${apfE(p.name)}" onmousedown="event.preventDefault();apfAdd(this.dataset.n)">${apfE(p.name)}<span>${[p.fea,p.cat].filter(Boolean).map(apfE).join(' · ')}${apfPriceTag(p.name)}</span></div>`).join('')||'<div style="color:#8B6F47">مفيش نتايج</div>';
   box.style.display='block'; }
 document.addEventListener('click',e=>{ const b=document.getElementById('apf-sug'); if(b&&b.style.display==='block'&&!e.target.closest('#apf-sug')&&e.target.id!=='apf-iq') b.style.display='none'; });
 function apfAddFirst(){ const q=APF.iq.trim(), L=apfSugList(), ex=L.find(p=>p.name===q)||L[0]; if(ex) apfAdd(ex.name); else showToast('مفيش صنف بالاسم ده'); }
@@ -72301,14 +72365,14 @@ function apfAdd(n){ if(APF.items.some(i=>i.n===n)) return; const t=document.getE
   APF.items.push({n,on:true,type:t,val:document.getElementById('apf-all-val')?.value||'',from:document.getElementById('apf-all-from')?.value||'',to:document.getElementById('apf-all-to')?.value||''});
   APF.iq=''; const i=document.getElementById('apf-iq'); if(i){ i.value=''; i.focus(); } apfRenderSug(); apfRenderItems(); apfRenderTable(); }
 function apfRenderItems(){ const box=document.getElementById('apf-items'); if(!box) return; const P=n=>(_splProducts||[]).find(p=>p.name===n)||{};
-  box.innerHTML=APF.items.map((it,i)=>`<label><input type="checkbox" ${it.on?'checked':''} onchange="APF.items[${i}].on=this.checked;apfRenderTable()"> ${apfE(it.n)}<span class="sub">${[P(it.n).fea,P(it.n).cat].filter(Boolean).map(apfE).join(' · ')}<br>${apfBase(it.n)?apfBase(it.n).toFixed(2)+' ج':''}</span></label>`).join('')||'<div style="padding:12px;color:#8B6F47;font-size:12px">ابحث عن صنف واضغط إضافة</div>';
+  box.innerHTML=APF.items.map((it,i)=>`<label><input type="checkbox" ${it.on?'checked':''} onchange="APF.items[${i}].on=this.checked;apfRenderTable()"> ${apfE(it.n)}<span class="sub">${[P(it.n).fea,P(it.n).cat].filter(Boolean).map(apfE).join(' · ')}<br>${apfPriceTag(it.n,'')}</span></label>`).join('')||'<div style="padding:12px;color:#8B6F47;font-size:12px">ابحث عن صنف واضغط إضافة</div>';
   document.getElementById('apf-item-n').textContent=APF.items.length?`${APF.items.filter(i=>i.on).length} صنف`:''; }
 function apfRenderTable(){ const tb=document.getElementById('apf-tbody'); if(!tb) return; const L=APF.items.map((it,i)=>[it,i]).filter(([it])=>it.on);
-  tb.innerHTML=L.map(([it,i],k)=>{ const a=apfAfter(it);
-    return `<tr><td>${k+1}</td><td class="nm">${apfE(it.n)}</td><td>${apfBase(it.n)?apfBase(it.n).toFixed(2):'—'}</td>
+  tb.innerHTML=L.map(([it,i],k)=>{ const bi=apfBaseInfo(it.n), af=apfAfterInfo(it,bi);
+    return `<tr><td>${k+1}</td><td class="nm">${apfE(it.n)}</td><td>${apfBaseCell(bi)}</td>
       <td><select onchange="APF.items[${i}].type=this.value;apfRenderTable()"><option value="final"${it.type==='final'?' selected':''}>سعر قطعي</option><option value="fixed"${it.type==='fixed'?' selected':''}>سعر ثابت (يخضع للخصم)</option><option value="percent"${it.type==='percent'?' selected':''}>نسبة خصم %</option></select></td>
       <td><input type="number" min="0" step="0.01" style="width:90px" value="${apfE(it.val)}" placeholder="${it.type==='percent'?'%':'ج'}" onchange="APF.items[${i}].val=this.value;apfRenderTable()"></td>
-      <td class="pr">${a==null?'—':a.toFixed(2)+' ج'}</td>
+      <td class="pr">${apfAfterCell(af)}</td>
       <td><input type="date" value="${apfE(it.from)}" onchange="APF.items[${i}].from=this.value;apfSum()"></td><td><input type="date" value="${apfE(it.to)}" onchange="APF.items[${i}].to=this.value;apfSum()"></td>
       <td><button type="button" class="apf-b" style="color:#B71C1C" title="شيل الصنف" onclick="APF.items.splice(${i},1);apfRenderItems();apfRenderTable()">✕</button></td></tr>`; }).join('')
     ||'<tr><td colspan="9" style="padding:18px;color:#8B6F47">لم يتم إضافة أصناف بعد</td></tr>';
