@@ -393,6 +393,10 @@ html,body{position:fixed;inset:0;width:100%;height:100%;overflow:hidden;font-fam
 .tax-btn{flex:1;padding:7px 4px;border-radius:9px;border:1.5px solid var(--bg3);background:var(--w);font-family:'Cairo',sans-serif;font-size:11px;font-weight:700;color:var(--t2);cursor:pointer;text-align:center;box-shadow:0 3px 0 var(--bg3);transition:all .15s;position:relative;top:0}
 .tax-btn:active{box-shadow:0 1px 0 var(--bg3);top:2px}
 .tax-btn.act{border-color:var(--cd);background:var(--c);color:var(--w);box-shadow:0 3px 0 #7A2E1E}
+/* (12/29) عميل معفي من الضريبة: زراري 5% و14% شكلهم معطّل والسطر التحت بيوضّح السبب */
+.tax-btn.dis{opacity:.4;pointer-events:none;cursor:not-allowed;box-shadow:0 3px 0 var(--bg3)}
+.tax-exempt-note{font-size:10px;font-weight:800;color:#8A4B08;background:#FFF3CD;border:1px solid #F0C36D;border-radius:8px;padding:4px 8px;margin-top:6px;display:none}
+.toast.warn{background:#B45309;color:#FFF}
 
 /* كروت النوع (الطحان / تمراتي) */
 .fea-row{display:flex;gap:6px;flex-wrap:wrap}
@@ -665,6 +669,7 @@ html,body{position:fixed;inset:0;width:100%;height:100%;overflow:hidden;font-fam
         <div class="tax-btn" onclick="setTax(5,this)">ضريبة 5%</div>
         <div class="tax-btn" onclick="setTax(14,this)">ضريبة 14%</div>
       </div>
+      <div class="tax-exempt-note" id="tax-exempt-note">العميل ده معفي من الضريبة — الفاتورة بدون ضريبة</div>
     </div>
     <div id="fea-section">
       <div class="sec-lbl">النوع</div>
@@ -758,6 +763,7 @@ html,body{position:fixed;inset:0;width:100%;height:100%;overflow:hidden;font-fam
         <div class="tax-btn" onclick="setRetTax(5,this)">ضريبة 5%</div>
         <div class="tax-btn" onclick="setRetTax(14,this)">ضريبة 14%</div>
       </div>
+      <div class="tax-exempt-note" id="ret-tax-exempt-note">العميل ده معفي من الضريبة — الفاتورة بدون ضريبة</div>
     </div>
     <div id="ret-fea-section">
       <div class="sec-lbl">النوع</div>
@@ -1310,6 +1316,7 @@ let _branchSpecialPLCache = null; // قوائم الأسعار الاستثنا�
 let _clientPLCache = null;        // قوائم الأسعار الخاصة بالعملاء (أسعار محددة لكل صنف)
 let _branchClientCache = null;
 let _clientPromoCache = null;
+let _taxExemptCache = null, _taxExemptAt = 0;   // (12/29) أسماء العملاء المعفيين من الضريبة (sales_clients.tax_exempt)
 
 let visitState = {branch:'',route:'',client:'',fea:null,cat:null,quantities:{},discounts:{},prices:{},taxPct:0};
 let returnState = {branch:'',route:'',client:'',fea:null,cat:null,quantities:{},discounts:{},prices:{},editIdx:null,items:[],taxPct:0};
@@ -1318,8 +1325,11 @@ let invoiceState = {branch:'',client:'',route:'',discounts:{},prices:{},items:[]
 // ══════════════ HELPERS ══════════════
 const $ = id => document.getElementById(id);
 
-function showToast(msg, ms=2500){
-  const t=$('toast'); t.textContent=msg; t.classList.add('on');
+function showToast(msg, ms=2500, kind){
+  const t=$('toast'); t.textContent=msg;
+  // (12/29) توست برتقالي (warn) للتحذير اللي مش خطأ قاتل — زي فشل تحميل بيانات الإعفاء من الضريبة
+  if(kind==='warn') t.classList.add('warn'); else t.classList.remove('warn');
+  t.classList.add('on');
   setTimeout(()=>t.classList.remove('on'), ms);
 }
 
@@ -1957,16 +1967,83 @@ async function loadClientNewPrices(){
   }catch(e){ if(!_clientNewPriceCache) _clientNewPriceCache={}; }
   return _clientNewPriceCache;
 }
+// ── (12/29) إعفاء العميل من الضريبة ───────────────────────────
+// sales_clients.tax_exempt = true معناه العميل ده بيتحاسب بدون ضريبة مهما كان tax_pct بتاع الصنف.
+// لوحة التحكم (mt-admin — splBuildMemberPriceRows) بتقرا العمود ده وبتصفّر الضريبة، لكن التطبيق
+// هنا كان مش بيقراه خالص: الضريبة بتتاخد من sales_prices.tax_pct لكل صنف، فالعميل المعفي كان
+// بيشوف أسعار بضريبة والمندوب لازم يفتكر يختار «بدون ضريبة» بإيده. ده عرض + خطر غلط بشري بس.
+// الإعفاء بيصفّر الضريبة فقط — السعر والخصم والعروض زي ما هما.
+async function loadTaxExemptClients(){
+  if(_taxExemptCache && Date.now()-_taxExemptAt<120000) return _taxExemptCache;
+  try{
+    const rows=await sbFetch('sales_clients','?deleted_at=is.null&tax_exempt=eq.true&select=name');
+    const s=new Set();
+    (Array.isArray(rows)?rows:[]).forEach(r=>{ const n=String((r&&r.name)||'').trim(); if(n) s.add(n); });
+    _taxExemptCache=s; _taxExemptAt=Date.now();
+  }catch(e){
+    // فشل الجلب: لو فيه كاش قديم نستعمله. لو مفيش كاش: توست برتقالي ونكمّل بالسلوك الحالي
+    // (الضريبة زي ما هي) — البيع مايتقفلش عشان مشكلة نت. بنسجّل الوقت برضه عشان التوست
+    // مايتكررش مع كل نداء في نفس الدقيقتين.
+    if(!_taxExemptCache) _taxExemptCache=new Set();
+    _taxExemptAt=Date.now();
+    showToast('⚠️ تعذر تحميل بيانات الإعفاء من الضريبة', 3500, 'warn');
+  }
+  return _taxExemptCache||new Set();
+}
+function isClientTaxExempt(clientName){
+  if(!clientName) return false;
+  if(!_taxExemptCache || !_taxExemptCache.size) return false;
+  return _taxExemptCache.has(String(clientName).trim());
+}
+// نسخة من الأسعار بضريبة صفر لكل صنف (السعر والخصم والعروض زي ما هما)
+function _zeroTaxPrices(prices){
+  const out={};
+  Object.entries(prices||{}).forEach(([n,p])=>{ out[n]=Object.assign({},p,{tax_pct:0}); });
+  return out;
+}
+// حارس أخير قبل التجميع بالضريبة وقبل الإرسال: أي صنف ضريبته أكبر من صفر لعميل معفي بيتصفّر.
+// تحصين لو أي مسار (قديم أو جديد) مامرش على pricesForClient.
+function forceTaxExempt(items){
+  if(!Array.isArray(items)) return items;
+  if(!isClientTaxExempt(invoiceState.client)) return items;
+  items.forEach(it=>{ if(it && it.tax_pct) it.tax_pct=0; });
+  return items;
+}
+// تثبيت شاشة البيع/المرتجع على «بدون ضريبة» للعميل المعفي (زراري 5% و14% معطّلين + سطر توضيحي)،
+// وترجيعهم شغالين لأي عميل تاني — عشان الحالة ماتفضلش عالقة من العميل اللي قبله.
+function applyTaxExemptUI(isReturn, exempt){
+  const st = isReturn?returnState:visitState;
+  const sel = document.getElementById(isReturn?'ret-tax-selector':'tax-selector');
+  const note = document.getElementById(isReturn?'ret-tax-exempt-note':'tax-exempt-note');
+  if(!sel) return;
+  const btns = sel.querySelectorAll('.tax-btn');
+  btns.forEach((b,i)=>{
+    b.classList.remove('dis');
+    if(i===0) b.classList.add('act'); else b.classList.remove('act');
+  });
+  if(exempt){
+    st.taxPct = 0;
+    btns.forEach((b,i)=>{ if(i>0) b.classList.add('dis'); });
+    if(note) note.style.display='block';
+  } else if(note){
+    note.style.display='none';
+  }
+}
+
 async function pricesForClient(prices, client){
   if(!client) return prices;
+  // (12/29) الإعفاء بيتطبق قبل أي return بدري — العميل المعفي ممكن يكون ملوش أسعار جديدة،
+  // والدالة كانت بترجع prices زي ما هي في الحالة دي فالضريبة تفضل موجودة.
+  await loadTaxExemptClients();
+  const exempt = isClientTaxExempt(client);
   const np=(await loadClientNewPrices())[client];
-  if(!np) return prices;
+  if(!np) return exempt?_zeroTaxPrices(prices):prices;
   const out=Object.assign({},prices);
   // (12/12) ضريبة الصنف بتتاخد من سجله في قايمة الأسعار الأساسية. قبل كده لو الصنف مش موجود
   // في القايمة كان بياخد ضريبة 0 ويتحط في قسم «بدون ضريبة» غلط (بند 26). مفيش سجل أساسي = مفيش
   // بيع، وحارس الأسعار في المراجعة بيقول للمندوب اسم الصنف.
   Object.entries(np).forEach(([n,v])=>{ if(!prices[n]) return; out[n]=Object.assign({},prices[n],{price:v}); });
-  return out;
+  return exempt?_zeroTaxPrices(out):out;   // (12/29) الإعفاء بيصفّر الضريبة بعد أسعار العميل الجديدة
 }
 
 // ── قوائم الأسعار الاستثنائية ──────────────────────────────
@@ -3949,6 +4026,8 @@ async function openDelVisit(branch){
     const prices = await pricesForClient(prices0, branch.client_name);
     visitState._pdb = pdb;
     visitState._prices = prices;
+    // (12/29) إعفاء العميل: نصغّر taxPct ونعطّل زراري 5%/14% قبل بناء الأصناف
+    applyTaxExemptUI(false, isClientTaxExempt(branch.client_name));
     buildFeaButtons(pdb);
   }catch(e){ showToast('تعذّر تحميل الأصناف'); }
 
@@ -4010,6 +4089,8 @@ function buildClientPLProducts(pdb, prices){
 }
 
 function setTax(pct, el){
+  // (12/29) عميل معفي: الضغط على 5%/14% بيتجاهل — الإعفاء بيصفّر الضريبة بس
+  if(isClientTaxExempt(visitState.client) && pct!==0) return;
   visitState.taxPct = pct;
   document.querySelectorAll('#tax-selector .tax-btn').forEach(b=>b.classList.remove('act'));
   el.classList.add('act');
@@ -4294,6 +4375,7 @@ function renderInvoice(){
     {label:'أصناف خاضعة لضريبة 14%',tax:14,cls:'tt14',items:[]},
     {label:'أصناف خاضعة لضريبة 5%',tax:5,cls:'tt5',items:[]},
   ];
+  forceTaxExempt(items); // (12/29) حارس أخير: أي صنف ضريبته > 0 لعميل معفي بيتصفّر قبل التجميع بالضريبة
   items.forEach(item=>{const g=groups.find(g=>g.tax===item.tax_pct)||groups[0];g.items.push(item);});
 
   let html='';let grandBefore=0,grandDisc=0,grandTax=0,grandTotal=0;
@@ -4425,6 +4507,7 @@ async function sendInvoice(mode){
   if(blockUncategorized(items.map(i=>i.name), (mode==='returns'?returnState:visitState).clientPL)) return;
 
   const groups=[{tax:0,prefix:'',items:[]},{tax:14,prefix:'A',items:[]},{tax:5,prefix:'B',items:[]}];
+  forceTaxExempt(items); // (12/29) حارس أخير: أي صنف ضريبته > 0 لعميل معفي بيتصفّر قبل التجميع بالضريبة
   items.forEach(item=>{const g=groups.find(g=>g.tax===item.tax_pct)||groups[0];g.items.push(item);});
 
   const isReturn=mode==='returns';
@@ -4475,7 +4558,8 @@ async function sendInvoice(mode){
           items:g.items.map(i=> isReturn
             ? {name:i.name,qty:i.qty,price:i.price,total:i.total,valid_qty:(i.validQty!=null?i.validQty:i.qty),damaged_qty:(i.damagedQty!=null?i.damagedQty:0)}
             : {name:i.name,qty:i.qty,price:i.price,total:i.total}),
-          invoice_type:g.tax===0?'no_tax':g.tax===14?'tax_14':'tax_5',
+          // (12/29) العميل المعفي فاتورته no_tax دايمًا حتى لو حارس الأصناف مامرش لأي سبب
+          invoice_type:(g.tax===0||isClientTaxExempt(invoiceState.client))?'no_tax':g.tax===14?'tax_14':'tax_5',
           invoice_number:(attempts===1 ? invNoFor(prefixBase+g.prefix) : (invoiceState._invNos[prefixBase+g.prefix]=getInvoiceNumber(prefixBase+g.prefix))),
           total_before_discount:parseFloat(sub.toFixed(2)),
           total_after_discount:parseFloat(after.toFixed(2)),
@@ -4538,6 +4622,7 @@ function exportPDF(mode){
     {label:isReturn?'مرتجع خاضع لضريبة 14%':'أصناف تخضع لضريبة 14%',tax:14,prefix:isReturn?'RA':'A',items:[]},
     {label:isReturn?'مرتجع خاضع لضريبة 5%':'أصناف تخضع لضريبة 5%',tax:5,prefix:isReturn?'RB':'B',items:[]},
   ];
+  forceTaxExempt(items); // (12/29) حارس أخير: أي صنف ضريبته > 0 لعميل معفي بيتصفّر قبل التجميع بالضريبة
   items.forEach(item=>{const g=groups.find(g=>g.tax===item.tax_pct)||groups[0];g.items.push(item);});
 
   let sections='';let grandTotal=0,grandBefore=0,grandDisc=0,grandTax=0;
@@ -4722,6 +4807,8 @@ async function openRetVisit(branch){
     const prices = await pricesForClient(prices0, returnState.client);
     returnState._pdb=pdb;
     returnState._prices=prices;
+    // (12/29) إعفاء العميل على المرتجع بنفس منطق البيع
+    applyTaxExemptUI(true, isClientTaxExempt(returnState.client));
     // لو للعميل قائمة أسعار خاصة → اعرض أصنافها مباشرة بدون fea/cat
     if(returnState.clientPL && Object.keys(returnState.clientPL).length){
       $('ret-fea-row').innerHTML='';
@@ -4777,6 +4864,8 @@ function buildRetClientPLProducts(pdb, prices){
 }
 
 function setRetTax(pct, el){
+  // (12/29) عميل معفي: الضغط على 5%/14% بيتجاهل — الإعفاء بيصفّر الضريبة بس
+  if(isClientTaxExempt(returnState.client) && pct!==0) return;
   returnState.taxPct=pct;
   document.querySelectorAll('#ret-tax-selector .tax-btn').forEach(b=>b.classList.remove('act'));
   el.classList.add('act');
@@ -4884,6 +4973,7 @@ function renderReturnInvoice(){
     {label:'مرتجع خاضع لضريبة 14%',tax:14,cls:'tt14',items:[]},
     {label:'مرتجع خاضع لضريبة 5%',tax:5,cls:'tt5',items:[]},
   ];
+  forceTaxExempt(items); // (12/29) حارس أخير: أي صنف ضريبته > 0 لعميل معفي بيتصفّر قبل التجميع بالضريبة
   items.forEach(item=>{const g=groups.find(g=>g.tax===item.tax_pct)||groups[0];g.items.push(item);});
   const hasClientPL=items.some(i=>i.isClientPL);
   let html='';let grandTotal=0,grandBefore=0,grandDisc=0,grandTax=0,footerDisc=0;
