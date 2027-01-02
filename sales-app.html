@@ -1141,6 +1141,9 @@ body.m27 .m27-old-chip-blue{background:#F8E4EA}
     <button class="tnav" id="tnav-tamr-benefits" onclick="showPanel('tamr-benefits')">
       <i class="ti ti-apple"></i>فوائد التمر
     </button>
+    <button class="tnav" id="tnav-client-promos" onclick="showPanel('client-promos')">
+      <i class="ti ti-discount-2"></i>عروض العملاء
+    </button>
   </div>
 
   <div class="content">
@@ -2632,6 +2635,27 @@ body.m27 .m27-old-chip-blue{background:#F8E4EA}
       </div>
     </div>
 
+    <!-- ══ عروض العملاء (قراءة فقط) ══ -->
+    <div class="panel" id="panel-client-promos">
+      <div class="card">
+        <div class="card-title" style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">
+          <span><i class="ti ti-discount-2" style="color:#B81018"></i> عروض العملاء</span>
+          <button onclick="cpLoad(true)" style="background:#B81018;color:#fff;border:none;border-radius:8px;padding:6px 12px;cursor:pointer;font-size:12px;font-family:Cairo,sans-serif"><i class="ti ti-refresh"></i> تحديث</button>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <input type="text" id="cp-search" placeholder="🔍 ابحث باسم العميل أو الصنف..." oninput="cpRender()"
+            style="flex:1;min-width:180px;padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:Cairo,sans-serif"/>
+          <select id="cp-status" onchange="cpRender()" style="padding:9px 10px;border:1.5px solid var(--border);border-radius:8px;font-size:12px;font-family:Cairo,sans-serif">
+            <option value="now">فعال الآن</option>
+            <option value="soon">قادم</option>
+            <option value="all">الكل (فعال + قادم)</option>
+          </select>
+        </div>
+        <div id="cp-note" style="font-size:11px;color:var(--text2);margin-bottom:8px"></div>
+        <div id="cp-list"></div>
+      </div>
+    </div>
+
     <!-- ══ أرصدة المناديب ══ -->
     <div class="panel" id="panel-repbal">
       <div class="card">
@@ -3188,6 +3212,7 @@ const NAV_DEFAULT = [
   {id:'repwh',         icon:'ti-building-warehouse', label:'مخزن المندوب',    visible:true},
   {id:'settings',      icon:'ti-settings',         label:'الإعدادات',         visible:true},
   {id:'tamr-benefits', icon:'ti-apple',            label:'فوائد التمر',        visible:true},
+  {id:'client-promos', icon:'ti-discount-2',       label:'عروض العملاء',       visible:true},
 ];
 
 let navOrder = [];
@@ -4143,12 +4168,91 @@ function showPanel(id){
   if(id==='repbal')       { rbLoad(); }
   if(id==='repwh')        { rbLoad(); rstLoad(); }
   if(id==='tamr-benefits'){ tbLoad(); }
+  if(id==='client-promos'){ cpLoad(); }
   if(id==='forecast')     { fcmOpen(); }
   if(id==='settings')     { loadNavReorder(); }
   if(id==='dash') { setTimeout(()=>bnLoadBadge(),2000); }
 }
 
 function closeModal(id){ document.getElementById(id).classList.remove('active'); }
+
+// ── عروض العملاء (قراءة فقط من sales_promotions) ─────────────────
+let _cpRows = [];
+let _cpLoaded = false;
+function cpEsc(s){ return (s==null?'':String(s)).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function cpToday(){
+  const f = new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit'});
+  return f.format(new Date());
+}
+function cpDmy(d){ const p=(d||'').split('-'); return p.length===3 ? `${+p[2]}/${+p[1]}/${p[0]}` : (d||''); }
+function cpPriceTxt(r){
+  const v = Number(r.promo_price);
+  const n = isFinite(v) ? v.toLocaleString('en-US',{maximumFractionDigits:2}) : cpEsc(r.promo_price);
+  if(r.promo_type==='percent') return `${n}% خصم`;
+  if(r.promo_type==='fixed')   return `سعر ثابت ${n} ج <span style="font-size:10px;color:var(--text2)">(يخضع لخصم العميل)</span>`;
+  return `سعر قطعي ${n} ج`;
+}
+async function cpLoad(force){
+  if(_cpLoaded && !force){ cpRender(); return; }
+  const box = document.getElementById('cp-list');
+  if(box) box.innerHTML = '<div style="text-align:center;padding:20px;color:var(--text2);font-size:12px">جارٍ التحميل...</div>';
+  try{
+    const td = cpToday();
+    const url = `${SUPABASE_URL}/rest/v1/sales_promotions?active=eq.true&deleted_at=is.null&date_to=gte.${td}`
+      + `&select=id,client_name,snf_name,promo_price,promo_type,notes,date_from,date_to&order=client_name.asc,snf_name.asc&limit=5000`;
+    const r = await fetch(url,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SUPABASE_KEY}`}});
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    const d = await r.json();
+    _cpRows = Array.isArray(d) ? d : [];
+    _cpLoaded = true;
+  }catch(e){
+    _cpRows = []; _cpLoaded = false;
+    if(box) box.innerHTML = '<div style="text-align:center;padding:20px;color:#B91C1C;font-size:12px">تعذّر تحميل العروض، جرّب التحديث</div>';
+    return;
+  }
+  cpRender();
+}
+function cpRender(){
+  const box = document.getElementById('cp-list'); if(!box) return;
+  const td = cpToday();
+  const q = (document.getElementById('cp-search')?.value||'').trim().toLowerCase();
+  const st = document.getElementById('cp-status')?.value || 'now';
+  let rows = _cpRows.filter(r=>{
+    const now = r.date_from <= td;
+    if(st==='now' && !now) return false;
+    if(st==='soon' && now) return false;
+    if(q && !((r.client_name||'').toLowerCase().includes(q) || (r.snf_name||'').toLowerCase().includes(q))) return false;
+    return true;
+  });
+  const by = new Map();
+  rows.forEach(r=>{ const k=r.client_name||'—'; if(!by.has(k)) by.set(k,[]); by.get(k).push(r); });
+  const note = document.getElementById('cp-note');
+  if(note) note.textContent = `${by.size} عميل • ${rows.length} عرض`;
+  if(!rows.length){
+    box.innerHTML = '<div style="text-align:center;padding:24px;color:var(--text2);font-size:12px">مفيش عروض بالاختيار ده</div>';
+    return;
+  }
+  box.innerHTML = [...by.entries()].map(([client,list])=>`
+    <div style="border:1.5px solid var(--border);border-radius:10px;margin-bottom:10px;overflow:hidden">
+      <div style="background:#FFF1F1;color:#B81018;font-weight:700;font-size:13px;padding:8px 12px;display:flex;justify-content:space-between;gap:8px">
+        <span>${cpEsc(client)}</span><span style="font-size:11px;font-weight:600">${list.length} عرض</span>
+      </div>
+      ${list.map(r=>{
+        const soon = r.date_from > td;
+        return `<div style="padding:8px 12px;border-top:1px solid var(--border);font-size:12px">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+            <span style="font-weight:600">${cpEsc(r.snf_name)}</span>
+            <span style="white-space:nowrap;font-weight:700;color:#B81018">${cpPriceTxt(r)}</span>
+          </div>
+          <div style="color:var(--text2);font-size:11px;margin-top:3px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <span>${cpDmy(r.date_from)} ← ${cpDmy(r.date_to)}</span>
+            ${soon?'<span style="background:#FEF3C7;color:#92400E;border-radius:6px;padding:1px 6px">قادم</span>':'<span style="background:#DCFCE7;color:#166534;border-radius:6px;padding:1px 6px">فعال</span>'}
+          </div>
+          ${r.notes?`<div style="color:var(--text2);font-size:11px;margin-top:2px">${cpEsc(r.notes)}</div>`:''}
+        </div>`;
+      }).join('')}
+    </div>`).join('');
+}
 
 // ── فوائد التمر (تاب مشرف/مدير المبيعات) ────────────────────────
 let _tbItems = [];
