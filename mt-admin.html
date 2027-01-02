@@ -5430,11 +5430,11 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
         <!-- ══ PANEL: تقرير زيارة المنسق (21/11/2026 — بدل "تقرير المنسق التفصيلي") ══ -->
         <div id="panel-rep-report" class="panel">
           <div class="page-header">
-            <div><h2>تقرير زيارة المنسق</h2><p>المجموعة ← خط السير ← المنسق ← اليوم ← الفرع — نفس تقرير تطبيق مشرف التنسيق</p></div>
+            <div><h2>تقرير زيارة المنسق</h2><p>المجموعة ← خط السير ← الفرع ← اليوم — التقرير واسم المنسق وكارت زيارات الفرع آخر 30 يوم</p></div>
           </div>
 
           <div class="card" style="margin-bottom:16px">
-            <div class="card-title"><i class="ti ti-filter"></i> اختيار الزيارة</div>
+            <div class="card-title"><i class="ti ti-filter"></i> اختيار الفرع</div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin-bottom:10px">
               <div class="form-fld">
                 <label class="form-lbl">1) المجموعة</label>
@@ -5445,16 +5445,13 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
                 <select id="rv-route" onchange="rvOnRoute()" disabled><option value="">اختر خط السير...</option></select>
               </div>
               <div class="form-fld">
-                <label class="form-lbl">3) المنسق</label>
-                <select id="rv-rep" onchange="rvLoadDay()" disabled><option value="">اختر المنسق...</option></select>
+                <label class="form-lbl">3) الفرع</label>
+                <input type="text" id="rv-bsearch" placeholder="بحث باسم الفرع..." oninput="rvFillBranches()" disabled style="margin-bottom:6px"/>
+                <select id="rv-branch" onchange="rvLoadBranch()" disabled><option value="">اختر الفرع...</option></select>
               </div>
               <div class="form-fld">
                 <label class="form-lbl">4) اليوم</label>
-                <input type="date" id="rv-date" onchange="rvLoadDay()"/>
-              </div>
-              <div class="form-fld">
-                <label class="form-lbl">5) الفرع</label>
-                <select id="rv-branch" onchange="rvShow()" disabled><option value="">اختر الفرع...</option></select>
+                <input type="date" id="rv-date" onchange="rvLoadBranch()"/>
               </div>
             </div>
             <div id="rv-status" style="font-size:12.5px;color:var(--text2);min-height:18px"></div>
@@ -5463,7 +5460,7 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
           <div id="rv-report" style="display:none">
             <div class="card">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-                <div class="card-title" style="margin:0"><i class="ti ti-clipboard-list"></i> تقرير الزيارة</div>
+                <div class="card-title" style="margin:0"><i class="ti ti-clipboard-list"></i> تقرير الفرع</div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap">
                   <button class="btn btn-sm" onclick="rvExcel(false)" style="background:linear-gradient(135deg,#4E5A2B,#6B7A3B);color:#fff"><i class="ti ti-file-spreadsheet"></i> Excel</button>
                   <button class="btn btn-sm" onclick="rvPdf(false)" style="background:linear-gradient(135deg,#731E2E,#4B1020);color:#EDE5D8"><i class="ti ti-file-type-pdf"></i> PDF</button>
@@ -5471,8 +5468,8 @@ document.addEventListener('keydown', e=>{ if(e.key==='Escape' && document.queryS
                 </div>
               </div>
               <div id="rv-info"></div>
-              <div id="rv-kpis" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:10px 0"></div>
-              <div id="rv-table" style="overflow-x:auto"></div>
+              <div id="rv-month"></div>
+              <div id="rv-days"></div>
             </div>
           </div>
         </div>
@@ -16519,10 +16516,10 @@ function exportAll(){
 // بالصنف (رف/مخزن) وتواريخ الإنتاج متقسمة على الشهور — بس لأي يوم مش آخر زيارة بس.
 // التصدير: rpxBuildPdf / rpxSheet / rpxDeliver (هوية ولوجو الطحان).
 // ══════════════════════════════════════════════════════════════
-const RV = {day:null, last:null};
+const RV = {day:null, last:null, brs:null, blist:[], bfilt:[], tok:0};
 function rvEsc(s){ return String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function rvGrpName(g){ return (typeof GROUPS!=='undefined' && GROUPS[g] && GROUPS[g].label) || g || '—'; }
-function rvToday(){ return new Date(Date.now()+2*3600000).toISOString().slice(0,10); }
+function rvToday(){ return rvCairoDay(Date.now()); }
 function rvFmtDate(d){ const m=String(d||'').match(/^(\d{4})-(\d{2})-(\d{2})/); return m?`${+m[3]}/${+m[2]}/${m[1]}`:(d||''); }
 function rvReps(){ return (typeof REPS!=='undefined' && Array.isArray(REPS)) ? REPS : []; }
 
@@ -16549,25 +16546,47 @@ function rvPdText(x, ref){
 }
 
 // ── الاختيارات ──
-function rvInit(){
+async function rvFetchJson(path){
+  const r=await fetch(`${SUPABASE_URL}/rest/v1/${path}`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`},cache:'no-store'});
+  if(!r.ok) throw new Error('HTTP '+r.status);
+  return r.json();
+}
+// ── الترتيب الجديد (2/1/2027 — طلب أحمد): المجموعة ← خط السير ← الفرع ← اليوم ──
+// التقرير بيظهر لكل منسق زار الفرع في اليوم المختار + كارت «زيارات الفرع آخر 30 يوم» (الزيارات ومرات رفع التقرير).
+// «مرة رفع تقرير» = يوم فيه أصناف متسجلة للفرع من منسق معيّن. اليوم بتوقيت القاهرة (Africa/Cairo) بما فيه الصيفي.
+function rvCairoDay(t){
+  try{ return new Intl.DateTimeFormat('en-CA',{timeZone:'Africa/Cairo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(t)); }
+  catch(e){ return new Date(new Date(t).getTime()+2*3600000).toISOString().slice(0,10); }
+}
+function rvCairoTime(t){
+  if(!t) return '';
+  try{ return new Intl.DateTimeFormat('en-GB',{timeZone:'Africa/Cairo',hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(t)); }
+  catch(e){ return new Date(new Date(t).getTime()+2*3600000).toISOString().slice(11,16); }
+}
+function rvShiftDay(d,n){ const x=new Date(d+'T12:00:00Z'); x.setUTCDate(x.getUTCDate()+n); return x.toISOString().slice(0,10); }
+function rvPaged(path){
+  return (async()=>{ let out=[]; for(let off=0; off<30000; off+=1000){ const rows=await rvFetchJson(path+`&limit=1000&offset=${off}`); out=out.concat(rows); if(rows.length<1000) break; } return out; })();
+}
+function rvInitDone(){ return !!RV.brs; }
+async function rvInit(){
   const gSel=document.getElementById('rv-group'); if(!gSel) return;
   const dt=document.getElementById('rv-date'); if(dt && !dt.value) dt.value=rvToday();
-  const reps=rvReps();
-  const grps=[...new Set(reps.map(r=>r.group).filter(Boolean))];
+  const st=document.getElementById('rv-status');
+  let brs=[];
+  try{ brs=await mtBrAll(); }catch(e){ st.textContent='❌ تعذّر تحميل قايمة الفروع — افتح التاب تاني'; return; }
+  RV.brs=brs||[];
+  const grps=[...new Set(RV.brs.map(b=>b.grp).filter(Boolean))];
   const order=Object.keys(typeof GROUPS!=='undefined'?GROUPS:{});
   grps.sort((a,b)=>{ const ia=order.indexOf(a), ib=order.indexOf(b); return (ia<0?99:ia)-(ib<0?99:ib) || a.localeCompare(b); });
   const cur=gSel.value;
   gSel.innerHTML='<option value="">اختر المجموعة...</option>'+grps.map(g=>`<option value="${rvEsc(g)}">${rvEsc(rvGrpName(g))}</option>`).join('');
   if(cur && grps.includes(cur)) gSel.value=cur;
-  if(!reps.length) document.getElementById('rv-status').textContent='⏳ قايمة المنسقين لسه بتتحمّل — افتح التاب تاني بعد ثواني';
 }
 function rvResetFrom(step){
-  // step: 'route' | 'rep' | 'branch' | 'report'
-  const r=document.getElementById('rv-route'), p=document.getElementById('rv-rep'), b=document.getElementById('rv-branch');
+  const r=document.getElementById('rv-route'), b=document.getElementById('rv-branch'), s=document.getElementById('rv-bsearch');
   if(step==='route'){ r.innerHTML='<option value="">اختر خط السير...</option>'; r.disabled=true; }
-  if(step==='route'||step==='rep'){ p.innerHTML='<option value="">اختر المنسق...</option>'; p.disabled=true; }
-  if(step!=='report'){ b.innerHTML='<option value="">اختر الفرع...</option>'; b.disabled=true; RV.day=null; }
-  RV.last=null;
+  if(step==='route'||step==='branch'){ b.innerHTML='<option value="">اختر الفرع...</option>'; b.disabled=true; if(s){ s.value=''; s.disabled=true; } RV.blist=[]; }
+  RV.day=null; RV.last=null;
   document.getElementById('rv-report').style.display='none';
 }
 function rvOnGroup(){
@@ -16575,125 +16594,152 @@ function rvOnGroup(){
   const g=document.getElementById('rv-group').value;
   document.getElementById('rv-status').textContent='';
   if(!g) return;
-  const routes=[...new Set(rvReps().filter(x=>x.group===g).map(x=>(x.route||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
+  const routes=[...new Set((RV.brs||[]).filter(x=>x.grp===g).map(x=>(x.route||'').trim()).filter(Boolean))].sort((a,b)=>a.localeCompare(b,'ar'));
   const r=document.getElementById('rv-route');
   r.innerHTML='<option value="">اختر خط السير...</option><option value="__all">كل خطوط السير ('+routes.length+')</option>'+routes.map(x=>`<option value="${rvEsc(x)}">${rvEsc(x)}</option>`).join('');
   r.disabled=false;
 }
 function rvOnRoute(){
-  rvResetFrom('rep');
-  const g=document.getElementById('rv-group').value, rt=document.getElementById('rv-route').value;
-  if(!g||!rt) return;
-  const reps=rvReps().filter(x=>x.group===g && (rt==='__all' || (x.route||'').trim()===rt)).map(x=>x.name).filter(Boolean);
-  const names=[...new Set(reps)].sort((a,b)=>a.localeCompare(b,'ar'));
-  const p=document.getElementById('rv-rep');
-  p.innerHTML='<option value="">اختر المنسق...</option>'+names.map(n=>`<option value="${rvEsc(n)}">${rvEsc(n)}</option>`).join('');
-  p.disabled=false;
-  if(names.length===1){ p.value=names[0]; rvLoadDay(); }
-}
-
-async function rvFetchJson(path){
-  const r=await fetch(`${SUPABASE_URL}/rest/v1/${path}`,{headers:{'apikey':SUPABASE_KEY,'Authorization':`Bearer ${SB_TOKEN || SUPABASE_KEY}`},cache:'no-store'});
-  if(!r.ok) throw new Error('HTTP '+r.status);
-  return r.json();
-}
-// كل تسجيلات أصناف المنسق في اليوم ده (بتوقيت القاهرة) — صفحات 1000، ومن الأرشيف لو اليوم قديم
-async function rvFetchProducts(name, day){
-  const next=new Date(day+'T12:00:00Z'); next.setUTCDate(next.getUTCDate()+1);
-  const from=encodeURIComponent(day+'T00:00:00+02:00'), to=encodeURIComponent(next.toISOString().slice(0,10)+'T00:00:00+02:00');
-  const sel='id,branch,route,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at';
-  const q=t=>`${t}?select=${sel}&name=eq.${encodeURIComponent(name)}&created_at=gte.${from}&created_at=lt.${to}&order=created_at.asc,id.asc`;
-  const all=async t=>{ let out=[]; for(let off=0; off<20000; off+=1000){ const rows=await rvFetchJson(q(t)+`&limit=1000&offset=${off}`); out=out.concat(rows); if(rows.length<1000) break; } return out; };
-  let rows=await all('products');
-  const ageDays=(Date.now()-new Date(day+'T00:00:00+02:00').getTime())/86400000;
-  if(ageDays>55){ try{ rows=rows.concat(await all('products_archive')); }catch(e){ console.warn('[rv] archive',e); } }
-  return rows;
-}
-async function rvLoadDay(){
   rvResetFrom('branch');
-  const name=document.getElementById('rv-rep').value, day=document.getElementById('rv-date').value;
+  const g=document.getElementById('rv-group').value, rt=document.getElementById('rv-route').value;
+  document.getElementById('rv-status').textContent='';
+  if(!g||!rt) return;
+  RV.blist=(RV.brs||[]).filter(x=>x.grp===g && (rt==='__all' || (x.route||'').trim()===rt) && (x.branch_name||'').trim())
+    .sort((a,b)=>(a.branch_name||'').localeCompare(b.branch_name||'','ar'));
+  rvFillBranches();
+  document.getElementById('rv-bsearch').disabled=false;
+}
+function rvFillBranches(){
+  const b=document.getElementById('rv-branch'), q=((document.getElementById('rv-bsearch')||{}).value||'').trim();
+  const all=RV.blist||[], rt=document.getElementById('rv-route').value;
+  const keep=b.value!==''?(RV.bfilt||[])[+b.value]:null;
+  const f=q?all.filter(x=>(x.branch_name||'').includes(q)):all;
+  RV.bfilt=f;
+  b.innerHTML='<option value="">اختر الفرع... ('+f.length+(q?' من '+all.length:'')+')</option>'+f.map((x,i)=>`<option value="${i}">${rvEsc(x.branch_name.trim())}${rt==='__all'&&x.route?' — '+rvEsc(x.route):''}</option>`).join('');
+  b.disabled=false;
+  if(keep){ const k=f.indexOf(keep); if(k>=0) b.value=String(k); }
+}
+// كل أصناف الفرع في المدى ده (بنوسّع الحدود يوم من كل ناحية ونفلتر بيوم القاهرة جوه — عشان الصيفي)
+async function rvFetchBranchProducts(branch, from, to){
+  const a=encodeURIComponent(rvShiftDay(from,-1)+'T00:00:00Z'), z=encodeURIComponent(rvShiftDay(to,2)+'T00:00:00Z');
+  const sel='id,name,snf,shelf_qty,stock_qty,date_shelf,date_stock,visit_id,created_at,route';
+  const q=t=>`${t}?select=${sel}&branch=eq.${encodeURIComponent(branch)}&created_at=gte.${a}&created_at=lt.${z}&order=created_at.asc,id.asc`;
+  let rows=await rvPaged(q('products'));
+  const ageDays=(Date.now()-new Date(from+'T00:00:00Z').getTime())/86400000;
+  if(ageDays>55){ try{ rows=rows.concat(await rvPaged(q('products_archive'))); }catch(e){ console.warn('[rv] archive',e); } }
+  return rows.filter(r=>{ const d=rvCairoDay(r.created_at); return d>=from && d<=to; });
+}
+async function rvLoadBranch(){
+  RV.day=null; RV.last=null;
+  document.getElementById('rv-report').style.display='none';
+  const idx=document.getElementById('rv-branch').value, day=document.getElementById('rv-date').value;
   const st=document.getElementById('rv-status');
-  if(!name||!day){ st.textContent=''; return; }
-  st.innerHTML='⏳ بدوّر على الفروع اللي <b>'+rvEsc(name)+'</b> زارها يوم '+rvFmtDate(day)+'...';
+  const br=idx===''?null:(RV.bfilt||[])[+idx];
+  if(!br||!day){ st.textContent=''; return; }
+  const name=br.branch_name.trim(), from=rvShiftDay(day,-29), tok=(RV.tok=(RV.tok||0)+1);
+  st.innerHTML='⏳ بجيب زيارات وتقارير <b>'+rvEsc(name)+'</b> من '+rvFmtDate(from)+' لحد '+rvFmtDate(day)+'...';
   try{
     const [visits, prods]=await Promise.all([
-      rvFetchJson(`visits?select=id,branch,route,time_in,time_out,client_type,display_type,points&name=eq.${encodeURIComponent(name)}&date=eq.${day}&order=time_in.asc`),
-      rvFetchProducts(name, day)
+      rvPaged(`visits?select=id,name,date,time_in,time_out,route,client_type&branch=eq.${encodeURIComponent(name)}&date=gte.${from}&date=lte.${day}&order=date.desc,time_in.asc`),
+      rvFetchBranchProducts(name, from, day)
     ]);
-    if(document.getElementById('rv-rep').value!==name || document.getElementById('rv-date').value!==day) return; // الاختيار اتغيّر
-    const B={};
-    const cairoT=t=>t?new Date(new Date(t).getTime()+2*3600000).toISOString().slice(11,16):'';
-    (visits||[]).forEach(v=>{ const k=(v.branch||'').trim(); if(!k) return; B[k]=B[k]||{branch:k,rows:[]}; Object.assign(B[k],{visit:v, route:v.route||B[k].route||''}); });
-    (prods||[]).forEach(p=>{ const k=(p.branch||'').trim(); if(!k) return; B[k]=B[k]||{branch:k,rows:[]}; B[k].rows.push(p); if(!B[k].route) B[k].route=p.route||''; if(!B[k].first) B[k].first=cairoT(p.created_at); });
-    const list=Object.values(B).sort((a,b)=>((a.visit&&a.visit.time_in)||a.first||'').localeCompare((b.visit&&b.visit.time_in)||b.first||''));
-    RV.day={name, day, list};
-    const b=document.getElementById('rv-branch');
-    if(!list.length){ st.innerHTML='⚠️ مفيش زيارات ولا أصناف متسجلة لـ <b>'+rvEsc(name)+'</b> يوم '+rvFmtDate(day); return; }
-    b.innerHTML='<option value="">اختر الفرع... ('+list.length+')</option>'+list.map((x,i)=>{
-      const t=(x.visit&&x.visit.time_in)||x.first||''; const n=new Set(x.rows.map(r=>(r.snf||'').trim()).filter(Boolean)).size;
-      return `<option value="${i}">${rvEsc(x.branch)}${t?' — '+rvEsc(t):''} · ${n} صنف</option>`; }).join('');
-    b.disabled=false;
-    st.innerHTML=`✅ <b>${rvEsc(name)}</b> زار <b>${list.length}</b> فرع يوم ${rvFmtDate(day)} — اختار الفرع`;
-    if(list.length===1){ b.value='0'; rvShow(); }
-  }catch(e){ console.warn('[rv] day',e); st.textContent='❌ حصل خطأ في التحميل: '+e.message+' — حاول تاني'; }
+    if(tok!==RV.tok) return; // الاختيار اتغيّر
+    const E={}; // يوم|منسق
+    const ent=(d,n)=>{ const k=d+'|'+n; return E[k]||(E[k]={day:d,name:n,visit:null,visits:0,rows:[],first:''}); };
+    (visits||[]).forEach(v=>{ const n=(v.name||'').trim(), d=v.date; if(!n||!d) return; const e=ent(d,n); e.visits++; if(!e.visit) e.visit=v; });
+    (prods||[]).forEach(p=>{ const n=(p.name||'').trim(); if(!n) return; const d=rvCairoDay(p.created_at); const e=ent(d,n); e.rows.push(p); if(!e.first) e.first=rvCairoTime(p.created_at); });
+    const entries=Object.values(E).sort((a,b)=> b.day.localeCompare(a.day) || a.name.localeCompare(b.name,'ar'));
+    entries.forEach(e=>{ e.items=new Set(e.rows.map(r=>(r.snf||'').trim()).filter(Boolean)).size; e.hasReport=e.items>0; });
+    const month={from, to:day, entries,
+      visits:(visits||[]).filter(v=>(v.name||'').trim()&&v.date).length,
+      reports:entries.filter(e=>e.hasReport).length,
+      coords:new Set(entries.map(e=>e.name)).size};
+    const coords=entries.filter(e=>e.day===day).map(e=>({name:e.name, visit:e.visit, rows:e.rows, first:e.first}));
+    RV.day={branch:name, route:(br.route||'').trim(), grp:br.grp, day, month, coords};
+    st.innerHTML=`✅ <b>${rvEsc(name)}</b> — آخر 30 يوم: <b>${month.visits}</b> زيارة و<b>${month.reports}</b> مرة رفع تقرير`;
+    rvRender();
+  }catch(e){ console.warn('[rv] branch',e); st.textContent='❌ حصل خطأ في التحميل: '+e.message+' — حاول تاني'; }
 }
-
-function rvShow(){
-  const idx=document.getElementById('rv-branch').value, area=document.getElementById('rv-report');
-  RV.last=null;
-  if(idx===''||!RV.day){ area.style.display='none'; return; }
-  const x=RV.day.list[+idx]; if(!x){ area.style.display='none'; return; }
-  const ref=RV.day.day;
+function rvCoordModel(c, ref){
   const m={};
-  x.rows.forEach(r=>{ const k=(r.snf||'').trim(); if(!k) return; if(!m[k]) m[k]={snf:k,shelf:0,stock:0}; rvPdAdd(m[k],r); });
+  c.rows.forEach(r=>{ const k=(r.snf||'').trim(); if(!k) return; if(!m[k]) m[k]={snf:k,shelf:0,stock:0}; rvPdAdd(m[k],r); });
   const items=Object.values(m).sort((a,b)=>a.snf.localeCompare(b.snf,'ar'));
-  const g=document.getElementById('rv-group').value;
-  const v=x.visit||{};
-  const timeTxt=v.time_in?(v.time_in+(v.time_out&&v.time_out!==v.time_in?' ← '+v.time_out:'')):(x.first||'—');
   const tot={shelf:items.reduce((s,i)=>s+i.shelf,0), stock:items.reduce((s,i)=>s+i.stock,0), low:items.filter(i=>i.shelf<3).length};
-  RV.last={name:RV.day.name, day:ref, branch:x.branch, route:x.route||'', group:rvGrpName(g), time:timeTxt, visit:v, items, tot};
+  const v=c.visit||{};
+  const time=v.time_in?(v.time_in+(v.time_out&&v.time_out!==v.time_in?' ← '+v.time_out:'')):(c.first||'—');
+  return {name:c.name, time, visit:v, hasVisit:!!v.id, items, tot};
+}
+function rvRender(){
+  const D=RV.day, area=document.getElementById('rv-report'); if(!D){ area.style.display='none'; return; }
+  const ref=D.day, M=D.month, grpName=rvGrpName(D.grp);
+  const models=D.coords.map(c=>rvCoordModel(c,ref));
+  RV.last={branch:D.branch, route:D.route, group:grpName, day:ref, month:M, coords:models};
   document.getElementById('rv-info').innerHTML=`<div style="background:#FBF0F0;border-radius:10px;padding:10px 14px;font-size:12.5px;display:flex;flex-wrap:wrap;gap:6px 22px">
-    <span>👤 المنسق: <b>${rvEsc(RV.last.name)}</b></span><span>🏪 الفرع: <b>${rvEsc(x.branch)}</b></span>
-    <span>🛣️ خط السير: <b>${rvEsc(x.route||'—')}</b></span><span>👥 المجموعة: <b>${rvEsc(RV.last.group)}</b></span>
-    <span>📅 اليوم: <b>${rvFmtDate(ref)}</b></span><span>🕐 وقت الزيارة: <b>${rvEsc(timeTxt)}</b></span>
-    ${v.client_type?`<span>نوع العميل: <b>${rvEsc(v.client_type)}</b></span>`:''}${v.id?'':'<span style="color:#B45309">⚠️ الزيارة نفسها مش متسجلة — الأصناف بس</span>'}</div>`;
+    <span>🏪 الفرع: <b>${rvEsc(D.branch)}</b></span><span>🛣️ خط السير: <b>${rvEsc(D.route||'—')}</b></span><span>👥 المجموعة: <b>${rvEsc(grpName)}</b></span>
+    <span>📅 اليوم: <b>${rvFmtDate(ref)}</b></span>
+    <span>👤 المنسق: <b>${models.length?models.map(m=>rvEsc(m.name)).join('، '):'مفيش زيارة في اليوم ده'}</b></span></div>`;
   const kpi=(l,val,c)=>`<div style="border:1px solid #E8DCC4;border-top:4px solid ${c||'#731E2E'};border-radius:9px;padding:8px;text-align:center;background:#fff"><div style="font-size:11px;color:#8B6F47">${l}</div><div style="font-size:20px;font-weight:800;color:#2C1F0A">${val}</div></div>`;
-  document.getElementById('rv-kpis').innerHTML=kpi('عدد الأصناف',items.length)+kpi('إجمالي الرف',tot.shelf.toLocaleString('en-US'))+kpi('إجمالي المخزن',tot.stock.toLocaleString('en-US'),'#C8A96E')+kpi('رف أقل من 3',tot.low,'#C0392B');
-  document.getElementById('rv-table').innerHTML=!items.length?'<div style="padding:16px;text-align:center;color:var(--text2)">الزيارة متسجلة بس مفيش أصناف اتسجلت فيها</div>':`
-    <table style="width:100%;border-collapse:collapse;font-size:12.5px"><thead><tr style="background:#731E2E;color:#fff">
-      <th style="padding:7px 8px;width:36px">#</th><th style="padding:7px 8px;text-align:right">الصنف</th><th style="padding:7px 8px">رف</th><th style="padding:7px 8px">مخزن</th><th style="padding:7px 8px;text-align:right">تاريخ الإنتاج</th></tr></thead><tbody>
-    ${items.map((i,k)=>`<tr style="background:${k%2?'#FBF0F0':'#fff'}"><td style="padding:5px 8px;text-align:center;color:#8B6F47">${k+1}</td><td style="padding:5px 8px;font-weight:600">${rvEsc(i.snf)}</td>
-      <td style="padding:5px 8px;text-align:center;${i.shelf<3?'color:#C0392B;font-weight:700':''}">${i.shelf}</td>
-      <td style="padding:5px 8px;text-align:center;color:#555">${i.stock>0?i.stock:'—'}</td><td style="padding:5px 8px;text-align:right">${rvPdHtml(i,ref)}</td></tr>`).join('')}
-    <tr style="background:#F5F0E8;font-weight:800;color:#731E2E"><td></td><td style="padding:6px 8px">الإجمالي</td><td style="text-align:center">${tot.shelf}</td><td style="text-align:center">${tot.stock||'—'}</td><td></td></tr>
-    </tbody></table>
-    <div style="font-size:10.5px;color:#8B6F47;margin-top:6px">الرف بالأحمر = أقل من 3 · تاريخ الإنتاج بالبرتقالي = أقدم من 6 شهور من يوم الزيارة</div>`;
+  const yn=(b,t)=>b?`<span style="color:#1A7A4A;font-weight:700">✓${t?' '+rvEsc(t):''}</span>`:'<span style="color:#aaa">—</span>';
+  const mrows=M.entries.map((e,k)=>`<tr style="background:${k%2?'#FBF0F0':'#fff'}${e.day===ref?';outline:1px solid #C8A96E':''}"><td style="padding:5px 8px;text-align:center"><bdi>${rvFmtDate(e.day)}</bdi></td><td style="padding:5px 8px;font-weight:600">${rvEsc(e.name)}</td><td style="padding:5px 8px;text-align:center">${yn(!!e.visit, e.visit&&e.visit.time_in)}</td><td style="padding:5px 8px;text-align:center">${yn(e.hasReport)}</td><td style="padding:5px 8px;text-align:center">${e.items||'—'}</td></tr>`).join('');
+  document.getElementById('rv-month').innerHTML=`<div style="border:1px solid #E8DCC4;border-radius:12px;padding:12px 14px;margin:12px 0;background:#FFFDF8">
+    <div style="font-weight:800;color:#731E2E;margin-bottom:8px">📊 زيارات الفرع آخر 30 يوم <span style="font-weight:500;color:#8B6F47;font-size:12px">(من ${rvFmtDate(M.from)} لحد ${rvFmtDate(M.to)})</span></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px">${kpi('عدد الزيارات',M.visits)+kpi('مرات رفع التقرير',M.reports,'#C8A96E')+kpi('عدد المنسقين',M.coords,'#5B6B7A')}</div>
+    ${M.entries.length?`<div style="overflow-x:auto;max-height:280px;overflow-y:auto"><table style="width:100%;border-collapse:collapse;font-size:12.5px"><thead><tr style="background:#731E2E;color:#fff"><th style="padding:6px 8px">التاريخ</th><th style="padding:6px 8px;text-align:right">المنسق</th><th style="padding:6px 8px">زيارة</th><th style="padding:6px 8px">تقرير أصناف</th><th style="padding:6px 8px">عدد الأصناف</th></tr></thead><tbody>${mrows}</tbody></table></div>
+    <div style="font-size:10.5px;color:#8B6F47;margin-top:6px">«مرة رفع تقرير» = يوم فيه أصناف متسجلة للفرع من منسق معيّن · اليوم المختار متعلّم بإطار</div>`:'<div style="padding:10px;text-align:center;color:var(--text2)">مفيش زيارات ولا تقارير للفرع ده في آخر 30 يوم</div>'}</div>`;
+  const days=document.getElementById('rv-days');
+  days.innerHTML=!models.length?`<div style="padding:16px;text-align:center;color:var(--text2)">⚠️ مفيش زيارة ولا أصناف متسجلة للفرع ده يوم ${rvFmtDate(ref)}</div>`
+    :models.map(m=>`<div style="border-top:2px solid #E8DCC4;margin-top:14px;padding-top:12px">
+      <div style="font-weight:800;color:#2C1F0A;margin-bottom:6px">👤 ${rvEsc(m.name)} <span style="font-weight:500;color:#8B6F47;font-size:12px">· وقت الزيارة: ${rvEsc(m.time)}${m.visit.client_type?' · '+rvEsc(m.visit.client_type):''}</span>${m.hasVisit?'':' <span style="color:#B45309;font-size:12px">⚠️ الزيارة نفسها مش متسجلة — الأصناف بس</span>'}</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:8px 0">${kpi('عدد الأصناف',m.items.length)+kpi('إجمالي الرف',m.tot.shelf.toLocaleString('en-US'))+kpi('إجمالي المخزن',m.tot.stock.toLocaleString('en-US'),'#C8A96E')+kpi('رف أقل من 3',m.tot.low,'#C0392B')}</div>
+      ${!m.items.length?'<div style="padding:12px;text-align:center;color:var(--text2)">الزيارة متسجلة بس مفيش أصناف اتسجلت فيها</div>':`<div style="overflow-x:auto"><table style="width:100%;border-collapse:collapse;font-size:12.5px"><thead><tr style="background:#731E2E;color:#fff">
+        <th style="padding:7px 8px;width:36px">#</th><th style="padding:7px 8px;text-align:right">الصنف</th><th style="padding:7px 8px">رف</th><th style="padding:7px 8px">مخزن</th><th style="padding:7px 8px;text-align:right">تاريخ الإنتاج</th></tr></thead><tbody>
+      ${m.items.map((i,k)=>`<tr style="background:${k%2?'#FBF0F0':'#fff'}"><td style="padding:5px 8px;text-align:center;color:#8B6F47">${k+1}</td><td style="padding:5px 8px;font-weight:600">${rvEsc(i.snf)}</td>
+        <td style="padding:5px 8px;text-align:center;${i.shelf<3?'color:#C0392B;font-weight:700':''}">${i.shelf}</td>
+        <td style="padding:5px 8px;text-align:center;color:#555">${i.stock>0?i.stock:'—'}</td><td style="padding:5px 8px;text-align:right">${rvPdHtml(i,ref)}</td></tr>`).join('')}
+      <tr style="background:#F5F0E8;font-weight:800;color:#731E2E"><td></td><td style="padding:6px 8px">الإجمالي</td><td style="text-align:center">${m.tot.shelf}</td><td style="text-align:center">${m.tot.stock||'—'}</td><td></td></tr></tbody></table></div>`}
+    </div>`).join('')+`<div style="font-size:10.5px;color:#8B6F47;margin-top:8px">الرف بالأحمر = أقل من 3 · تاريخ الإنتاج بالبرتقالي = أقدم من 6 شهور من يوم الزيارة</div>`;
   area.style.display='block';
 }
 
-// ── التصدير بهوية الطحان ──
+// ── التصدير بهوية الطحان (ملخص الشهر + أصناف كل منسق زار الفرع في اليوم المختار) ──
 function rvExportData(){
-  const L=RV.last; if(!L||!L.items.length) return null;
-  const title=`تقرير زيارة المنسق — ${L.branch}`;
-  const kpis=[['عدد الأصناف',String(L.items.length)],['إجمالي الرف',L.tot.shelf.toLocaleString('en-US')],['إجمالي المخزن',L.tot.stock.toLocaleString('en-US')],['رف أقل من 3',String(L.tot.low)]];
-  const meta=`<span>المنسق: <b style="color:#731E2E">${rvEsc(L.name)}</b></span><span>الفرع: <b style="color:#731E2E">${rvEsc(L.branch)}</b></span><span>خط السير: <b style="color:#731E2E">${rvEsc(L.route||'—')}</b></span><span>المجموعة: <b style="color:#731E2E">${rvEsc(L.group)}</b></span><span>اليوم: <b style="color:#731E2E"><bdi>${rvFmtDate(L.day)}</bdi></b></span><span>وقت الزيارة: <b style="color:#731E2E"><bdi>${rvEsc(L.time)}</bdi></b></span>`;
-  const head=['#','الصنف','رف','مخزن','تاريخ الإنتاج (الكمية ← شهر/سنة)'];
-  const rows=L.items.map((i,k)=>[k+1,i.snf,i.shelf<3?`${i.shelf} ⚠`:i.shelf,i.stock>0?i.stock:'—',rvPdText(i,L.day)]);
-  const total=['','الإجمالي',L.tot.shelf,L.tot.stock||'—',''];
-  const sub=`المنسق: ${L.name} · الفرع: ${L.branch} · خط السير: ${L.route||'—'} · المجموعة: ${L.group} · اليوم: ${rvFmtDate(L.day)} · وقت الزيارة: ${L.time}`;
-  const base=`تقرير_زيارة_${L.name}_${L.branch}_${L.day}`.replace(/[\\/:*?"<>|]+/g,'_').replace(/\s+/g,'_');
-  return {title,kpis,meta,head,rows,total,sub,base};
+  const L=RV.last; if(!L) return null;
+  if(!L.month.entries.length && !L.coords.length) return null;
+  const M=L.month;
+  const title=`تقرير زيارة الفرع — ${L.branch}`;
+  const names=L.coords.map(c=>c.name).join('، ')||'مفيش زيارة في اليوم ده';
+  const kpis=[['زيارات الفرع (30 يوم)',String(M.visits)],['مرات رفع التقرير (30 يوم)',String(M.reports)],['عدد المنسقين (30 يوم)',String(M.coords)]];
+  const meta=`<span>الفرع: <b style="color:#731E2E">${rvEsc(L.branch)}</b></span><span>خط السير: <b style="color:#731E2E">${rvEsc(L.route||'—')}</b></span><span>المجموعة: <b style="color:#731E2E">${rvEsc(L.group)}</b></span><span>اليوم: <b style="color:#731E2E"><bdi>${rvFmtDate(L.day)}</bdi></b></span><span>المنسق: <b style="color:#731E2E">${rvEsc(names)}</b></span><span>الفترة: <b style="color:#731E2E"><bdi>${rvFmtDate(M.from)} ← ${rvFmtDate(M.to)}</bdi></b></span>`;
+  const sub=`الفرع: ${L.branch} · خط السير: ${L.route||'—'} · المجموعة: ${L.group} · اليوم: ${rvFmtDate(L.day)} · المنسق: ${names} · آخر 30 يوم: ${M.visits} زيارة و${M.reports} مرة رفع تقرير`;
+  const mHead=['التاريخ','المنسق','زيارة','تقرير أصناف','عدد الأصناف'];
+  const mRows=M.entries.map(e=>[rvFmtDate(e.day), e.name, e.visit?('✓ '+(e.visit.time_in||'')).trim():'—', e.hasReport?'✓':'—', e.items||'—']);
+  const mTotal=['','الإجمالي',String(M.visits),String(M.reports),''];
+  const iHead=['#','الصنف','رف','مخزن','تاريخ الإنتاج (الكمية ← شهر/سنة)'];
+  const secs=[], sheets=[];
+  if(mRows.length){
+    secs.push({title:'زيارات الفرع آخر 30 يوم', head:mHead, rows:mRows.map(r=>r.map(String)), total:mTotal, alignR:[1], widths:['18%','36%','16%','16%','14%']});
+    sheets.push({name:'زيارات آخر 30 يوم', title:`زيارات الفرع آخر 30 يوم — ${L.branch}`, head:mHead, rows:mRows, total:mTotal, widths:[{wch:14},{wch:34},{wch:14},{wch:14},{wch:14}]});
+  }
+  L.coords.forEach(c=>{
+    if(!c.items.length) return;
+    const rows=c.items.map((i,k)=>[k+1,i.snf,i.shelf<3?`${i.shelf} ⚠`:i.shelf,i.stock>0?i.stock:'—',rvPdText(i,L.day)]);
+    const total=['','الإجمالي',c.tot.shelf,c.tot.stock||'—',''];
+    secs.push({title:`أصناف الزيارة — ${c.name} (${c.time})`, head:iHead, rows:rows.map(r=>r.map(String)), total:total.map(String), alignR:[4], widths:['5%','40%','8%','8%','39%']});
+    sheets.push({name:'أصناف '+c.name, title:`أصناف زيارة ${c.name} — ${L.branch} — ${rvFmtDate(L.day)}`, head:iHead, rows, total, widths:[{wch:5},{wch:44},{wch:9},{wch:9},{wch:52}]});
+  });
+  const base=`تقرير_زيارة_${L.branch}_${L.day}`.replace(/[\\/:*?"<>|]+/g,'_').replace(/\s+/g,'_');
+  return {title,kpis,meta,sub,secs,sheets,base};
 }
 function rvPdf(send){
-  const d=rvExportData(); if(!d){ showToast('اختار فرع فيه أصناف الأول'); return; }
-  rpxDeliver('pdf', async()=>{ const pdf=await rpxBuildPdf(d.title, d.kpis, [{title:'أصناف الزيارة', head:d.head, rows:d.rows.map(r=>r.map(String)), total:d.total.map(String), alignR:[4], widths:['5%','40%','8%','8%','39%']}], d.meta); return pdf?pdf.output('blob'):null; },
+  const d=rvExportData(); if(!d){ showToast('اختار فرع فيه زيارات أو أصناف الأول'); return; }
+  rpxDeliver('pdf', async()=>{ const pdf=await rpxBuildPdf(d.title, d.kpis, d.secs, d.meta); return pdf?pdf.output('blob'):null; },
     d.base+'.pdf', d.title, send);
 }
 function rvExcel(send){
-  const d=rvExportData(); if(!d){ showToast('اختار فرع فيه أصناف الأول'); return; }
+  const d=rvExportData(); if(!d){ showToast('اختار فرع فيه زيارات أو أصناف الأول'); return; }
   if(typeof XLSX==='undefined'){ showToast('مكتبة Excel لسه بتتحمّل، حاول تاني بعد لحظة'); return; }
   rpxDeliver('xlsx', async()=>{ const wb=XLSX.utils.book_new(); wb.Workbook={Views:[{RTL:true}]};
-    rpxSheet(wb,'تقرير الزيارة', d.title, d.sub, d.head, d.rows, d.total, [{wch:5},{wch:44},{wch:9},{wch:9},{wch:52}]);
+    d.sheets.forEach(s=>rpxSheet(wb,s.name,s.title,d.sub,s.head,s.rows,s.total,s.widths));
     const arr=XLSX.write(wb,{bookType:'xlsx',type:'array',cellStyles:true}); return new Blob([arr],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}); },
     d.base+'.xlsx', d.title, send);
 }
